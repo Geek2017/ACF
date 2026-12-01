@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# afc-memlog: one line per sample with the memory state of the desktop and fleet slices, written to
+# the journal, so a freeze can be traced afterwards: which slice hit its MemoryHigh brake (throttle),
+# which app was the largest inside it, and how long the kernel stalled on memory, disk and CPU.
+#
+#   afc-memlog run      sample until stopped: every 30 s, every 5 s while a sample is HOT (the unit)
+#   afc-memlog once     print one sample and exit
+#
+# Read a past freeze:  journalctl --user -u afc-memlog -b -1 | tail -40
+#                      journalctl --user -u afc-memlog -b -1 -p warning    (HOT samples only)
+#
+# A sample line:
+#   HOT mem=34% io=12% cpu=60% avail=1.1G swap=1.8G | app 7.6/7.5G throttle=40(+9) stall=52% top=app-steam:2.9G | ...
+#   mem, io, cpu  share of the last 10 s that tasks waited on memory / disk / CPU (PSI "some" avg10)
+#   avail, swap   MemAvailable and swap in use, whole machine
+#   <slice> a/bG  memory in use / its MemoryHigh ("max" = no brake)
+#   throttle=N(+d) times the slice went over MemoryHigh since boot (+ since the last sample)
+#   stall         share of the last 10 s that tasks in this slice waited on memory
+#   top           the largest app (child cgroup) in the slice
+# A sample is HOT (journal priority warning) when a slice was throttled since the last sample, or
+# mem or io reached 10%. The loop forks nothing: under memory pressure a fork can stall, and the
+# logger has to keep writing through exactly that.
+set -u
+
+CG="${AFC_MEMLOG_CG:-/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service}"
+PROC="${AFC_MEMLOG_PROC:-/proc}"
+SLICES="${AFC_MEMLOG_SLICES:-app agents session acchat}"
+SLOW="${AFC_MEMLOG_SLOW:-30}"
+FAST="${AFC_MEMLOG_FAST:-5}"
+HOT_PCT="${AFC_MEMLOG_HOT:-10}"
+COUNT="${AFC_MEMLOG_COUNT:-0}"        # run: stop after this many samples (0 = until stopped)
+MAX_CHILDREN=300                      # bound on the per-slice scan for the largest app
+
+die() { printf 'afc-memlog: %s\n' "$1" >&2; exit "${2:-1}"; }
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+int_in() {  # value lo hi -> true when value is an integer in [lo, hi]
+  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= $2 && $1 <= $3 ))
+}
+int_in "$SLOW" 1 3600 || die "AFC_MEMLOG_SLOW must be 1-3600 seconds (got '$SLOW')" 2
+int_in "$FAST" 1 "$SLOW" || die "AFC_MEMLOG_FAST must be 1-$SLOW seconds (got '$FAST')" 2
+int_in "$HOT_PCT" 1 100 || die "AFC_MEMLOG_HOT must be 1-100 (got '$HOT_PCT')" 2
+int_in "$COUNT" 0 1000000 || die "AFC_MEMLOG_COUNT must be a whole number (got '$COUNT')" 2
+
+rd() {  # file -> REPLY = its first line ("" when unreadable)
+  REPLY=""
+  [[ -r "$1" ]] && IFS= read -r REPLY < "$1"
+  return 0
+}
+
+gib() {  # bytes -> REPLY = GiB with one decimal
+  local t=$(( ($1 * 10 + 536870912) / 1073741824 ))
+  REPLY="$(( t / 10 )).$(( t % 10 ))"
+}
+
+psi() {  # pressure-file kind(some|full) -> PSI_N = avg10 as a whole percent (-1 = unknown), REPLY = "34%" or "n/a"
+  local l
+  PSI_N=-1; REPLY="n/a"
+  [[ -r "$1" ]] || return 0
+  while IFS= read -r l; do
+    if [[ "$l" == "$2 "* && "$l" =~ avg10=([0-9]+) ]]; then PSI_N=${BASH_REMATCH[1]}; REPLY="$PSI_N%"; return 0; fi
+  done < "$1"
+}
+
+event() {  # memory.events-file key -> REPLY = its count (0 when absent)
+  local k v
+  REPLY=0
+  [[ -r "$1" ]] || return 0
+  while read -r k v; do
+    if [[ "$k" == "$2" && "$v" =~ ^[0-9]+$ ]]; then REPLY=$v; return 0; fi
+  done < "$1"
+}
+
+short_name() {  # cgroup dir -> REPLY = readable app name (unit suffix and instance ids dropped)
+  local n=${1%/} seg i
+  n=${n##*/}; n=${n%.scope}; n=${n%.service}; n=${n%.slice}; n=${n//\\x2d/-}
+  for (( i = 0; i < 8; i++ )); do   # app-steam-5cde1568… -> app-steam, run-rdf93… -> run
+    [[ "$n" == *-* ]] || break
+    seg=${n##*-}
+    [[ "$seg" =~ ^r?[0-9a-f]{4,}$ ]] || break
+    n=${n%-*}
+  done
+  REPLY=${n:0:24}
+}
+
+top_child() {  # slice dir -> REPLY = "name:x.yG" of its largest child cgroup, or "-"
+  local d best=-1 name="" i=0
+  for d in "$1"/*/; do
+    (( ++i > MAX_CHILDREN )) && break
+    [[ -d "$d" ]] || continue
+    rd "${d}memory.current"
+    [[ "$REPLY" =~ ^[0-9]+$ ]] || continue
+    if (( REPLY > best )); then best=$REPLY; name=$d; fi
+  done
+  if (( best < 0 )); then REPLY="-"; return 0; fi
+  short_name "$name"; local n=$REPLY
+  gib "$best"; REPLY="$n:${REPLY}G"
+}
+
+meminfo() {  # -> AVAIL_B, SWAP_B (bytes; -1 when unreadable)
+  local k v u total=-1 free=-1
+  AVAIL_B=-1; SWAP_B=-1
+  [[ -r "$PROC/meminfo" ]] || return 0
+  while read -r k v u; do
+    case "$k" in
+      MemAvailable:) AVAIL_B=$(( v * 1024 )) ;;
+      SwapTotal:) total=$v ;;
+      SwapFree:) free=$v ;;
+    esac
+  done < "$PROC/meminfo"
+  (( total >= 0 && free >= 0 )) && SWAP_B=$(( (total - free) * 1024 ))
+  return 0
+}
+
+declare -A PREV=()
+LINE="" HOT=0 PSI_N=-1
+
+sample() {  # -> LINE (one sample), HOT (1 when this sample is hot)
+  local s dir cur high thr delta part m_psi io_psi cpu_psi parts="" seen=0
+  HOT=0
+  psi "$PROC/pressure/memory" some; m_psi=$REPLY
+  (( PSI_N >= HOT_PCT )) && HOT=1
+  psi "$PROC/pressure/io" some; io_psi=$REPLY
+  (( PSI_N >= HOT_PCT )) && HOT=1
+  psi "$PROC/pressure/cpu" some; cpu_psi=$REPLY
+  meminfo
+  local avail="n/a" swap="n/a"
+  (( AVAIL_B >= 0 )) && { gib "$AVAIL_B"; avail="${REPLY}G"; }
+  (( SWAP_B >= 0 )) && { gib "$SWAP_B"; swap="${REPLY}G"; }
+
+  for s in $SLICES; do
+    dir="$CG/$s.slice"
+    [[ -d "$dir" ]] || continue
+    seen=1
+    rd "$dir/memory.current"; cur=$REPLY
+    [[ "$cur" =~ ^[0-9]+$ ]] || continue
+    gib "$cur"; part="$s $REPLY/"
+    rd "$dir/memory.high"; high=$REPLY
+    if [[ "$high" =~ ^[0-9]+$ ]]; then gib "$high"; part+="${REPLY}G"; else part+="max"; fi
+    event "$dir/memory.events" high; thr=$REPLY
+    delta=0
+    [[ -n "${PREV[$s]:-}" ]] && delta=$(( thr - PREV[$s] ))
+    (( delta < 0 )) && delta=0        # counter reset (slice re-created)
+    PREV[$s]=$thr
+    (( delta > 0 )) && HOT=1
+    psi "$dir/memory.pressure" some
+    part+=" throttle=$thr(+$delta) stall=$REPLY"
+    top_child "$dir"
+    part+=" top=$REPLY"
+    parts+=" | $part"
+  done
+  (( seen )) || die "no slice found under $CG (looked for: $SLICES)"
+  LINE="mem=$m_psi io=$io_psi cpu=$cpu_psi avail=$avail swap=$swap$parts"
+  (( HOT )) && LINE="HOT $LINE"
+  return 0
+}
+
+[[ $# -eq 1 ]] || usage
+case "$1" in
+  once)
+    sample
+    printf '%s\n' "$LINE"
+    ;;
+  run)
+    [[ -d "$CG" ]] || die "cgroup folder not found: $CG"
+    exec {SLP}<> <(:)                 # a pipe nobody writes: read -t on it is a sleep without a fork
+    n=0
+    while :; do
+      sample
+      if (( HOT )); then printf '<4>%s\n' "$LINE"; else printf '<6>%s\n' "$LINE"; fi
+      (( COUNT > 0 && ++n >= COUNT )) && break
+      if (( HOT )); then iv=$FAST; else iv=$SLOW; fi
+      read -r -t "$iv" -u "$SLP" _ || true
+    done
+    ;;
+  -h|--help) usage ;;
+  *) usage ;;
+esac

@@ -131,6 +131,8 @@ else
         add_suite test-select.sh ;;
       bin/afc-move|_tools/test-tab-drag.sh)
         add_suite test-tab-drag.sh ;;
+      bin/afc-memlog|config/systemd/user/afc-memlog.service|_tools/test-memlog.sh)
+        add_suite test-memlog.sh ;;
       bin/autonice|_tools/test-idle.sh|_tools/test-single.sh|_tools/test-turn.sh)
         add_suite test-idle.sh
         add_suite test-single.sh

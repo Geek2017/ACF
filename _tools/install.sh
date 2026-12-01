@@ -204,7 +204,7 @@ cat <<'EOF'
 Left for you:
   1. Merge config/claude/settings.fleet-keys.json into ~/.claude/settings.json (keys: tui, statusLine, hooks).
   2. Merge config/gemini/settings.fleet-keys.json into ~/.gemini/settings.json (keys: experimental, modelConfigs).
-  3. systemctl --user daemon-reload && systemctl --user enable --now autonice.service afc-logs.timer afc-tmp-clean.timer
+  3. systemctl --user daemon-reload && systemctl --user enable --now autonice.service afc-logs.timer afc-tmp-clean.timer afc-memlog.service
   4. Build the patched tmux if ~/.local/opt/tmux-3.8 is missing:  bash _tools/build-tmux.sh
      then point the tmux command at it:  ln -s ~/.local/opt/tmux-3.8/bin/tmux ~/.local/bin/tmux
   5. Sign each account in:  agents --as <account>  then /login.  Then start the fleet:  agents

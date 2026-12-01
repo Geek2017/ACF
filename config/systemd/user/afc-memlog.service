@@ -1,0 +1,19 @@
+[Unit]
+Description=ACF memory log: slice memory, MemoryHigh throttles and PSI stalls to the journal (afc-memlog)
+Documentation=file://%h/.local/bin/afc-memlog
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/afc-memlog run
+# session.slice has no memory cap and full CPU weight: the logger must not be braked together with
+# the apps it watches (app.slice is capped; background.slice runs at CPUWeight 30).
+Slice=session.slice
+# Its own small cage, so the logger can never become the problem it records.
+MemoryMax=64M
+CPUQuota=10%
+TasksMax=8
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
