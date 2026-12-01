@@ -35,12 +35,16 @@ die() { printf 'afc-memlog: %s\n' "$1" >&2; exit "${2:-1}"; }
 usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 int_in() {  # value lo hi -> true when value is an integer in [lo, hi]
-  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= $2 && $1 <= $3 ))
+  [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= $2 && 10#$1 <= $3 ))
 }
 int_in "$SLOW" 1 3600 || die "AFC_MEMLOG_SLOW must be 1-3600 seconds (got '$SLOW')" 2
+SLOW=$((10#$SLOW))
 int_in "$FAST" 1 "$SLOW" || die "AFC_MEMLOG_FAST must be 1-$SLOW seconds (got '$FAST')" 2
+FAST=$((10#$FAST))
 int_in "$HOT_PCT" 1 100 || die "AFC_MEMLOG_HOT must be 1-100 (got '$HOT_PCT')" 2
+HOT_PCT=$((10#$HOT_PCT))
 int_in "$COUNT" 0 1000000 || die "AFC_MEMLOG_COUNT must be a whole number (got '$COUNT')" 2
+COUNT=$((10#$COUNT))
 
 rd() {  # file -> REPLY = its first line ("" when unreadable)
   REPLY=""
@@ -77,24 +81,28 @@ short_name() {  # cgroup dir -> REPLY = readable app name (unit suffix and insta
   for (( i = 0; i < 8; i++ )); do   # app-steam-5cde1568… -> app-steam, run-rdf93… -> run
     [[ "$n" == *-* ]] || break
     seg=${n##*-}
-    [[ "$seg" =~ ^r?[0-9a-f]{4,}$ ]] || break
+    [[ "$seg" =~ ^r?[0-9a-f]{4,}$ && "$seg" == *[0-9]* ]] || break
     n=${n%-*}
   done
   REPLY=${n:0:24}
 }
 
-top_child() {  # slice dir -> REPLY = "name:x.yG" of its largest child cgroup, or "-"
-  local d best=-1 name="" i=0
+top_child() {  # slice dir -> REPLY = "name:x.yG" of its largest app (grouped by short_name), or "-"
+  local d n cur best=-1 name="" i=0
+  local -A grp=()
   for d in "$1"/*/; do
     (( ++i > MAX_CHILDREN )) && break
     [[ -d "$d" ]] || continue
     rd "${d}memory.current"
     [[ "$REPLY" =~ ^[0-9]+$ ]] || continue
-    if (( REPLY > best )); then best=$REPLY; name=$d; fi
+    cur=$REPLY
+    short_name "$d"; n=$REPLY
+    [[ -n "$n" ]] || continue
+    grp[$n]=$(( ${grp[$n]:-0} + cur ))
+    if (( grp[$n] > best )); then best=${grp[$n]}; name=$n; fi
   done
   if (( best < 0 )); then REPLY="-"; return 0; fi
-  short_name "$name"; local n=$REPLY
-  gib "$best"; REPLY="$n:${REPLY}G"
+  gib "$best"; REPLY="$name:${REPLY}G"
 }
 
 meminfo() {  # -> AVAIL_B, SWAP_B (bytes; -1 when unreadable)
@@ -112,11 +120,11 @@ meminfo() {  # -> AVAIL_B, SWAP_B (bytes; -1 when unreadable)
   return 0
 }
 
-declare -A PREV=()
+declare -A PREV=() PREV_OOM=()
 LINE="" HOT=0 PSI_N=-1
 
 sample() {  # -> LINE (one sample), HOT (1 when this sample is hot)
-  local s dir cur high thr delta part m_psi io_psi cpu_psi parts="" seen=0
+  local s dir cur high thr delta oom part m_psi io_psi cpu_psi parts="" seen=0
   HOT=0
   psi "$PROC/pressure/memory" some; m_psi=$REPLY
   (( PSI_N >= HOT_PCT )) && HOT=1
@@ -143,7 +151,11 @@ sample() {  # -> LINE (one sample), HOT (1 when this sample is hot)
     (( delta < 0 )) && delta=0        # counter reset (slice re-created)
     PREV[$s]=$thr
     (( delta > 0 )) && HOT=1
+    event "$dir/memory.events" oom_kill; oom=$REPLY
+    [[ -n "${PREV_OOM[$s]:-}" && oom -gt PREV_OOM[$s] ]] && HOT=1
+    PREV_OOM[$s]=$oom
     psi "$dir/memory.pressure" some
+    (( PSI_N >= HOT_PCT )) && HOT=1
     part+=" throttle=$thr(+$delta) stall=$REPLY"
     top_child "$dir"
     part+=" top=$REPLY"

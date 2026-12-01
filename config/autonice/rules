@@ -40,7 +40,7 @@
 # Only background work is gated; anything running in a terminal is left alone.
 # Wait politely instead of being paused:  jobq <command>    (jobq -c dev ...)
 # See who holds what:                      jobq --status
-slots heavy 1
+slots heavy 2
 slots dev   2
 
 # tests, e2e, builds, headless browsers

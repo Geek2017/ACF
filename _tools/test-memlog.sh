@@ -62,6 +62,15 @@ put "$CG/app.slice/app-ynb\\x2dwidget.slice/memory.current" $((6 * G))
 out=$("$ML" once)
 has "\\x2d unescaped, word segment kept" "$out" "top=app-ynb-widget:6.0G"
 put "$CG/app.slice/app-ynb\\x2dwidget.slice/memory.current" $((G / 2))
+child app 'app-cafe.scope' $((5 * G))
+out=$("$ML" once)
+has "hex-letter word segment kept (not stripped as id)" "$out" "top=app-cafe:5.0G"
+rm -rf "$CG/app.slice/app-cafe.scope"
+child app 'app-claude-1111.scope' $((2 * G))
+child app 'app-claude-2222.scope' $((2 * G))
+out=$("$ML" once)
+has "split scopes of same app are summed for top=" "$out" "top=app-claude:4.0G"
+rm -rf "$CG/app.slice/app-claude-1111.scope" "$CG/app.slice/app-claude-2222.scope"
 
 echo "afc-memlog: HOT"
 pressure "$PR/pressure/memory" 34.12
@@ -74,6 +83,10 @@ pressure "$PR/pressure/io" 10.00
 out=$("$ML" once)
 has "disk stall at exactly 10% is HOT (boundary)" "$out" "HOT mem=9% io=10%"
 pressure "$PR/pressure/io" 0.00
+pressure "$CG/app.slice/memory.pressure" 12.50
+out=$("$ML" once)
+has "slice memory stall >= 10% is HOT" "$out" "HOT mem=9% io=0%"
+pressure "$CG/app.slice/memory.pressure" 0.00
 
 echo "afc-memlog: run, throttle count between samples"
 log="$T_/run.log"
@@ -108,6 +121,16 @@ for bad_env in "AFC_MEMLOG_SLOW=0" "AFC_MEMLOG_SLOW=abc" "AFC_MEMLOG_FAST=31" "A
   env "$bad_env" "$ML" once >/dev/null 2>&1; rc=$?
   [[ $rc -eq 2 ]] && ok "rejects $bad_env" || bad "rejects $bad_env" "rc=$rc"
 done
+out=$(AFC_MEMLOG_SLOW=08 AFC_MEMLOG_FAST=04 "$ML" once 2>&1); rc=$?
+[[ $rc -eq 0 ]] && ok "leading-zero decimal settings (08/04) accepted without octal error" || bad "leading-zero settings" "rc=$rc $out"
+log_oom="$T_/oom.log"
+AFC_MEMLOG_COUNT=2 AFC_MEMLOG_SLOW=3 AFC_MEMLOG_FAST=1 timeout 20 "$ML" run > "$log_oom" 2>&1 &
+rp=$!
+for _ in $(seq 1 50); do [[ -s "$log_oom" ]] && break; sleep 0.1; done
+printf 'low 0\nhigh 5\nmax 1\noom 1\noom_kill 1\n' > "$CG/app.slice/memory.events"
+wait "$rp"; rc=$?
+l2=$(sed -n 2p "$log_oom")
+[[ $rc -eq 0 ]] && has "oom_kill delta marks sample HOT" "$l2" "<4>HOT " || bad "oom_kill delta marks sample HOT" "rc=$rc $l2"
 "$ML" >/dev/null 2>&1; rc=$?; [[ $rc -eq 2 ]] && ok "no argument: usage, exit 2" || bad "no argument: exit 2" "rc=$rc"
 "$ML" bogus >/dev/null 2>&1; rc=$?; [[ $rc -eq 2 ]] && ok "unknown argument: exit 2" || bad "unknown argument: exit 2" "rc=$rc"
 
@@ -116,6 +139,8 @@ code=$(grep -v '^[[:space:]]*#' "$ML" | sed 's/[[:space:]]#.*$//')   # code only
 if grep -qE '\$\([^(]|`|(^|[^_])sleep ' <<<"$code"; then bad "loop forks nothing" "found \$( , backtick or sleep"; else ok "no command substitution or sleep (forks nothing)"; fi
 grep -q '^Slice=session.slice' "$UNIT" && ok "unit runs outside the capped app.slice" || bad "unit slice" "Slice=session.slice missing"
 grep -q '^MemoryMax=' "$UNIT" && ok "unit has its own memory cap" || bad "unit cap" "MemoryMax missing"
+grep -q 'GUARD=.*afc-memlog' "$HERE/_tools/install.sh" && ok "install.sh copies afc-memlog via GUARD" || bad "install.sh GUARD" "afc-memlog missing from GUARD"
+grep -q 'afc-memlog\.service' "$HERE/_tools/collect.sh" && ok "collect.sh tracks afc-memlog.service" || bad "collect.sh" "afc-memlog.service missing"
 
 echo "afc-memlog: this machine (read-only)"
 CGR="/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service"

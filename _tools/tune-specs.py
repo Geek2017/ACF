@@ -56,30 +56,30 @@ def compute_limits(ram_mib, cpus, desktop=True):
     ram_mib = max(2048, int(ram_mib))
     cpus = max(1, int(cpus))
 
-    # CPU: leave ~40% of cores free for desktop UI; ~20% free on headless/WSL.
+    # CPU: leave ~25% of cores reserved for desktop UI (plus CPUWeight=20 yields 5:1); ~20% on headless.
     if cpus == 1:
         agents_cpu = 80 if desktop else 90
     elif desktop:
-        agents_cpu = _clamp(_round_step(cpus * 60, 50), 100, (cpus - 1) * 100)
+        agents_cpu = _clamp(_round_step(cpus * 75, 50), 100, (cpus - 1) * 100)
     else:
         agents_cpu = _clamp(_round_step(cpus * 80, 50), 100, cpus * 100 - 50)
     council_cpu = _clamp(_round_step(agents_cpu * 0.85, 50), 100, agents_cpu)
 
-    # Memory: keep hard ceilings strictly within host RAM.
+    # Memory: keep hard ceilings strictly within host RAM (zero overcommit).
     if desktop:
         acchat_max = _clamp(_round_step(ram_mib * 0.095, 128), 512, 4096)
         acchat_high = max(384, _round_step(acchat_max * 0.88, 128))
-        agents_high = _clamp(_round_step(ram_mib * 0.51, 256), 1024, int(ram_mib * 0.60))
+        agents_high = _clamp(_round_step(ram_mib * 0.41, 256), 1024, int(ram_mib * 0.50))
         agents_max = agents_high + _clamp(_round_step(ram_mib * 0.025, 256), 256, 2048)
         budget_max = int(ram_mib * 0.975)
         avail_for_app = max(512, budget_max - agents_max - acchat_max)
-        app_max = _clamp(_round_step(avail_for_app, 256), 512, max(512, int(ram_mib * 0.42)))
+        app_max = _clamp(_round_step(avail_for_app, 256), 512, max(512, int(ram_mib * 0.48)))
         # Enforce strict sum invariant: agents_max + app_max + acchat_max <= ram_mib.
         while agents_max + app_max + acchat_max > ram_mib and app_max > 512:
             app_max -= 256
         while agents_max + app_max + acchat_max > ram_mib and agents_max > agents_high:
             agents_max -= 256
-        app_margin = _clamp(_round_step(app_max * 0.07, 256), 256, 1024)
+        app_margin = _clamp(_round_step(app_max * 0.05, 256), 256, 1024)
         app_high = max(384, app_max - app_margin)
     else:
         acchat_max = 0
@@ -104,7 +104,7 @@ def compute_limits(ram_mib, cpus, desktop=True):
     # autonice concurrency slots: scale gently with both cores and RAM.
     if cpus >= 16 and ram_mib >= 48 * 1024:
         slots_heavy = 3
-    elif cpus >= 8 and ram_mib >= 28 * 1024:
+    elif cpus >= 6 and ram_mib >= 20 * 1024:
         slots_heavy = 2
     else:
         slots_heavy = 1

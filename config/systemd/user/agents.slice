@@ -4,13 +4,15 @@ Description=Capped CPU group for AI agents and builds (autonice moves them here)
 [Slice]
 # 100% = one core. The fleet gets at most this much of your 6 cores, no matter how much work it starts.
 # Change the number and run: systemctl --user daemon-reload
-# 2026-11-27: 350% (3.5 cores) keeps 14-20 panes snappy while leaving 2.5 cores for desktop UI.
-CPUQuota=350%
+# 2026-12-02: 450% (4.5 cores) + CPUWeight=20 uses idle cores while keeping 1.5 cores reserved and
+# yielding 5:1 to desktop UI (weight 100) whenever you interact.
+CPUQuota=450%
+CPUWeight=20
 
-# Memory: slow a runaway agent down at 12 GB, kill it alone at 12.5 GB.
-# Hard max sum: agents 12.5G + app 8G + acchat 2.25G = 22.75 GiB <= 23 GiB RAM.
-MemoryHigh=12G
-MemoryMax=12800M
+# Memory: slow a runaway agent down at 9.5 GB, kill it alone at 10 GB.
+# Hard max sum: agents 10G + app 10.5G + acchat 2.25G = 22.75 GiB <= 23 GiB RAM (zero overcommit).
+MemoryHigh=9728M
+MemoryMax=10G
 
 # Swap: at most 512 MB. Overflow hits MemoryMax=12.5G fast instead of filling zram/swapfile.
 MemorySwapMax=512M

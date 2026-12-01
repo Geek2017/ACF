@@ -140,7 +140,7 @@ kwin_logo() {
 MAC=0; [[ "$(uname -s)" == Darwin ]] && MAC=1
 DESKTOP=1; (( MAC )) && DESKTOP=0
 if [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then DESKTOP=0; fi
-GUARD=" autonice jobq keepawake-agents "
+GUARD=" autonice jobq keepawake-agents afc-memlog "
 for f in "$HERE"/bin/*; do
   [[ -f "$f" ]] || continue            # not a program: a __pycache__ left by python3, say
   b=$(basename "$f")
