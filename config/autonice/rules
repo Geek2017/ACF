@@ -92,5 +92,5 @@ turn dev 20s
 
 # The express lane (agents-express.slice, Alt+E / agents --express): its jobs use these slots instead,
 # so they never wait behind the fleet's jobs, but a tab on the lane still cannot run them all at once.
-slots heavy-x 1
-slots dev-x   1
+slots heavy-x 2
+slots dev-x   2

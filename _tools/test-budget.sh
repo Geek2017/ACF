@@ -182,6 +182,14 @@ a_dry, _ = budget.evaluate_pane(
     notify_fn=lambda p, b, n, r: notified.append((n, r)),
 )
 assert a_dry == "would-nudge" and not delivered and not notified, a_dry
+# 11. Default runtime limit is 20m (1200s) and honors AFC_BUDGET_MINUTES override
+os.environ.pop("AFC_BUDGET_MINUTES", None)
+assert budget.runtime_limit_sec() == 1200, budget.runtime_limit_sec()
+os.environ["AFC_BUDGET_MINUTES"] = "15"
+assert budget.runtime_limit_sec() == 900, budget.runtime_limit_sec()
+os.environ["AFC_BUDGET_MINUTES"] = "off"
+assert budget.runtime_limit_sec() == 0, budget.runtime_limit_sec()
+os.environ.pop("AFC_BUDGET_MINUTES", None)
 print("OK")
 PY
 )

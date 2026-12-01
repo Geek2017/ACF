@@ -184,6 +184,8 @@ def transform(relpath, content, lim):
     if norm == "config/autonice/rules":
         content = _sub_slot(content, "heavy", lim["slots_heavy"])
         content = _sub_slot(content, "dev", lim["slots_dev"])
+        content = _sub_slot(content, "heavy-x", lim["slots_heavy"])
+        content = _sub_slot(content, "dev-x", lim["slots_dev"])
         return content
     return content
 
