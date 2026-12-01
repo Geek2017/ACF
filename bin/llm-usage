@@ -399,7 +399,13 @@ def agy_read(acct):
     """Ask agy for its quota. -> None, or a short reason it could not be read."""
     folder = account_dir("agy", acct, HOME)
     os.makedirs(CACHE, mode=0o700, exist_ok=True)
-    env = dict(TMUX_ENV, HOME=folder, GEMINI_FORCE_FILE_STORAGE="true")
+    env = dict(TMUX_ENV, HOME=folder)
+    for k in ("GEMINI_FORCE_FILE_STORAGE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"):
+        env.pop(k, None)    # inherited from an agent on an extra account
+    if folder != HOME:      # an extra account: its own token file, never main's keyring sign-in (agents: tool_run)
+        if not os.path.exists(f"{folder}/.gemini/antigravity-cli/antigravity-oauth-token"):
+            return "no data: agy not signed in"
+        env["GEMINI_FORCE_FILE_STORAGE"] = env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "true"
     # On a signed-out account `agy -p` starts a Google sign-in and opens it in the browser. A hidden read
     # must never do that: on 2026-11-13, after a /logout in the chat, these reads opened a new sign-in page
     # every 15-30 seconds while the operator was trying to sign in. The folder below holds do-nothing

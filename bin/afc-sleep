@@ -1,0 +1,83 @@
+#!/usr/bin/env -S python3 -I
+"""afc-sleep: put idle fleet agents to sleep (their memory is freed) and wake them on their own chat.
+
+  afc-sleep sleep PANE|@name|all [--dry-run] [--force]
+                                 put that agent to sleep; all = every Claude pane that is idle now
+  afc-sleep wake PANE|@name [--dry-run]
+                                 wake a sleeping agent on its own chat (Enter in its split does the same)
+  afc-sleep tick [--dry-run]     one auto-sleep look (the fleet's watcher runs it once a minute)
+  afc-sleep status               sleeping panes, and how long each Claude pane has been at rest
+
+A pane that works, waits for you, holds unsent text or runs background agents is never put to sleep.
+--force only skips the check for an open prompt box. Auto-sleep: `auto-sleep <hours>|off` in
+~/.config/agents/settings (default 4).
+"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HERE, "..", "lib", "afc"), os.path.join(os.path.expanduser("~"), ".local", "lib", "afc")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+import sleep  # noqa: E402
+
+
+def usage(code=2):
+    print(__doc__.strip(), file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def _span(seconds):
+    m = int(seconds // 60)
+    return f"{m // 60} h {m % 60} min" if m >= 60 else f"{m} min"
+
+
+def _status():
+    wait = sleep.idle_seconds()
+    after = f"sleeps after {_span(wait)} at rest" if wait else "auto-sleep is off"
+    # with auto-sleep off nobody keeps the rest timers, so only the sleeping panes are true
+    rows = [r for r in sleep.status_rows() if r["asleep"] or wait]
+    if not rows:
+        print(f"no sleeping panes, no rest timers yet ({after})")
+        return 0
+    for r in rows:
+        if r["asleep"]:
+            since = time.strftime("%F %H:%M", time.localtime(int(r["since"]))) if r["since"].isdigit() else "?"
+            print(f"{r['pane']}\t{r['who']}\tasleep since {since}\t{r['tool']}\tchat {r['chat']}")
+        else:
+            print(f"{r['pane']}\t{r['who']}\tawake, at rest {_span(r['rest'])} ({after})")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return usage(0 if argv else 2)
+    cmd, args = argv[0], argv[1:]
+    dry = "--dry-run" in args
+    force = "--force" in args
+    pos = [a for a in args if a not in ("--dry-run", "--force")]
+    if cmd == "status" and not pos:
+        return _status()
+    if cmd == "tick" and not pos:
+        for pane_id, act in sleep.tick(dry_run=dry):
+            print(f"{pane_id}\t{act}")
+        return 0
+    if cmd == "sleep" and pos == ["all"]:
+        lines = sleep.sleep_all(dry_run=dry)
+        print("\n".join(lines) if lines else "no Claude pane is running")
+        return 0
+    if cmd in ("sleep", "wake") and len(pos) == 1:
+        pane = sleep.resolve(pos[0], sleep.list_sleep_panes())
+        print(sleep.sleep_pane(pane, force=force, dry_run=dry) if cmd == "sleep"
+              else sleep.wake_pane(pane, dry_run=dry))
+        return 0
+    return usage()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (sleep.SleepError, OSError) as e:
+        print(f"afc-sleep: {e}", file=sys.stderr)
+        sys.exit(1)

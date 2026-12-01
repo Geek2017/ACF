@@ -162,6 +162,342 @@ PY
 check "held run.lock skips cleanly with exit 0 instead of blocking or failing" \
   '[[ "$lock_out" == *"rc=0"* && "$lock_out" == *"another afc-logs run is going"* ]]' "$lock_out"
 
+echo "6. Audit-safe project memory reset (epochs, Claude memory archive, undo)"
+SLUG=$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9-]","-",os.path.abspath(sys.argv[1])))' "$PROJ")
+CMEM="$H/.claude/projects/$SLUG/memory"
+mkdir -p "$CMEM"
+printf '# Memory\nold fact\n' > "$CMEM/MEMORY.md"
+printf 'stale note\n' > "$CMEM/stale.md"
+
+dry_rst=$(run_logs reset "$PROJ" --dry-run 2>&1)
+check "reset --dry-run leaves Claude memory and epochs untouched" \
+  '[[ "$dry_rst" == *"DRY RUN:"* && -f "$CMEM/MEMORY.md" && -f "$CMEM/stale.md" ]]' "$dry_rst"
+
+rst_out=$(run_logs reset "$PROJ" --label "v2 pivot" --note "Fresh start" 2>&1)
+sum_after=$(cat "$PROJ/logs/acf/SUMMARY.md" 2>/dev/null || true)
+check "reset creates Epoch #1, archives Claude memory, and clears SUMMARY.md orientation" \
+  '[[ "$rst_out" == *"Started Epoch #1"* && ! -e "$CMEM/MEMORY.md" && ! -e "$CMEM/stale.md" && "$sum_after" == *"Active Epoch:** #1"* && "$sum_after" == *"v2 pivot"* && "$sum_after" == *"Fresh start"* && "$sum_after" != *"Audit codex migration"* && -f "$PROJ/CLAUDE.md" ]]' \
+  "$rst_out"
+
+# Audit log untouched + deleting SUMMARY.md rebuilds clean (still respects epoch)
+rm -f "$PROJ/logs/acf/SUMMARY.md"
+reb_out=$(run_logs summary "$PROJ" --stdout 2>&1)
+audit_cnt=$(python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT count(*) FROM threads").fetchone()[0])' "$DB")
+check "audit DB keeps all threads and rebuilt SUMMARY.md stays clean after deletion" \
+  '[[ "$audit_cnt" == "3" && "$reb_out" == *"Active Epoch:** #1"* && "$reb_out" != *"Audit codex migration"* ]]' \
+  "cnt=$audit_cnt"
+
+# New post-epoch session appears in SUMMARY.md while old stays hidden from orientation
+NEW_SRC="$H/.codex/sessions/2026/11/25/rollout-2099-01-01T00-00-00-44444444-4444-4444-4444-444444444444.jsonl"
+cat > "$NEW_SRC" <<EOF
+{"timestamp":"2099-01-01T00:00:00Z","type":"session_meta","payload":{"id":"44444444-4444-4444-4444-444444444444","cwd":"$PROJ"}}
+{"timestamp":"2099-01-01T00:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Post-epoch clean feature"}]}}
+{"timestamp":"2099-01-01T00:00:04Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done in epoch 1."}]}}
+EOF
+run_logs run --force >/dev/null 2>&1
+post_sum=$(run_logs summary "$PROJ" --stdout 2>&1)
+old_srch=$(cd "$PROJ" && run_logs search "codex migration" 2>&1)
+check "post-epoch session shows in SUMMARY.md while pre-epoch stays searchable for audits" \
+  '[[ "$post_sum" == *"Post-epoch clean feature"* && "$post_sum" != *"Audit codex migration"* && "$old_srch" == *"codex migration"* ]]' \
+  "$post_sum"
+
+ep_out=$(run_logs epochs "$PROJ" 2>&1)
+check "epochs command lists active Epoch #1" \
+  '[[ "$ep_out" == *"#1"* && "$ep_out" == *"ACTIVE"* && "$ep_out" == *"v2 pivot"* ]]' "$ep_out"
+
+undo_out=$(run_logs reset "$PROJ" --undo 2>&1)
+undo_sum=$(run_logs summary "$PROJ" --stdout 2>&1)
+check "reset --undo restores Claude memory and full SUMMARY.md history" \
+  '[[ "$undo_out" == *"Undid Epoch #1"* && -f "$CMEM/MEMORY.md" && -f "$CMEM/stale.md" && "$undo_sum" == *"Audit codex migration"* ]]' \
+  "$undo_out"
+
+(run_logs reset "$PROJ" --undo >/dev/null 2>&1); undo_rc=$?
+check "reset --undo with no active epoch fails cleanly (non-zero)" '[[ $undo_rc -ne 0 ]]' "rc=$undo_rc"
+
+echo "7. Adversarial reset hardening (flags, missing DIR, manifest collision, containment, corrupt DB, # path, ghosts, resumed thread)"
+help_out=$(run_logs reset --help 2>&1); help_rc=$?
+bad_flag_out=$(run_logs reset "$PROJ" --dryrun 2>&1); bad_flag_rc=$?
+check "reset --help prints usage and unknown --dryrun exits 2 without creating an epoch" \
+  '[[ $help_rc -eq 0 && "$help_out" == *"Usage: afc-logs reset"* && $bad_flag_rc -eq 2 && "$bad_flag_out" == *"unknown option"* && "$(run_logs epochs "$PROJ" 2>&1)" != *"ACTIVE"* ]]' \
+  "help_rc=$help_rc bad_rc=$bad_flag_rc"
+
+miss_out=$(run_logs reset "$T/does-not-exist" 2>&1); miss_rc=$?
+check "missing explicit DIR fails non-zero and never resets HOME log" \
+  '[[ $miss_rc -ne 0 && "$miss_out" == *"no such project folder"* && ! -e "$H/logs/acf/acf.db" ]]' \
+  "rc=$miss_rc out=$miss_out"
+
+# Source file named manifest.json + undo --dry-run + restore conflict keeps epoch active + retry succeeds
+printf '{"user_mem":1}\n' > "$CMEM/manifest.json"
+chmod 600 "$CMEM/manifest.json"
+run_logs reset "$PROJ" --label "collision-test" >/dev/null 2>&1
+udry_out=$(run_logs reset "$PROJ" --undo --dry-run 2>&1); udry_rc=$?
+cdry_out=$(run_logs reset "$PROJ" --clear --dry-run 2>&1); cdry_rc=$?
+check "undo --dry-run and clear --dry-run leave active epoch and archived files untouched" \
+  '[[ $udry_rc -eq 0 && "$udry_out" == *"DRY RUN: would undo"* && $cdry_rc -eq 0 && "$cdry_out" == *"DRY RUN: would clear"* && ! -e "$CMEM/manifest.json" && "$(run_logs epochs "$PROJ" 2>&1)" == *"ACTIVE"* ]]' \
+  "udry=$udry_out cdry=$cdry_out"
+
+# Unrecoverable symlink conflict on MEMORY.md must refuse undo and keep epoch active; clearing it lets retry restore
+ln -s "$T/outside-target.md" "$CMEM/MEMORY.md"
+conf_out=$(run_logs reset "$PROJ" --undo 2>&1); conf_rc=$?
+check "symlink conflict refuses undo and keeps epoch active" \
+  '[[ $conf_rc -ne 0 && "$conf_out" == *"restore conflict"* && "$(run_logs epochs "$PROJ" 2>&1)" == *"ACTIVE"* ]]' \
+  "rc=$conf_rc out=$conf_out"
+rm -f "$CMEM/MEMORY.md"
+# Live normal post-reset MEMORY.md is safely parked (zero loss) while archived MEMORY.md + user manifest.json restore
+printf 'live post-reset note\n' > "$CMEM/MEMORY.md"
+retry_out=$(run_logs reset "$PROJ" --undo 2>&1); retry_rc=$?
+check "undo safely parks live post-reset MEMORY.md and restores archived MEMORY.md + manifest.json" \
+  '[[ $retry_rc -eq 0 && "$retry_out" == *"parked 1 live file(s)"* && "$(cat "$CMEM/manifest.json" 2>/dev/null)" == *"user_mem"* && "$(cat "$CMEM/MEMORY.md" 2>/dev/null)" != *"live post-reset note"* ]]' \
+  "rc=$retry_rc out=$retry_out"
+
+# Corrupt acf.db fails BEFORE moving Claude memory
+CORR="$T/corrupt-proj"; mkdir -p "$CORR/logs/acf"
+CSLUG=$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9-]","-",os.path.abspath(sys.argv[1])))' "$CORR")
+CCMEM="$H/.claude/projects/$CSLUG/memory"; mkdir -p "$CCMEM"
+printf 'keep me\n' > "$CCMEM/MEMORY.md"
+printf 'not a sqlite db' > "$CORR/logs/acf/acf.db"
+corr_out=$(run_logs reset "$CORR" 2>&1); corr_rc=$?
+check "corrupt acf.db fails cleanly without archiving Claude memory" \
+  '[[ $corr_rc -ne 0 && -f "$CCMEM/MEMORY.md" ]]' "rc=$corr_rc out=$corr_out"
+
+# Path containing '#' works with SQLite URI open_db + summary refresh + EXDEV mode preservation + manifest containment + ghosts/resumed thread
+HASHPROJ="$T/proj#sharp"; mkdir -p "$HASHPROJ"
+hash_out=$(run_logs reset "$HASHPROJ" --label "hash-ok" 2>&1); hash_rc=$?
+check "project path with '#' resets and refreshes SUMMARY.md cleanly" \
+  '[[ $hash_rc -eq 0 && -f "$HASHPROJ/logs/acf/SUMMARY.md" && "$(cat "$HASHPROJ/logs/acf/SUMMARY.md")" == *"hash-ok"* ]]' \
+  "rc=$hash_rc out=$hash_out"
+
+adv_py=$(python3 - "$LOGS" "$H" "$PROJ" "$T" <<'PY'
+import importlib.machinery, importlib.util, json, os, sqlite3, stat, sys
+logs_bin, home, proj, tmp = sys.argv[1:]
+os.environ["HOME"] = home
+loader = importlib.machinery.SourceFileLoader("afc_logs_adv", logs_bin)
+spec = importlib.util.spec_from_loader("afc_logs_adv", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+
+# 1. Tampered manifest containment check
+arch = os.path.join(proj, "logs", "acf", "memory-archive", "tampered")
+os.makedirs(os.path.join(arch, "files"), exist_ok=True)
+evil_src = os.path.join(arch, "files", "pwn.md")
+open(evil_src, "w").write("x")
+escape_tgt = os.path.join(tmp, "escaped.md")
+with open(os.path.join(arch, "manifest.json"), "w") as f:
+    json.dump({"moved": [{"src": escape_tgt, "dst": evil_src}]}, f)
+r_cnt, r_conf = m.restore_claude_memory(proj, arch, dry=False)
+assert r_cnt == 0 and r_conf and not os.path.exists(escape_tgt), (r_cnt, r_conf)
+
+# 2. EXDEV fallback preserves 0600 permissions
+sec_src = os.path.join(tmp, "secret600.md")
+sec_dst = os.path.join(tmp, "secret600-moved.md")
+open(sec_src, "w").write("topsecret")
+os.chmod(sec_src, 0o600)
+orig_replace = m.os.replace
+def fail_exdev(a, b): raise OSError(18, "EXDEV")
+m.os.replace = fail_exdev
+try:
+    m._move_file_safe(sec_src, sec_dst)
+finally:
+    m.os.replace = orig_replace
+assert (os.stat(sec_dst).st_mode & 0o777) == 0o600, oct(os.stat(sec_dst).st_mode)
+
+# 3. 40 ghost rows cannot hide valid sessions + resumed pre-epoch thread shows post-epoch title & counts
+gproj = os.path.join(tmp, "ghost-proj")
+os.makedirs(gproj, exist_ok=True)
+st = m.Store(gproj).open()
+# Pre-epoch thread resumed post-epoch
+st.db.execute("INSERT INTO threads (id, tool, account, title, first_ts, last_ts) VALUES (?,?,?,?,?,?)",
+              ("claude:resumed", "claude", "nick", "OLD PRE-EPOCH TITLE", "2026-11-01T00:00:00Z", "2026-12-02T00:00:00Z"))
+st.db.execute("INSERT INTO entries (thread, ts, kind, who, text) VALUES (?,?,?,?,?)",
+              ("claude:resumed", "2026-11-01T00:00:01Z", "user", "user", "old prompt"))
+st.db.execute("INSERT INTO entries (thread, ts, kind, who, text) VALUES (?,?,?,?,?)",
+              ("claude:resumed", "2026-12-02T00:00:00Z", "user", "user", "NEW POST-EPOCH PROMPT"))
+# 40 empty ghost rows newer than the valid thread
+for i in range(40):
+    gid = f"claude:ghost-{i:02d}"
+    st.db.execute("INSERT INTO threads (id, tool, account, title, first_ts, last_ts) VALUES (?,?,?,?,?,?)",
+                  (gid, "claude", "nick", gid, "2026-12-03T00:00:00Z", f"2026-12-03T00:00:{i:02d}Z"))
+st.db.execute("INSERT INTO epochs (ts, label, note, archive_dir, active) VALUES (?,?,?,?,1)",
+              ("2026-12-01T00:00:00Z", "clean-ep", "", ""))
+st.db.commit(); st.db.close()
+m.refresh_project_summary(gproj, max_lines=25)
+stxt = open(os.path.join(gproj, "logs", "acf", "SUMMARY.md")).read()
+assert "NEW POST-EPOCH PROMPT" in stxt and "(1u/0t)" in stxt, stxt
+assert "OLD PRE-EPOCH TITLE" not in stxt and "claude:ghost-" not in stxt, stxt
+# 4. Partial archive failure (OSError on 2nd file) rolls back 1st file cleanly and creates zero epochs
+pproj = os.path.join(tmp, "partial-arch-proj")
+os.makedirs(pproj, exist_ok=True)
+pslug = m._claude_project_slug(os.path.abspath(pproj))
+pmem = os.path.join(home, ".claude", "projects", pslug, "memory")
+os.makedirs(pmem, exist_ok=True)
+f1 = os.path.join(pmem, "a_first.md")
+f2 = os.path.join(pmem, "b_second.md")
+open(f1, "w").write("first-data")
+open(f2, "w").write("second-data")
+orig_move = m._move_file_safe
+calls = [0]
+def fail_on_second(s, d):
+    calls[0] += 1
+    if calls[0] == 2:
+        raise OSError(28, "No space left on device")
+    return orig_move(s, d)
+m._move_file_safe = fail_on_second
+try:
+    raised = False
+    try:
+        m.reset_project_memory(pproj, label="should-rollback")
+    except OSError:
+        raised = True
+finally:
+    m._move_file_safe = orig_move
+assert raised, "expected OSError on 2nd archive move"
+assert os.path.isfile(f1) and open(f1).read() == "first-data", "1st file must roll back to Claude memory"
+assert os.path.isfile(f2) and open(f2).read() == "second-data", "2nd file must remain in Claude memory"
+pdb = m.open_db(pproj)
+assert pdb is None or len(m.list_epochs(pdb)) == 0, "must leave zero epochs on partial archive failure"
+if pdb: pdb.close()
+print("OK")
+PY
+)
+check "manifest containment, EXDEV 0600 mode, SQL ghost filter, resumed thread, and partial-archive rollback all hold" \
+  '[[ "$adv_py" == "OK" ]]' "$adv_py"
+
+# --label followed by another flag (--dry-run) must exit 2 and never create an epoch
+ep_count() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT count(*) FROM epochs").fetchone()[0])' "$1"; }
+ep_before=$(ep_count "$PROJ/logs/acf/acf.db")
+lblflag_out=$(run_logs reset "$PROJ" --label --dry-run 2>&1); lblflag_rc=$?
+ep_after=$(ep_count "$PROJ/logs/acf/acf.db")
+eq_out=$(run_logs reset "$PROJ" --label=-v2 --dry-run 2>&1); eq_rc=$?
+ep_after_eq=$(ep_count "$PROJ/logs/acf/acf.db")
+check "reset --label --dry-run exits 2 without mutating; --label=-v2 --dry-run parses cleanly" \
+  '[[ $lblflag_rc -eq 2 && "$ep_before" =~ ^[0-9]+$ && "$ep_after" == "$ep_before" && $eq_rc -eq 0 && "$ep_after_eq" == "$ep_before" ]]' \
+  "rc1=$lblflag_rc rc2=$eq_rc ep=$ep_before/$ep_after/$ep_after_eq out=$lblflag_out"
+
+echo "8. Multi-epoch 5x reset + isolated restore (#2, #5, #0) + immutable archive swap"
+M5="$T/proj-5x"; mkdir -p "$M5/.git"
+M5_SLUG=$(python3 -c 'import os,re,sys; print(re.sub(r"[^A-Za-z0-9-]","-",os.path.abspath(sys.argv[1])))' "$M5")
+M5_MEM="$H/.claude/projects/$M5_SLUG/memory"; mkdir -p "$M5_MEM"
+
+m5_py=$(python3 - "$LOGS" "$H" "$M5" "$M5_MEM" <<'PY'
+import importlib.machinery, importlib.util, os, sqlite3, subprocess, sys
+logs_bin, home, proj, cmem = sys.argv[1:]
+os.environ["HOME"] = home
+loader = importlib.machinery.SourceFileLoader("afc_logs_5x", logs_bin)
+spec = importlib.util.spec_from_loader("afc_logs_5x", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+
+def add_log(tid, ts, title):
+    st = m.Store(proj).open()
+    st.db.execute("INSERT INTO threads (id, tool, account, title, first_ts, last_ts) VALUES (?,?,?,?,?,?)",
+                  (tid, "claude", "nick", title, ts, ts))
+    st.db.execute("INSERT INTO entries (thread, ts, kind, who, text) VALUES (?,?,?,?,?)",
+                  (tid, ts, "user", "user", title))
+    st.db.commit(); st.db.close()
+
+# Baseline #0 + 5 resets with distinct logs (L0..L5) and Claude memory (M0..M5)
+add_log("claude:L0", "2026-12-01T01:00:00Z", "BATCH_L0_BASELINE")
+open(os.path.join(cmem, "MEMORY.md"), "w").write("MEM_M0_BASELINE\n")
+for k in range(1, 6):
+    r = m.reset_project_memory(proj, label=f"ep-{k}")
+    assert r["epoch_id"] == k, r
+    add_log(f"claude:L{k}", f"2099-01-0{k}T00:00:05Z", f"BATCH_L{k}_WORK")
+    open(os.path.join(cmem, "MEMORY.md"), "w").write(f"MEM_M{k}_STATE\n")
+
+# Dry-run restore #2 mutates nothing
+dres = m.restore_project_epoch(proj, 2, dry=True)
+assert dres["ok"] and dres["dry"] and dres["parked_count"] == 1 and dres["restored_count"] == 1, dres
+assert open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_M5_STATE\n"
+
+# Restore #2: live memory becomes M2, M5 safely parked, SUMMARY shows ONLY L2 (not L3..L5)
+r2 = m.restore_project_epoch(proj, 2)
+assert r2["ok"] and r2["epoch_id"] == 6 and r2["parked_count"] == 1 and r2["restored_count"] == 1, r2
+assert open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_M2_STATE\n"
+assert os.path.isfile(os.path.join(r2["archive_dir"], "files", "MEMORY.md"))
+assert open(os.path.join(r2["archive_dir"], "files", "MEMORY.md")).read() == "MEM_M5_STATE\n"
+s2 = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L2_WORK" in s2, s2
+for hidden in ("BATCH_L0_BASELINE", "BATCH_L1_WORK", "BATCH_L3_WORK", "BATCH_L4_WORK", "BATCH_L5_WORK"):
+    assert hidden not in s2, f"{hidden} leaked into isolated E2 SUMMARY:\n{s2}"
+
+# New post-restore work L6 joins L2 while L3..L5 stay hidden, and acf.db keeps all 7 batches
+add_log("claude:L6", "2099-01-09T00:00:05Z", "BATCH_L6_AFTER_RESTORE2")
+m.refresh_project_summary(proj)
+s2_plus = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L2_WORK" in s2_plus and "BATCH_L6_AFTER_RESTORE2" in s2_plus, s2_plus
+assert "BATCH_L5_WORK" not in s2_plus and "BATCH_L3_WORK" not in s2_plus, s2_plus
+db = m.open_db(proj)
+assert db.execute("SELECT count(*) FROM threads").fetchone()[0] == 7
+db.close()
+
+# Jump forward back to #5 using M5 archived during restore #2
+r5 = m.restore_project_epoch(proj, 5)
+assert r5["ok"] and open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_M5_STATE\n", r5
+s5 = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L5_WORK" in s5 and "BATCH_L2_WORK" not in s5, s5
+
+# Restore baseline #0 -> M0 + L0 isolated
+r0 = m.restore_project_epoch(proj, 0)
+assert r0["ok"] and open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_M0_BASELINE\n", r0
+s0 = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L0_BASELINE" in s0 and "BATCH_L5_WORK" not in s0, s0
+
+# Restore #2 a SECOND time -> proves immutable archive stays reusable
+r2_again = m.restore_project_epoch(proj, 2)
+assert r2_again["ok"] and open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_M2_STATE\n", r2_again
+
+# Restore #2 with --merge -> includes L2..L6 merged forward
+r2m = m.restore_project_epoch(proj, 2, merge=True)
+assert r2m["ok"], r2m
+sm = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L2_WORK" in sm and "BATCH_L5_WORK" in sm and "BATCH_L6_AFTER_RESTORE2" in sm, sm
+assert "BATCH_L0_BASELINE" not in sm and "BATCH_L1_WORK" not in sm, sm
+
+# Undo parks extra post-reset files AND keeps undone epoch restorable (logs + memory)
+open(os.path.join(cmem, "MEMORY.md"), "w").write("MEM_UNDO_TEST\n")
+open(os.path.join(cmem, "extra_post.md"), "w").write("EXTRA_UNDO_FILE\n")
+add_log("claude:L7", "2099-01-10T00:00:05Z", "BATCH_L7_BEFORE_UNDO")
+u10 = m.undo_project_reset(proj)
+assert u10["ok"] and u10["undone_id"] == 10 and u10["parked"] == 2, u10
+assert not os.path.exists(os.path.join(cmem, "extra_post.md")), "undo must park extra post-reset files"
+assert open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_M2_STATE\n"
+# Restoring undone #10 recovers both BATCH_L7_BEFORE_UNDO and extra_post.md
+r10 = m.restore_project_epoch(proj, 10)
+assert r10["ok"] and os.path.isfile(os.path.join(cmem, "extra_post.md")), r10
+assert open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_UNDO_TEST\n"
+s10 = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L7_BEFORE_UNDO" in s10 and "BATCH_L2_WORK" in s10, s10
+
+# Clear all epochs, then restore latest unclosed epoch (#11): keeps live memory & open_from logs
+add_log("claude:L8", "2099-01-11T00:00:05Z", "BATCH_L8_AFTER_R10")
+open(os.path.join(cmem, "MEMORY.md"), "w").write("MEM_LIVE_LATEST\n")
+clr = m.undo_project_reset(proj, clear_all=True)
+assert clr["ok"], clr
+r11 = m.restore_project_epoch(proj, 11)
+assert r11["ok"] and r11.get("memory_live") and open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_LIVE_LATEST\n", r11
+s11 = open(os.path.join(proj, "logs", "acf", "SUMMARY.md")).read()
+assert "BATCH_L8_AFTER_R10" in s11 and "BATCH_L0_BASELINE" not in s11, s11
+
+# --restore <active_id> --merge keeps live memory in place while merging forward
+r12m = m.restore_project_epoch(proj, 12, merge=True)
+assert r12m["ok"] and r12m.get("memory_live") and open(os.path.join(cmem, "MEMORY.md")).read() == "MEM_LIVE_LATEST\n", r12m
+print("OK")
+PY
+)
+check "5x resets + isolated --restore (#2, #5, #0, repeat #2) + --merge + undo/clear recovery all hold with 0 audit loss" \
+  '[[ "$m5_py" == "OK" ]]' "$m5_py"
+
+ep5_out=$(run_logs epochs "$M5" 2>&1)
+t2_out=$(run_logs threads "$M5" --epoch 2 2>&1)
+t0_out=$(run_logs threads "$M5" --epoch=0 2>&1)
+bad_t=$(run_logs threads "$M5" --epoch 2>&1); rc_t=$?
+bad_r1=$(run_logs reset "$M5" --restore --dry-run 2>&1); rc_r1=$?
+bad_r2=$(run_logs reset "$M5" --restore 999 2>&1); rc_r2=$?
+bad_r3=$(run_logs reset "$M5" --merge 2>&1); rc_r3=$?
+check "epochs lists #0 baseline + chunks, threads --epoch slices #2/#0 only, and invalid flags fail cleanly" \
+  '[[ "$ep5_out" == *"#0   baseline"* && "$t2_out" == *"BATCH_L2_WORK"* && "$t2_out" != *"BATCH_L5_WORK"* && "$t0_out" == *"BATCH_L0_BASELINE"* && "$t0_out" != *"BATCH_L2_WORK"* && $rc_t -eq 2 && $rc_r1 -eq 2 && $rc_r2 -eq 1 && $rc_r3 -eq 2 ]]' \
+  "rc=$rc_t/$rc_r1/$rc_r2/$rc_r3 ep=$ep5_out t2=$t2_out t0=$t0_out"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

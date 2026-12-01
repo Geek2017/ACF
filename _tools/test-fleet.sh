@@ -33,7 +33,8 @@ TMUXBIN=$(command -v tmux) || { echo "tmux is not installed" >&2; exit 2; }
 SBX=$(mktemp -d "${TMPDIR:-/tmp}/acf-test.XXXXXX"); H="$SBX/home"; SOCK="acftest-$$"
 P1="$SBX/proj/p1"; P2="$SBX/proj/\$\$AFocus/p two"; P3="$SBX/proj/p3"; L="$H/.local/state/afc/layout"
 sb() {
-  env -u TMUX -u TMUX_PANE -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u GEMINI_CLI_HOME -u XDG_STATE_HOME -u XDG_CONFIG_HOME \
+  env -u GEMINI_FORCE_FILE_STORAGE -u AGY_CLI_FORCE_FILE_TOKEN_STORAGE \
+      -u TMUX -u TMUX_PANE -u CLAUDE_CONFIG_DIR -u CODEX_HOME -u GEMINI_CLI_HOME -u XDG_STATE_HOME -u XDG_CONFIG_HOME \
       -u AGENTS_LIST -u AGENTS_ACCOUNTS -u AGENTS_LAYOUT -u AGENTS_SETTINGS -u AGENTS_WORKTREES -u AGENTS_CLAUDE \
       HOME="$H" AGENTS_SOCK="$SOCK" AGENTS_LAYOUT_EVERY=2 XDG_RUNTIME_DIR="$SBX/run" \
       AGENTS_LOAD="${LOAD:-$SBX/load-calm}" \
@@ -279,6 +280,83 @@ up; sleep 4
 is "a project off the list stays closed, a new one opens" "$(tm list-windows -t agents -F '#{window_name}=#{window_panes}' | tr '\n' ' ')" "Ptwo=5 p two=1 P3=1 "
 down; cp "$SBX/projects.bak" "$H/.config/agents/projects"
 
+echo "The guards: nothing opens twice, and what was closed stays closed"
+listed() { grep -v '^#' "$H/.config/agents/projects" | cut -d' ' -f1 | tr '\n' ' '; }
+tabs() { tm list-windows -t agents -F '#{window_name}' | tr '\n' ' '; }
+gone() { [[ " $(listed)" != *" $1 "* ]]; }
+for i in 1 2 3; do
+  cp "$SBX/layout.before" "$L"
+  up & u1=$!; up & u2=$!; up & u3=$!; wait $u1 $u2 $u3; sleep 1
+  is "three starts at the same moment open every tab once (try $i)" "$(tabs)" "P1 Ptwo p two "
+  if flock -n "$L.start" true; then ok "and the running fleet does not keep the start lock"; else bad "and the running fleet does not keep the start lock"; fi
+  down
+done
+awk -F'\t' '$1 == "W" { tab = $2 } tab == "P1"' "$SBX/layout.before" > "$SBX/copy"; cat "$SBX/layout.before" "$SBX/copy" > "$L"
+up; sleep 1
+is "a saved layout that holds a tab twice opens it once" "$(tabs)" "P1 Ptwo p two "
+down; cp "$SBX/layout.before" "$L"; sed 's/[0-9a-f]\{8\}-[0-9a-f-]\{27\}/'"$(cat /proc/sys/kernel/random/uuid)"'/' "$SBX/copy" >> "$L"
+up; sleep 1
+is "a second tab of a project on other chats still opens" "$(tabs)" "P1 Ptwo p two P1 "
+until_true 30 test "$(grep -c '^W' "$L")" -eq 4
+w=$(tm list-windows -t agents -F '#{window_id}' | tail -1)
+sb "$A" --close-tab "$w"; is "closing one of a project's two tabs keeps it on the list" "$(listed)" "P1 Ptwo "
+down; cp "$SBX/layout.before" "$L"; up; until_true 30 saved 11; sleep 3
+w=$(tm list-windows -t agents -F '#{window_id} #{@project}' | awk '$2 == "P1" { print $1 }')
+sb "$A" --close-tab "$w"
+is "Kill in a tab's menu takes its project off the list" "$(listed)" "Ptwo "
+until_true 30 test "$(grep -c '^W' "$L")" -eq 2
+hasnt "and the closed tab is out of the saved layout" "$(cat "$L")" $'^W\tP1\t'
+sb "$A" --close-tab nope >/dev/null 2>&1; is "what is not a tab is refused" "$?" 2
+down; up; sleep 1
+is "the next start does not bring it back" "$(tabs)" "Ptwo p two "
+down; cp "$SBX/projects.bak" "$H/.config/agents/projects"; printf 'P3 %s\n' "$P3" >> "$H/.config/agents/projects"
+cp "$SBX/layout.before" "$L"; up; until_true 30 saved 12; sleep 4
+tm kill-window -t "$(tm list-windows -t agents -F '#{window_id} #{@project}' | awk '$2 == "P3" { print $1 }')"   # the way exit or Ctrl+D ends it: without agents --close
+until_true 40 gone P3 && ok "a project tab closed any other way leaves the list too" || bad "a project tab closed any other way leaves the list too" "$(listed)"
+is "and only that one" "$(listed)" "P1 Ptwo "
+for p in $(tm list-panes -a -F '#{pane_pid}'); do kill -9 "$p" 2>/dev/null; sleep 0.3; done; tm kill-server 2>/dev/null; sleep 5
+is "a fleet that goes down hard takes nothing off the list" "$(listed)" "P1 Ptwo "
+cp "$SBX/layout.before" "$L"; up; until_true 30 saved 11; sleep 4; mv "$P1" "$P1.away"
+tm kill-window -t "$(tm list-windows -t agents -F '#{window_id} #{@project}' | awk '$2 == "P1" { print $1 }')"; sleep 14
+is "nor does a project whose folder is away (a drive not mounted)" "$(listed)" "P1 Ptwo "
+mv "$P1.away" "$P1"; down; cp "$SBX/projects.bak" "$H/.config/agents/projects"
+stub pgrep <<'EOF'
+#!/bin/bash
+[[ -e "$HOME/window-open" ]]
+EOF
+stub qdbus <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+stub alacritty <<'EOF'
+#!/bin/bash
+echo opened >> "$HOME/windows.log"; sleep 1; : > "$HOME/window-open"
+EOF
+sb "$A" --window >/dev/null 2>&1 & u1=$!; sb "$A" --window >/dev/null 2>&1 & u2=$!; wait $u1 $u2
+is "two window openers at the same moment open one window" "$(grep -c opened "$H/windows.log")" 1
+stub qdbus <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+sb "$A" --window >/dev/null 2>&1
+is "failing KWin focus does not open a second window" "$(grep -c opened "$H/windows.log")" 1
+rm -f "$H/.local/bin/pgrep" "$H/.local/bin/qdbus" "$H/.local/bin/alacritty"
+mkdir -p "$H/.config/autostart"; printf '[Desktop Entry]\nExec=%s --window\n' "$A" | tee "$H/.config/autostart/agents.desktop" > "$H/.config/autostart/agents.desktop.bak-1"
+has "agents --doctor names a second login entry" "$(sb "$A" --doctor 2>&1)" 'more than one login entry starts the fleet: agents.desktop agents.desktop.bak-1'
+cp "$SBX/layout.before" "$L"
+has "starting the fleet warns when autostart has a duplicate" "$(sb "$A" 2>&1)" 'Warning: more than one login entry starts the fleet'
+has "Ctrl+B & routes through agents --close-tab" "$(tm list-keys -T prefix '&')" 'agents --close-tab'
+has "Ctrl+B x routes through agents --close" "$(tm list-keys -T prefix x)" 'agents --close '
+down
+rm "$H/.config/autostart/agents.desktop.bak-1"
+printf '[Desktop Entry]\nExec=agents --window\nHidden = true\n' > "$H/.config/autostart/hidden.desktop"
+has "and is content with one" "$(sb "$A" --doctor 2>&1)" 'ok +no more than one login entry'
+printf '[Desktop Entry]\nExec=agents --window\n' > "$H/.config/autostart/hidden.desktop"
+has "and catches PATH-relative Exec=agents too" "$(sb "$A" --doctor 2>&1)" 'more than one login entry starts the fleet:.*hidden.desktop'
+rm "$H/.config/autostart/hidden.desktop"
+hasnt "starting the fleet stays quiet with one autostart entry" "$(sb "$A" 2>&1)" 'Warning: more than one login entry'
+down
+
 echo "Agents that start a moment apart"
 cp "$SBX/layout.before" "$L"; printf 'start-gap 1\n' > "$H/.config/agents/settings"; sum=$(bare "$L" | cksum); : > "$H/started.log"
 up; sleep 2.5
@@ -365,6 +443,9 @@ if [[ -n "$client" ]]; then
   is "the split menu's work-folder page says no in a folder without git" "$(sb "$A" --split-menu "$client" "$pane" "$pid" wt 2>&1; echo "rc=$?")" "rc=0"
   is "the split menu opens" "$(sb "$A" --split-menu "$client" "$pane" "$pid" 2>&1; echo "rc=$?")" "rc=0"
   is "the account menu opens, with each account's limits" "$(echo 'S12% W30%' > "$H/usage-main"; sb "$A" --account-menu "$client" "$pane" "$pid" 2>&1; echo "rc=$?")" "rc=0"
+  for x in "" codex agy gemini opencode claude; do
+    is "the sign-in menu opens${x:+ for $x}" "$(sb "$A" --sign-in-menu "$client" $x 2>&1; echo "rc=$?")" "rc=0"; tm send-keys -t "$pane" Escape 2>/dev/null
+  done
   is "Alt+G to another tool asks what to start from" "$(sb "$A" --switch codex:main "$pane" "$pid" ask "$client" 2>&1; echo "rc=$?")" "rc=0"
   is "and starts nothing until that is answered" "$(tm display -p -t "$pane" '#{pane_pid}')" "$pid"
 else bad "a stand-in terminal could be attached for the menu checks" "no client"; fi
@@ -373,9 +454,18 @@ echo "Antigravity's sign-in"
 # Since 2026-11 Antigravity keeps its token in the system keyring and leaves only a marker in
 # ~/.config/antigravity; before that the account list called a signed-in Antigravity "not signed in"
 has "no token and no marker: not signed in" "$(sb "$A" --accounts 2>&1)" '^\* agy +main +not signed in'
+mkdir -p "$H/.gemini/antigravity-cli"
+echo 'applyAuthResult: email=stale@example.com, authMethod=consumer' > "$H/.gemini/antigravity-cli/cli.log"
+has "a stale cli.log alone still says not signed in" "$(sb "$A" --accounts 2>&1)" '^\* agy +main +not signed in'
 mkdir -p "$H/.config/antigravity"; : > "$H/.config/antigravity/credential-user-scope"
+has "signed in with cli.log shows the email" "$(sb "$A" --accounts 2>&1)" '^\* agy +main +stale@example\.com '
+rm -f "$H/.gemini/antigravity-cli/cli.log"
+mkdir -p "$H/.gemini/antigravity-cli/log"
+echo 'applyAuthResult: email=fallback@example.com, authMethod=consumer' > "$H/.gemini/antigravity-cli/log/cli-20261130_100000.log"
+has "missing cli.log falls back to newest log/cli-*.log" "$(sb "$A" --accounts 2>&1)" '^\* agy +main +fallback@example\.com '
+rm -rf "$H/.gemini/antigravity-cli/log"
 has "the keyring marker: signed in" "$(sb "$A" --accounts 2>&1)" '^\* agy +main +signed in '
-rm -rf "$H/.config/antigravity"
+rm -rf "$H/.config/antigravity" "$H/.gemini/antigravity-cli"
 
 echo "The memory wall"
 # agents.slice is not reachable from a sandbox, so hand the wall a memory.stat of our own
@@ -462,10 +552,217 @@ is "cpu-wall 0 turns the CPU wall off" "$(through "$SBX/load-cpu" --pane claude 
 is "and ram-wall 0 the RAM wall" "$(through "$SBX/load-ram" --pane claude 0)" started
 printf 'start-gap 0\n' > "$H/.config/agents/settings"
 
+echo "The kill keys in a tmux that is not the fleet's"
+# ~/.tmux.conf loads there too: until 2026-11-30 its kill keys closed the fleet pane or tab with the same id.
+# They run without AGENTS_SOCK, so the fleet here is a server called "agents", as in real use. All three
+# servers stand in a socket folder of the sandbox's own, which keeps the real fleet out of reach.
+mkdir -p "$SBX/iso"
+it() { local s=$1; shift; sb env -u AGENTS_SOCK TMUX_TMPDIR="$SBX/iso" AGENTS_LAYOUT="$SBX/iso/layout" tmux -L "$s" -f /dev/null "$@"; }
+its() { it "$1" list-panes -a -F '#{window_id} #{pane_id}' | tr '\n' ' '; }
+for s in agents other named; do   # the same ids in each
+  it "$s" new-session -d -s "$s" -x 80 -y 24 'sleep 300'
+  for _ in 1 2 3; do it "$s" new-window -d 'sleep 300'; done
+done
+it agents set -w -t @1 @project P1; it agents set -w -t @2 @project P1
+before="$(its agents)$(listed)"
+if [[ "$(it agents display -p '#{socket_path}')" == "$SBX/iso/"* && "$(its agents)" == "@0 %0 @1 %1 @2 %2 @3 %3 " && "$(its agents)" == "$(its other)" && "$(its agents)" == "$(its named)" ]]; then
+  ok "the same ids are in every server, all in the sandbox"
+  it other run-shell "$A --close %1"
+  is "closing a pane there closes that server's own pane" "$(its other)" "@0 %0 @2 %2 @3 %3 "
+  it other run-shell "$A --close-tab @2"
+  is "closing a tab there closes its own tab" "$(its other)" "@0 %0 @3 %3 "
+  is "and the fleet keeps every pane, tab and project" "$(its agents)$(listed)" "$before"
+  # With AGENTS_SOCK the caller names the server: until 2026-11-30 the one it ran in lost the pane or tab
+  it other run-shell "AGENTS_SOCK=named $A --close %0"; it other run-shell "AGENTS_SOCK=named $A --close-tab @3"
+  is "a named server loses the pane and the tab" "$(its named)" "@1 %1 @2 %2 "
+  is "and the server the command runs in keeps them" "$(its other)" "@0 %0 @3 %3 "
+  is "and so does the fleet" "$(its agents)$(listed)" "$before"
+else bad "the same ids are in every server, all in the sandbox" "$(it agents display -p '#{socket_path}') $(its agents)| $(its other)| $(its named)"; fi
+for s in agents other named; do it "$s" kill-server 2>/dev/null; done
+
+echo "The global rules reach every account"
+# Until 2026-11-30 only the main account of each tool had them: an extra account started without
+mkdir -p "$H/.gemini" "$H/.codex" "$H/.claude-others"
+as() { sb env AGENTS_CLAUDE=/bin/true AGENTS_CODEX=/bin/true AGENTS_GEMINI=/bin/true AGENTS_AGY=/bin/true "$A" --as "$1" </dev/null >/dev/null 2>&1; }
+printf 'main ~\nextra ~/g-extra\n' > "$H/.config/agents/accounts-gemini"
+printf 'main ~\nextra ~/agy-extra\n' > "$H/.config/agents/accounts-agy"
+rm -f "$H/.claude/CLAUDE.md" "$H/.claude-others/CLAUDE.md" "$H/.codex/AGENTS.md" "$H/.codex-b/AGENTS.md"
+as others; as codex:acctb
+is "no global rules, no dangling links" "$(ls -d "$H/.claude-others/CLAUDE.md" "$H/.codex-b/AGENTS.md" 2>/dev/null; find "$H/.claude-others" "$H/.codex-b" -maxdepth 1 \( -name CLAUDE.md -o -name AGENTS.md \))" ""
+echo "rule claude" > "$H/.claude/CLAUDE.md"; echo "rule codex" > "$H/.codex/AGENTS.md"; echo "rule gemini" > "$H/.gemini/GEMINI.md"
+echo "its own" > "$H/.claude-others/CLAUDE.md"; echo "its own" > "$H/.codex-b/AGENTS.md"
+for a in others codex:acctb gemini:extra agy:extra; do as "$a"; done
+is "another Claude account reads them" "$(cat "$H/.claude-others/CLAUDE.md")" "rule claude"
+is "another Codex account too" "$(cat "$H/.codex-b/AGENTS.md")" "rule codex"
+is "another Gemini account too" "$(cat "$H/g-extra/.gemini/GEMINI.md")" "rule gemini"
+is "another Antigravity account too" "$(cat "$H/agy-extra/.gemini/GEMINI.md")" "rule gemini"
+is "a file the account had of its own is kept" "$(cat "$H"/.claude-others/CLAUDE.md.bak-* "$H"/.codex-b/AGENTS.md.bak-* | tr '\n' ' ')" "its own its own "
+echo "rule two" >> "$H/.claude/CLAUDE.md"; as others; as codex:acctb; as main; as codex:main
+is "a later change reaches it at once" "$(tail -1 "$H/.claude-others/CLAUDE.md")" "rule two"
+is "starting again makes no more backups" "$(ls "$H"/.claude-others/CLAUDE.md.bak-* "$H"/.codex-b/AGENTS.md.bak-* | wc -l)" "2"
+is "the main account keeps its real files" "$(find "$H/.claude/CLAUDE.md" "$H/.codex/AGENTS.md" "$H/.gemini/GEMINI.md" -type f | wc -l)" "3"
+rm -rf "$H/g-extra" "$H/agy-extra" "$H/.config/agents/accounts-gemini" "$H/.config/agents/accounts-agy"
+
+echo "Every account has a sign-in of its own, and more can be added"
+# Until 2026-11-30 every Antigravity account was main's: agy had dropped the switch that kept them apart
+printf 'main ~\nextra ~/agy-extra\n' > "$H/.config/agents/accounts-agy"
+printf 'main ~\nextra ~/g-extra\n' > "$H/.config/agents/accounts-gemini"
+cat > "$SBX/show-env" <<'SH'
+#!/bin/bash
+echo "home=${HOME##*/} gem=${GEMINI_CLI_HOME##*/} agyfile=${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-no} gemfile=${GEMINI_FORCE_FILE_STORAGE:-no} codex=${CODEX_HOME##*/} copilot=${COPILOT_HOME##*/} args=$*"
+SH
+chmod +x "$SBX/show-env"
+run_as() { sb env AGENTS_AGY="$SBX/show-env" AGENTS_GEMINI="$SBX/show-env" AGENTS_CODEX="$SBX/show-env" AGENTS_COPILOT="$SBX/show-env" AGENTS_OPENCODE="$SBX/show-env" "$A" "$@" 2>&1; }
+has "another Antigravity account keeps its sign-in in its own folder" "$(run_as --as agy:extra </dev/null)" '^home=agy-extra .*agyfile=true'
+has "the main one stays on the keyring" "$(run_as --as agy:main </dev/null)" '^home=home .*agyfile=no'
+has "another Gemini account keeps its key in its own folder" "$(run_as --as gemini:extra </dev/null)" 'gem=g-extra .*gemfile=true'
+has "the main one stays on the keyring too" "$(run_as --as gemini:main </dev/null)" 'gem= .*gemfile=no'
+mkdir -p "$H/.config/antigravity" "$H/agy-extra/.gemini/antigravity-cli"; : > "$H/.config/antigravity/credential-user-scope"
+echo '{"security":{"auth":{"selectedType":"gemini-api-key"}}}' > "$H/.gemini/settings.json"
+list=$(run_as --accounts </dev/null)
+has "main's Antigravity sign-in is not shown as the other account's" "$list" '^  agy +extra +not signed in'
+has "nor main's Gemini key" "$list" '^  gemini +extra +not signed in'
+has "main itself still shows both" "$(grep -cE '^\* (agy +main +signed in|gemini +main +API key)' <<< "$list")" '^2$'
+USAGE() { sb env ${LEAK:+"$LEAK"} python3 -I -B - "$BIN/llm-usage" "$1" <<'PY'
+import importlib.machinery, importlib.util, sys
+ld = importlib.machinery.SourceFileLoader("u", sys.argv[1]); u = importlib.util.module_from_spec(importlib.util.spec_from_loader("u", ld)); ld.exec_module(u)
+def run(*a, **k):
+    print("started agyfile=" + k["env"].get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "no")); raise OSError
+u.subprocess.run = run
+print(u.agy_read(sys.argv[2]))
+PY
+}
+is "the usage figures never read main's limits for an account that is not signed in" "$(USAGE extra)" "no data: agy not signed in"
+echo '{}' > "$H/agy-extra/.gemini/antigravity-cli/antigravity-oauth-token"; echo x > "$H/g-extra/.gemini/gemini-credentials.json"
+has "and read a signed-in one from its own folder" "$(USAGE extra)" 'started agyfile=true'
+has "main's as before" "$(USAGE main)" 'started agyfile=no'
+has "with a sign-in of their own, both are shown" "$(run_as --accounts </dev/null | grep -cE '^  (agy +extra +signed in|gemini +extra +API key)')" '^2$'
+for t in codex:login copilot:login; do
+  has "a new ${t%:*} account is added and its own sign-in starts" "$(run_as --add-account "${t%:*}" work </dev/null)" "(codex|copilot)=\.${t%:*}-work .*args=${t#*:}\$"
+done
+is "a tool that had no list keeps its main account" "$(awk '{print $1}' "$H/.config/agents/accounts-copilot" | tr '\n' ' ')" "main work "
+printf 'main ~\nextra ~/agy-extra' > "$H/.config/agents/accounts-agy"
+has "a new Antigravity account gets a home of its own" "$(run_as --add-account agy work </dev/null)" '^home=work .*agyfile=true'
+is "a last line without an end is not run into" "$(awk '{print $1}' "$H/.config/agents/accounts-agy" | tr '\n' ' ')" "main extra work "
+echo 'applyAuthResult: email=extra@example.com, authMethod=consumer' > "$H/agy-extra/.gemini/antigravity-cli/cli.log"
+has "extra agy account reads its email from its own cli.log" "$(run_as --accounts </dev/null)" '^  agy +extra +extra@example\.com '
+# Email past 64 KiB and newer rotated log both supersede older head/cli.log entries
+python3 -c '
+p = "'"$H/agy-extra/.gemini/antigravity-cli/cli.log"'"
+with open(p, "w") as f:
+    f.write("applyAuthResult: email=old@example.com, authMethod=consumer\n")
+    f.write(("x" * 100 + "\n") * 800)
+    f.write("applyAuthResult: email=tail@example.com, authMethod=consumer\n")
+'
+has "agy email reads latest event past 64 KiB in long cli.log" "$(run_as --accounts </dev/null)" '^  agy +extra +tail@example\.com '
+mkdir -p "$H/agy-extra/.gemini/antigravity-cli/log"
+sleep 0.05
+echo 'applyAuthResult: email=rotated@example.com, authMethod=consumer' > "$H/agy-extra/.gemini/antigravity-cli/log/cli-20990101_000000.log"
+has "agy email prefers newer rotated log over older cli.log" "$(run_as --accounts </dev/null)" '^  agy +extra +rotated@example\.com '
+rm -rf "$H/agy-extra/.gemini/antigravity-cli/log"
+echo 'applyAuthResult: email=extra@example.com, authMethod=consumer' > "$H/agy-extra/.gemini/antigravity-cli/cli.log"
+# Space in HOME must stay properly quoted in --sign-in-menu commands
+SPHOME="$SBX/my home"; mkdir -p "$SPHOME/.local/bin" "$SPHOME/.config/agents"
+ln -s "$BIN/agents" "$SPHOME/.local/bin/agents"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do printf "%%s\\n" "$a"; done\n' > "$SPHOME/.local/bin/tmux"
+chmod +x "$SPHOME/.local/bin/tmux"
+sp_out=$(env -u TMUX -u TMUX_PANE HOME="$SPHOME" PATH="$SPHOME/.local/bin:/usr/bin:/bin" "$SPHOME/.local/bin/agents" --sign-in-menu dummy agy 2>&1)
+has "sign-in menu safely quotes HOME containing a space" "$sp_out" "display-popup -E -w 90% -h 90% -d \"$SPHOME\" \"'$SPHOME/.local/bin/agents'"
+rm -f "$H/.local/bin/tmux"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do printf "%%s\\n" "$a"; done\n' > "$H/.local/bin/tmux"
+chmod +x "$H/.local/bin/tmux"
+menu_out=$(sb "$A" --sign-in-menu dummy agy 2>&1)
+# Alt+G's rows: each tool once, "|" for a line. A label after an empty argument has a line above it; two empty ones are two lines.
+printf '#!/usr/bin/env bash\n[[ " $* " == *" display-menu "* ]] || exit 0\nfor a in "$@"; do printf "%%s\\n" "$a"; done\n' > "$H/.local/bin/tmux"
+alt_g() { run_as --account-menu dummy %0 $$ | awk '
+  /^$/ && NR > 1 && prev == "" { printf "| " }
+  /^(Claude|Gemini|Codex|Antigravity|Copilot|OpenCode|Add)( |$)/ { if (prev == "") printf "| "; if (prev == "" || $1 != tool) printf "%s ", $1; tool = $1 }
+  { prev = $0 }'; }
+alt_g_rows=$(alt_g)
+mv "$H/.config/agents/accounts-agy" "$SBX/accounts-agy.kept"; echo '# none' > "$H/.config/agents/accounts-agy"
+alt_g_none=$(alt_g)
+mv "$SBX/accounts-agy.kept" "$H/.config/agents/accounts-agy"
+ln -sfn "$TMUXBIN" "$H/.local/bin/tmux"
+is "Alt+G has one line between tools, and none between one tool's accounts" "$alt_g_rows" "Claude | Gemini | Codex | Antigravity | Copilot | OpenCode | Add "
+is "a tool with no accounts leaves no double line" "$alt_g_none" "Claude | Gemini | Codex | Copilot | OpenCode | Add "
+has "sign-in menu lists signed-in agy account with its email" "$menu_out" '^extra   extra@example\.com   \(re-sign in\)$'
+has "sign-in menu lists keyring main account" "$menu_out" '^main   signed in   \(re-sign in\)$'
+has "sign-in menu lists unsigned agy account" "$menu_out" '^Sign in work$'
+has "sign-in menu keeps Add a new account" "$menu_out" '^Add a new account\.\.\.$'
+has "the popup asks for the name" "$(printf 'second\n\n' | run_as --add-account codex --wait)" 'codex=\.codex-second .*args=login$'
+before=$(cat "$H"/.config/agents/accounts-*)
+for n in work Work ../x 'a b' 'x;y' -x codex ''; do run_as --add-account codex "$n" </dev/null >/dev/null && bad "the name '$n' is refused"; done
+run_as --add-account opencode work </dev/null >/dev/null && bad "OpenCode has no second account"
+is "a name that is taken, unsafe or a tool's is refused, and the lists stay as they were" "$(cat "$H"/.config/agents/accounts-*)" "$before"
+run_as --sign-in codex:nobody </dev/null >/dev/null && bad "signing in an unknown account fails" || ok "signing in an unknown account fails"
+has "OpenCode adds a sign-in" "$(run_as --sign-in opencode:main </dev/null)" 'args=auth login$'
+has "a sign-in that was not finished says so" "$(run_as --sign-in codex:work </dev/null; echo "rc=$?")" 'rc=1'
+mkdir -p "$H/.gemini-homes/old/.gemini"; echo x > "$H/.gemini-homes/old/.gemini/gemini-credentials.json"; ln -s "$H/.gemini/settings.json" "$H/.gemini-homes/old/.gemini/settings.json"
+has "a folder that is already signed in is only put on the list" "$(run_as --add-account gemini old </dev/null)" 'already signed in: API key'
+# An agent on an extra account hands its two switches to all it starts: until 2026-11-30 main then looked signed out
+leaky() { sb env GEMINI_FORCE_FILE_STORAGE=true AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGENTS_AGY="$SBX/show-env" AGENTS_GEMINI="$SBX/show-env" "$A" --as "$1" </dev/null 2>&1; }
+is "started from an agent on another account, main and the others still start on their own sign-in" \
+   "$(for a in agy:main gemini:main agy:extra gemini:extra; do leaky "$a"; done | grep -oE 'agyfile=.* gemfile=[a-z]+' | tr '\n' ' ')" \
+   "agyfile=no gemfile=no agyfile=no gemfile=no agyfile=true gemfile=true agyfile=no gemfile=true "
+has "and main's usage figures too" "$(LEAK=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true USAGE main)" 'started agyfile=no'
+gem() { run_as --accounts </dev/null | awk -v n="$1" '$(NF-1) != "" { sub(/^\*/, " ") } $1 == "gemini" && $2 == n { $1 = $2 = $NF = ""; gsub(/^ +| +$/, ""); print }'; }
+rm -f "$H/g-extra/.gemini/gemini-credentials.json" "$H/g-extra/.gemini/settings.json"
+echo '{"security":{"auth":{"selectedType":"oauth-personal"}}}' > "$H/.gemini/settings.json"; run_as --as gemini:extra </dev/null >/dev/null
+is "main's Gemini sign-in type, read through the link, is not the other account's sign-in" "$(readlink "$H/g-extra/.gemini/settings.json") $(gem main) / $(gem extra)" "$H/.gemini/settings.json oauth-personal / not signed in"
+echo x > "$H/g-extra/.gemini/oauth_creds.json"; is "its own sign-in is" "$(gem extra)" "oauth-personal"
+rm -f "$H/g-extra/.gemini/oauth_creds.json" "$H/g-extra/.gemini/settings.json"
+echo '{"security":{"auth":{"selectedType":"vertex-ai"}}}' > "$H/g-extra/.gemini/settings.json"; is "and so are settings of its own" "$(gem extra)" "vertex-ai"
+cod() { mkdir -p "$H/.codex-b"; printf '%s' "$1" > "$H/.codex-b/auth.json"; run_as --accounts </dev/null | grep -E '^. codex +acctb ' | grep -oE 'API key|not signed in|signed in|[a-z]+@[a-z.]+'; }
+is "a Codex API key is a sign-in; an empty or broken file is not" \
+   "$(for j in '{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x","tokens":null}' '{"OPENAI_API_KEY":null,"tokens":null}' '{"OPENAI_API_KEY":""}' '[]' '{'; do cod "$j"; done | tr '\n' ',')" \
+   "API key,not signed in,not signed in,not signed in,not signed in,"
+is "a ChatGPT sign-in still shows who it is, also with a key beside it" "$(cod "{\"OPENAI_API_KEY\":\"sk-x\",\"tokens\":{\"id_token\":\"x.$(printf '{"email":"me@example.invalid"}' | base64 -w0 | tr -d '=').x\"}}")" "me@example.invalid"
+rm -f "$H/.codex-b/auth.json"
+mkdir -p "$H/.copilot/hooks" "$H/.copilot/skills/collab"; echo "rule copilot" > "$H/.copilot/copilot-instructions.md"
+echo '{}' > "$H/.copilot/hooks/afc-rules.json"; echo skill > "$H/.copilot/skills/collab/SKILL.md"
+run_as --as copilot:work </dev/null >/dev/null
+is "another Copilot account gets the global rules, the hooks and /collab" "$(cd "$H/.copilot-work" && cat copilot-instructions.md hooks/afc-rules.json skills/collab/SKILL.md | tr '\n' ' ')" "rule copilot {} skill "
+rm -rf "$H/.copilot-work"; mkdir -p "$H/.copilot-work/hooks" "$H/.copilot-work/skills/collab"
+echo mine > "$H/.copilot-work/hooks/mine.json"; echo mine > "$H/.copilot-work/skills/collab/SKILL.md"
+run_as --as copilot:work </dev/null >/dev/null; run_as --as copilot:work </dev/null >/dev/null; run_as --as copilot:main </dev/null >/dev/null
+is "its own hooks and skill stay, ACF's hook joins them, and main's folder is as it was" \
+   "$(cd "$H/.copilot-work" && cat hooks/mine.json hooks/afc-rules.json skills/collab/SKILL.md | tr '\n' ' ')$(cd "$H/.copilot" && find . ! -type d | sort | tr '\n' ' ')$(find "$H/.copilot" -type l | wc -l)" \
+   "mine {} mine ./copilot-instructions.md ./hooks/afc-rules.json ./skills/collab/SKILL.md 0"
+rc_of() { run_as "$@" </dev/null 2>&1 | tr '\n' ' '; echo "rc=${PIPESTATUS[0]}"; }
+before=$(cat "$H"/.config/agents/accounts*)
+for x in "--sign-in" "--sign-in codex" "--sign-in codex:" "--sign-in nope:main" "--add-account" "--add-account nope work" "--add-account opencode work"; do
+  has "'$x' shows how it is used and starts nothing" "$(rc_of $x)" '^usage: agents --add-account [^=]*rc=2$'
+done
+for x in "--add-account claude" "--add-account claude work" "--sign-in claude:main" "--sign-in claude"; do
+  has "'$x' says how Claude accounts are added" "$(rc_of $x)" '^Claude accounts: add a line .*/login rc=1$'
+done
+is "and no list changed" "$(cat "$H"/.config/agents/accounts*)" "$before"
+rm -rf "$H/.copilot"
+printf 'main ~/.codex\nacctb ~/.codex-b\n' > "$H/.config/agents/accounts-codex"
+rm -rf "$H/g-extra" "$H/agy-extra" "$H/.agy-homes" "$H/.gemini-homes" "$H/.codex-work" "$H/.codex-second" "$H/.copilot-work" \
+       "$H/.config/antigravity" "$H/.gemini/settings.json" "$H"/.config/agents/accounts-{agy,gemini,copilot}
+
 echo "The check-up"
+echo "sitrep on" >> "$H/.config/agents/settings"
+mkdir -p "$H/.copilot"; rm -f "$H/.copilot/copilot-instructions.md"
 doc=$(sb "$A" --doctor 2>&1)
 has "agents --doctor reports on programs, hooks, services, fleet and lists" "$(tr '\n' ' ' <<< "$doc")" 'Programs.*Hooks.*Background services.*Fleet.*Lists'
 has "and sees the watcher running" "$doc" 'ok +the watcher is running'
+has "and knows the sitrep setting of afc-rules" "$doc" 'ok +settings: '
+# Until 2026-11-30 nothing said that a tool had other global rules than the rest, or none: a rule added for one tool missed the others
+has "and says which tools miss the global rules: other text, or no file" "$doc" 'note +the global rules in ~/\.claude/CLAUDE\.md do not reach every tool:.* ~/\.codex/AGENTS\.md \(differs\).* ~/\.copilot/copilot-instructions\.md \(none\)'
+for f in .codex/AGENTS.md .gemini/GEMINI.md .copilot/copilot-instructions.md; do ln -sfn "$H/.claude/CLAUDE.md" "$H/$f"; done
+if [[ -d "$H/.config/opencode" ]]; then ln -sfn "$H/.claude/CLAUDE.md" "$H/.config/opencode/AGENTS.md"; fi
+doc=$(sb "$A" --doctor 2>&1)
+has "one file with links to it: every tool has the same rules" "$doc" 'ok +the global rules are one text in all [4-5] tools here'
+mkdir -p "$H/.gemini/config"; echo "old rules" > "$H/.gemini/config/GEMINI.md"
+has "an old copy that only Antigravity reads is named" "$(sb "$A" --doctor 2>&1)" 'do not reach every tool: ~/\.gemini/config/GEMINI\.md \(differs\)$'
+ln -sfn "$H/.claude/CLAUDE.md" "$H/.gemini/config/GEMINI.md"
+has "and as a link it is fine" "$(sb "$A" --doctor 2>&1)" 'ok +the global rules are one text in all [4-5] tools here'
+rm -f "$H/.gemini/config/GEMINI.md"
+rm -rf "$H/.copilot" "$H/.codex/AGENTS.md" "$H/.gemini/GEMINI.md" "$H/.config/opencode/AGENTS.md"; rm -f "$H/.claude/CLAUDE.md"
+doc=$(sb "$A" --doctor 2>&1)
+is "no global rules anywhere: nothing is said about them" "$(grep -c 'global rules' <<< "$doc")" "0"
 
 echo
 echo "$n_pass passed, $n_fail failed."

@@ -239,8 +239,8 @@ fleet_attached() {
 
 if [[ -x "$HOME/.local/bin/agents" ]]; then
   if fleet_attached; then
-    open -a Terminal >/dev/null 2>&1 || true
-    exit 0
+    # agents --window knows which window holds the fleet (Alacritty or Terminal) and raises that one
+    exec "$HOME/.local/bin/agents" --window
   fi
   play_splash "Starting the fleet…" 4
   exec env ACF_SPLASH=0 "$HOME/.local/bin/agents" --window
@@ -265,8 +265,8 @@ Agentic CLI Fleet $VERSION for macOS ($ARCH)
 
 1. Drag ACF.app onto the Applications folder.
 2. Open ACF from Applications, Spotlight (Cmd+Space -> ACF), or Launchpad.
-3. On first launch, Terminal runs mac-setup.sh to install links, tmux, splash, and Option+A hotkey.
-4. After setup, opening ACF (or pressing Option+A) shows the splash and opens your fleet.
+3. On first launch, Terminal runs mac-setup.sh to install Alacritty, JetBrains Mono, tmux, splash, and Option+A hotkey.
+4. After setup, opening ACF (or pressing Option+A) shows the splash and opens your fleet in Alacritty (matching Linux).
 README
 
 mkdir -p "$DIST"

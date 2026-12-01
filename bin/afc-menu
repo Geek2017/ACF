@@ -16,12 +16,14 @@ import shlex
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import termios
 import textwrap
 import tty
+import urllib.parse
 
 HOME = os.path.expanduser("~")
 LOCAL_BIN = os.path.join(HOME, ".local", "bin")
@@ -39,7 +41,9 @@ LOG_PROJECTS_PATH = os.environ.get("AFC_LOGS_LIST") or os.path.join(HOME, ".conf
 PROJECTS_PATH = os.path.join(HOME, ".config", "agents", "projects")
 LOG_SUB = os.path.join("logs", "acf")
 
-# Palette (Tokyo Night + crisp blue active pill)
+# Palette (Tokyo Night + crisp blue active pill). 24-bit on purpose, on every OS: the menu is drawn
+# inside tmux, and tmux gives a terminal that has no 24-bit colour (Apple Terminal before macOS 26)
+# the nearest of its 256 colours by itself (tmux.conf: terminal-features).
 BG_MAIN = "\x1b[48;2;26;27;38m"        # #1a1b26
 BG_TAB_OFF = "\x1b[48;2;36;40;59m"     # #24283b
 BG_TAB_ON = "\x1b[48;2;31;111;235m"    # #1f6feb
@@ -87,6 +91,8 @@ CONFIG_SCHEMA = [
     ("rules-recap", "Rule verdict recap line", ["on", "off"], "on"),
     ("notify-wait", "Notify when agent asks", ["on", "off"], "on"),
     ("notify-done", "Notify when turn finishes", ["on", "off"], "on"),
+    ("auto-resume", "Auto-resume mid-response connection drops", ["on", "off"], "on"),
+    ("token-guard", "Nudge runaway agents/workflows (output token cap)", ["250k", "150k", "500k", "off"], "250k"),
     ("splash", "Startup splash animation", ["on", "off"], "on"),
     ("mem-wall", "Fleet RAM wall (%)", ["90", "85", "95", "0"], "90"),
     ("ram-wall", "Machine RAM wall (%)", ["90", "85", "95", "0"], "90"),
@@ -198,6 +204,232 @@ def save_pane_mode(ctx, field, value, pane_id=None):
     afc_state.write_pane_mode(tmux_cmd(ctx.get("sock", "")), pane, field, value)
 
 
+MAX_CONFIG_PREVIEW_BYTES = 262144
+MAX_CONFIG_PREVIEW_LINES = 2000
+
+
+def global_rules_path():
+    """Return the canonical global rules markdown path (~/.claude/CLAUDE.md)."""
+    return os.path.join(HOME, ".claude", "CLAUDE.md")
+
+
+def count_global_rules_links(src_path=None):
+    """Return (linked_ok, total_checked) for the tool rule symlinks pointing to global rules."""
+    src = src_path or global_rules_path()
+    targets = (
+        os.path.join(HOME, ".codex", "AGENTS.md"),
+        os.path.join(HOME, ".gemini", "GEMINI.md"),
+        os.path.join(HOME, ".gemini", "config", "GEMINI.md"),
+        os.path.join(HOME, ".copilot", "copilot-instructions.md"),
+        os.path.join(HOME, ".config", "opencode", "AGENTS.md"),
+    )
+    try:
+        src_st = os.stat(src)
+    except OSError:
+        return 0, len(targets)
+    ok = 0
+    for p in targets:
+        try:
+            st = os.stat(p)
+            if st.st_ino == src_st.st_ino and st.st_dev == src_st.st_dev:
+                ok += 1
+        except OSError:
+            pass
+    return ok, len(targets)
+
+
+def _file_line_count(path, cap=MAX_CONFIG_PREVIEW_LINES):
+    """Return (exists, line_count, truncated) with bounded read; never opens non-regular files."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return False, 0, False
+        with open(path, "rb") as f:
+            raw = f.read(MAX_CONFIG_PREVIEW_BYTES + 1)
+    except OSError:
+        return False, 0, False
+    trunc_bytes = len(raw) > MAX_CONFIG_PREVIEW_BYTES
+    lines = raw[:MAX_CONFIG_PREVIEW_BYTES].splitlines()
+    return True, min(len(lines), cap), trunc_bytes or len(lines) > cap
+
+
+def declarative_config_files(cwd=""):
+    """Return ordered list of global rules MD and declarative config files for viewing/editing."""
+    cfg_dir = os.path.join(HOME, ".config", "agents")
+    claude_md = global_rules_path()
+    accounts_path = os.path.join(cfg_dir, "accounts")
+    tmux_conf = os.path.join(HOME, ".tmux.conf")
+    specs = [
+        ("global-rules", "Global Rules (CLAUDE.md)", claude_md, "~/.claude/CLAUDE.md (shared by all LLMs)"),
+    ]
+    if cwd and os.path.isdir(cwd):
+        for fname in ("CLAUDE.md", "AGENTS.md", "GEMINI.md"):
+            cand = os.path.join(cwd, fname)
+            if os.path.isfile(cand):
+                specs.append(("project-rules", f"Project Rules ({fname})", cand, f"{_project_label(cwd)}/{fname} (this project)"))
+                break
+    specs.extend([
+        ("fleet-settings", "Fleet Settings", SETTINGS_PATH, "~/.config/agents/settings (modes & walls)"),
+        ("fleet-projects", "Projects List", PROJECTS_PATH, "~/.config/agents/projects (fleet tabs)"),
+        ("fleet-accounts", "Accounts & Configs", accounts_path, "~/.config/agents/ (accounts, prices, council)"),
+        ("tmux-conf", "tmux Config", tmux_conf, "~/.tmux.conf (keys, status bar & mouse)"),
+    ])
+    items = []
+    for key, title, path, desc in specs:
+        exists, nlines, clipped = _file_line_count(path)
+        if not exists:
+            badge = "missing"
+        elif key == "global-rules":
+            ok, tot = count_global_rules_links(path)
+            badge = f"{nlines}L · {ok}/{tot} links" if ok else f"{nlines}L · Edit"
+        else:
+            badge = f"{nlines}{'+' if clipped else ''}L · Edit"
+        items.append({
+            "scope": "file",
+            "section": "config-files",
+            "key": key,
+            "label": key,
+            "field": key,
+            "title": title,
+            "path": path,
+            "dir": os.path.dirname(path),
+            "desc": desc,
+            "badge": badge,
+            "exists": exists,
+            "choices": [],
+            "default": "",
+        })
+    return items
+
+
+def read_config_file_preview(path):
+    """Read a bounded preview of a markdown or declarative config file."""
+    is_link = os.path.islink(path)
+    real_path = os.path.realpath(path) if is_link else path
+    info = {
+        "path": path,
+        "real_path": real_path,
+        "is_link": is_link,
+        "exists": False,
+        "lines": [],
+        "truncated": False,
+        "error": "",
+        "size": 0,
+        "links_ok": 0,
+        "links_total": 0,
+    }
+    if os.path.abspath(path) == os.path.abspath(global_rules_path()):
+        info["links_ok"], info["links_total"] = count_global_rules_links(path)
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            info["error"] = "not a regular file"
+            return info
+        info["size"] = st.st_size
+        with open(path, "rb") as f:
+            raw = f.read(MAX_CONFIG_PREVIEW_BYTES + 1)
+    except OSError as e:
+        info["error"] = e.strerror or str(e)
+        return info
+    info["exists"] = True
+    if b"\0" in raw[:4096]:
+        info["error"] = "binary file (open in afc-ide to inspect)"
+        return info
+    if len(raw) > MAX_CONFIG_PREVIEW_BYTES:
+        info["truncated"] = True
+        raw = raw[:MAX_CONFIG_PREVIEW_BYTES]
+    all_lines = raw.decode("utf-8", errors="replace").splitlines()
+    if len(all_lines) > MAX_CONFIG_PREVIEW_LINES:
+        info["truncated"] = True
+        all_lines = all_lines[:MAX_CONFIG_PREVIEW_LINES]
+    info["lines"] = all_lines
+    return info
+
+
+def build_config_edit_cmd(ctx, path, folder_only=False):
+    """Build deferred shell command to view/edit path (or its folder) in full-screen afc-ide."""
+    ide = shlex.quote(os.path.join(LOCAL_BIN, "afc-ide"))
+    client = shlex.quote(ctx.get("client") or "")
+    target = os.path.realpath(path) if os.path.islink(path) else os.path.abspath(os.path.expanduser(path))
+    folder = target if os.path.isdir(target) else os.path.dirname(target)
+    if not os.path.isdir(folder):
+        folder = HOME
+    if folder_only or os.path.isdir(target) or not os.path.exists(target):
+        return f"{ide} --open {client} {shlex.quote(folder)}"
+    return f"{ide} --open {client} {shlex.quote(folder)} {shlex.quote(target)}"
+
+
+def log_project_dir(cwd):
+    """Resolve the canonical project folder afc-logs uses (maps git worktrees back to their main repo)."""
+    base = project_key_for(cwd)
+    if not base:
+        return ""
+    git_entry = os.path.join(base, ".git")
+    if os.path.isfile(git_entry):
+        try:
+            with open(git_entry, "r", encoding="utf-8", errors="replace") as f:
+                first = f.readline().strip()
+            if first.startswith("gitdir:"):
+                gd = first[7:].strip()
+                if not os.path.isabs(gd):
+                    gd = os.path.join(base, gd)
+                gd = os.path.realpath(gd)
+                marker = os.sep + ".git" + os.sep + "worktrees" + os.sep
+                if marker in gd:
+                    main = gd.split(marker, 1)[0]
+                    if main and os.path.isdir(main):
+                        return main
+        except OSError:
+            pass
+    return base
+
+
+def read_project_epoch(project_dir):
+    """Read latest active memory epoch from <project_dir>/logs/acf/acf.db, or None."""
+    if not project_dir:
+        return None
+    db_path = os.path.join(project_dir, LOG_SUB, "acf.db")
+    if not os.path.isfile(db_path):
+        return None
+    try:
+        uri = "file:" + urllib.parse.quote(os.path.abspath(db_path), safe="/") + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            row = con.execute(
+                "SELECT id, ts, label FROM epochs WHERE active=1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return None
+    if not row:
+        return None
+    return {"id": row[0], "ts": row[1] or "", "label": row[2] or ""}
+
+
+def run_project_memory_reset(project_dir, undo=False):
+    """Run afc-logs reset [--undo] for project_dir (keeps acf.db intact). Returns (ok, message)."""
+    if not project_dir or not os.path.isdir(project_dir):
+        return False, "No project folder for this pane"
+    logs_bin = os.path.join(LOCAL_BIN, "afc-logs")
+    if not os.path.isfile(logs_bin):
+        logs_bin = os.path.join(REPO_ROOT, "bin", "afc-logs")
+    cmd = [sys.executable, "-I", logs_bin, "reset", project_dir]
+    if undo:
+        cmd.append("--undo")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"Reset failed: {e}"
+    out = (r.stdout or r.stderr or "").strip().splitlines()
+    first = out[0].strip() if out else ("Done" if r.returncode == 0 else f"exit {r.returncode}")
+    if r.returncode == 0 and not undo:
+        arch = next((ln.strip() for ln in out if "archived" in ln.lower()), "")
+        if arch:
+            return True, f"{first} · {arch}"
+    return r.returncode == 0, first
+
+
 def read_cgroup_summary():
     uid = os.getuid()
     cg = f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agents.slice"
@@ -210,6 +442,84 @@ def read_cgroup_summary():
         except Exception:
             info[name] = ""
     return info
+
+
+def detect_platform_label(plat=None, env=None):
+    """Return concise OS label: macOS, WSL2, or Linux."""
+    p = sys.platform if plat is None else plat
+    e = os.environ if env is None else env
+    if p == "darwin":
+        return "macOS"
+    if e.get("WSL_DISTRO_NAME"):
+        return "WSL2"
+    try:
+        with open("/proc/sys/kernel/osrelease", "r", encoding="utf-8", errors="replace") as f:
+            if "microsoft" in f.read().lower():
+                return "WSL2"
+    except OSError:
+        pass
+    return "Linux"
+
+
+def detect_autonice_status(plat=None):
+    """Return autonice service state on Linux/WSL, or 'n/a (macOS)' on Darwin."""
+    p = sys.platform if plat is None else plat
+    if p == "darwin":
+        return "n/a (macOS)"
+    return run_out(["systemctl", "--user", "is-active", "autonice.service"]) or "inactive"
+
+
+def read_host_metrics(plat=None):
+    """Read host CPU count and RAM usage on macOS, WSL2, or Linux without cgroups."""
+    p = sys.platform if plat is None else plat
+    os_lbl = detect_platform_label(plat=p)
+    cpus = os.cpu_count() or 0
+    mem_total = None
+    mem_used = None
+    if p == "darwin":
+        raw_tot = run_out(["sysctl", "-n", "hw.memsize"], timeout=1.5)
+        if raw_tot.isdigit():
+            mem_total = int(raw_tot)
+        vm = run_out(["vm_stat"], timeout=1.5)
+        if vm:
+            m_pg = re.search(r"page size of (\d+) bytes", vm)
+            pg = int(m_pg.group(1)) if m_pg else 4096
+            stats = {}
+            for line in vm.splitlines():
+                m = re.match(r"^([^:]+):\s+(\d+)\.", line.strip())
+                if m:
+                    stats[m.group(1)] = int(m.group(2))
+            active_pg = (
+                stats.get("Pages active", 0)
+                + stats.get("Pages wired down", 0)
+                + stats.get("Pages occupied by compressor", 0)
+            )
+            if active_pg > 0:
+                mem_used = active_pg * pg
+    else:
+        try:
+            kv = {}
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        kv[parts[0].rstrip(":")] = int(parts[1]) * 1024
+            mem_total = kv.get("MemTotal")
+            avail = kv.get("MemAvailable", kv.get("MemFree"))
+            if mem_total is not None and avail is not None:
+                mem_used = max(0, mem_total - avail)
+        except OSError:
+            pass
+    return {"os": os_lbl, "cpus": cpus, "mem_used": mem_used, "mem_total": mem_total}
+
+
+def machine_walls(settings):
+    """(RAM, CPU): what bin/agents' machine wall is set to, each '90%' or 'off' (0, or no number)."""
+    walls = []
+    for key in ("ram-wall", "cpu-wall"):
+        val = str((settings or {}).get(key, "90")).strip()
+        walls.append(f"{val}%" if val.isdigit() and int(val) > 0 else "off")
+    return tuple(walls)
 
 
 def fmt_bytes(val):
@@ -368,6 +678,7 @@ def build_command_sections(ctx, pctx=None):
     afc_move = shlex.quote(os.path.join(LOCAL_BIN, "afc-move"))
     afc_even_path = os.path.join(LOCAL_BIN, "afc-even")
     agents_path = os.path.join(LOCAL_BIN, "agents")
+    afc_resume = shlex.quote(os.path.join(LOCAL_BIN, "afc-resume"))
     folder_name = os.path.basename((ctx.get("cwd") or "").rstrip("/")) or "shell"
 
     in_council = pctx["in_council"]
@@ -377,16 +688,20 @@ def build_command_sections(ctx, pctx=None):
     join_prompt_cmd = (
         f"join-pane -fh -s ':%%' ; run-shell -b '{afc_even_path} --window \"#{{window_id}}\"'"
     )
+    # Its own name: a backslash inside an f-string's braces is a syntax error before Python 3.12,
+    # and a Mac's own python3 is 3.9.
+    rename_prompt = 'command-prompt -F -I "#W" "rename-window -t \'#{window_id}\' -- \'%%\'"'
+    kill_tab = f"run-shell '{agents_path} --close-tab #{{window_id}}'"
     tab_ctx_cmd = (
         f"{tbin} display-menu -O {client_arg}-t {win} -x C -y C "
         f"-T {shlex.quote('#[align=centre]#{window_index}:#{window_name}')} "
         f"{shlex.quote('#{?#{>:#{session_windows},1},,-}Swap Left')} l {shlex.quote('swap-window -t :-1')} "
         f"{shlex.quote('#{?#{>:#{session_windows},1},,-}Swap Right')} r {shlex.quote('swap-window -t :+1')} "
         f"{shlex.quote('#{?pane_marked_set,,-}Swap Marked')} s {shlex.quote('swap-window')} '' "
-        f"Kill X {shlex.quote('kill-window')} "
+        f"Kill X {shlex.quote(kill_tab)} "
         f"Respawn R {shlex.quote('respawn-window -k')} "
         f"{shlex.quote('#{?pane_marked,Unmark,Mark}')} m {shlex.quote('select-pane -m')} "
-        f"""Rename n {shlex.quote('command-prompt -F -I "#W" "rename-window -t \'#{window_id}\' -- \'%%\'"')} '' """
+        f"Rename n {shlex.quote(rename_prompt)} '' "
         f"{shlex.quote('New After')} w {shlex.quote('new-window -a')} "
         f"{shlex.quote('New At End')} W {shlex.quote('new-window')}"
     )
@@ -405,12 +720,18 @@ def build_command_sections(ctx, pctx=None):
     agents_section = ("Agents & Models", [
         item("Switch agent / handoff", "Alt+G", "Change provider, account or hand off chat",
              f"{agents} --account-menu {client} {pane} {pid}", ("\x1bg",)),
+        item("Resume / budge pane", "", "Continue stalled turn or respawn exited agent",
+             f"{afc_resume} pane {pane}"),
         item("Pick model / effort", "Alt+M", "Switch model or reasoning effort",
              f"{model_menu} {client} {pane} {pid}", ("\x1bm",)),
         item("Fleet overview", "Alt+L", "List every agent and jump to it",
              f"{agents} --overview-menu {client}", ("\x1bl",)),
         item("Toggle Express lane", "Alt+E", "Give this tab priority CPU & memory",
              f"{agents} --lane-toggle {client} {win} {pid}", ("\x1be",)),
+        item("Global rules (MD)", "", "View & edit ~/.claude/CLAUDE.md (all LLMs)",
+             build_config_edit_cmd(ctx, global_rules_path())),
+        item("Declarative configs", "", "View & edit ~/.config/agents/ settings & lists",
+             build_config_edit_cmd(ctx, SETTINGS_PATH)),
     ])
 
     council_section = ("Council (Multi-LLM)", [
@@ -497,9 +818,11 @@ def build_command_sections(ctx, pctx=None):
              f"{tbin} previous-window -t {sess}"),
         item("Next tab", "Ctrl+B n", "Switch to next tab (or click ▶)",
              f"{tbin} next-window -t {sess}"),
-        item("Open ACF menu", "Meta+Esc", "Toggle this popup (Alt+Esc or ACF badge)",
-             None, hint="Already open — press Meta+Esc, Alt+Esc, or Esc to close"),
-        item("Focus Fleet window", "Meta+A", "Bring ACF window to front (Mac: Opt+A)",
+        item("Reorder tabs", "Drag tab", "Drag / Ctrl+Drag tab left or right",
+             None, hint="Hold & drag a tab (blinks cyan when ready; Ctrl+Drag in Alacritty)"),
+        item("Open ACF menu", "Meta+Esc", "Toggle menu (Cmd/Ctrl+Alt+Esc, Ctrl+B m)",
+             None, hint="Already open — press Meta+Esc, Alt+Esc, Ctrl+B m, or Esc to close"),
+        item("Focus Fleet window", "Meta+A", "Bring ACF window forward (Mac: Opt+A)",
              f"{agents} --window >/dev/null 2>&1"),
     ])
 
@@ -1401,15 +1724,20 @@ def find_live_pane_for_history(ctx, item):
                 except (OSError, ValueError):
                     pass
         fd_dir = f"/proc/{pid}/fd"
-        try:
-            for entry in os.scandir(fd_dir):
-                try:
-                    if chat_id in os.readlink(entry.path):
-                        return True
-                except OSError:
-                    pass
-        except OSError:
-            pass
+        if os.path.isdir(fd_dir):
+            try:
+                for entry in os.scandir(fd_dir):
+                    try:
+                        if chat_id in os.readlink(entry.path):
+                            return True
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        elif sys.platform == "darwin":
+            out = run_out(["lsof", "-n", "-P", "-Fn", "-p", str(pid)], timeout=1.5)
+            if out and chat_id in out:
+                return True
         return False
 
     for wid, pid_id, root_pid in panes:
@@ -1561,7 +1889,8 @@ def build_history_pager_cmd(ctx, item):
     inner = f"{shlex.quote(afc_logs)} show {shlex.quote(tid)} | less -R"
     return (
         f"{tbin} display-popup -E {client_arg}-x C -y C -w 88% -h 88% "
-        f"-b rounded -S fg=#7aa2f7 -T {shlex.quote(title)} {shlex.quote(inner)}"
+        f"-b rounded -s bg=#1a1b26,fg=#c0caf5 -S bg=#1a1b26,fg=#7aa2f7 "
+        f"-T {shlex.quote(title)} {shlex.quote(inner)}"
     )
 
 
@@ -1674,8 +2003,9 @@ def load_about(ctx):
     branch = run_out(["git", "-C", REPO_ROOT, "rev-parse", "--abbrev-ref", "HEAD"]) or "—"
     commit = run_out(["git", "-C", REPO_ROOT, "rev-parse", "--short", "HEAD"]) or "—"
     tmux_v = run_out([TMUX_BIN, "-V"]) or "tmux"
-    autonice = run_out(["systemctl", "--user", "is-active", "autonice.service"]) or "inactive"
+    autonice = detect_autonice_status()
     cg = read_cgroup_summary()
+    host = read_host_metrics()
     providers = []
     for tool in ("claude", "codex", "gemini", "agy", "copilot", "opencode"):
         found = bool(run_out(["/bin/sh", "-c", f"command -v {tool}"]))
@@ -1690,6 +2020,7 @@ def load_about(ctx):
         "tmux_v": tmux_v,
         "autonice": autonice,
         "cg": cg,
+        "host": host,
         "providers": providers,
         "win_cnt": win_cnt,
         "pane_cnt": pane_cnt,
@@ -1722,12 +2053,16 @@ class MenuApp:
         self.sessions = load_sessions(ctx)
         self.settings = load_settings()
         self.proj_key = project_key_for(ctx.get("cwd", ""))
+        self.log_proj = log_project_dir(ctx.get("cwd", ""))
         self.proj_name = _project_label(self.proj_key) if self.proj_key else "project"
         self.proj_modes = dict(load_project_modes().get(self.proj_key) or {}) if self.proj_key else {}
+        self.proj_epoch = read_project_epoch(self.log_proj) if self.log_proj else None
+        self.config_reset_confirm = False
         self.pane_modes = load_pane_modes(ctx)
         self.cg = read_cgroup_summary()
-        self.autonice = run_out(["systemctl", "--user", "is-active", "autonice.service"]) or "inactive"
+        self.autonice = detect_autonice_status()
         self.about = load_about(ctx)
+        self.host = self.about.get("host") or read_host_metrics()
         self.status_msg = ""
         self.tab_rects = []      # [(start_col_1based, end_col_1based, tab_idx)]
         self.row_map = {}        # screen_row_1based -> item_index
@@ -1793,6 +2128,14 @@ class MenuApp:
         self.hist_clr_rects = {}   # row -> (s_col, e_col, item_idx)
         self.hist_copy_rects = {}  # row -> (s_col, e_col, item_idx) for the session-id ⧉ copy icon
         self.scrollbar_rect = None      # (top_row, bot_row, col, total, visible, mode)
+        # Config inline file viewer state
+        self.config_file_view = None
+        self.config_file_data = None
+        self.config_file_scroll = 0
+        self.config_file_lines = []
+        self.config_file_cache_key = None
+        self.cfg_edit_rect = None
+        self.cfg_dir_rect = None
 
         self.pending_cmd = None
         self.running = True
@@ -2130,6 +2473,11 @@ class MenuApp:
         new_tab = new_tab % len(TABS)
         if new_tab == TAB_SESSIONS and self.tab == TAB_SESSIONS and self.inspect_win is not None:
             self.inspect_win = None
+        if new_tab == TAB_CONFIG and self.tab == TAB_CONFIG and self.config_file_view is not None:
+            self.config_file_view = None
+        if new_tab != TAB_CONFIG:
+            self.config_file_view = None
+        self.config_reset_confirm = False
         if new_tab == TAB_HISTORY and self.tab == TAB_HISTORY:
             if self.history_handoff_item is not None:
                 self.history_handoff_item = None
@@ -2184,6 +2532,8 @@ class MenuApp:
                 return len(grp["items"]) if grp else 0
             return len(self.history_date_groups)
         if self.tab == TAB_CONFIG:
+            if self.config_file_view is not None:
+                return len(self.config_file_lines)
             return len(self._config_items())
         return 0
 
@@ -2223,11 +2573,26 @@ class MenuApp:
             {"scope": "action", "section": "project", "key": "clear-modes", "label": "clear-modes", "field": "clear-modes",
              "desc": "Remove pane & project Doctrine/Model overrides (reset to inherit)",
              "choices": [], "default": ""},
+            {"scope": "action", "section": "project", "key": "reset-memory", "label": "reset-memory", "field": "reset-memory",
+             "desc": (
+                 f"↻ Reset project memory · Epoch #{self.proj_epoch['id']}"
+                 + (f" ({self.proj_epoch['label']})" if self.proj_epoch.get("label") else "")
+                 + " (u: undo)"
+                 if self.proj_epoch else
+                 "↻ Reset project memory (new epoch; keeps acf.db audit logs)"
+             ),
+             "choices": [], "default": ""},
         ]
+        mode_items = []
+        fleet_items = []
         for key, desc, choices, default in CONFIG_SCHEMA:
             sec = "global-modes" if key in mode_keys else "fleet"
-            items.append({"scope": "global", "section": sec, "key": key, "label": label_map.get(key, key),
-                          "field": key, "desc": desc, "choices": choices, "default": default})
+            entry = {"scope": "global", "section": sec, "key": key, "label": label_map.get(key, key),
+                     "field": key, "desc": desc, "choices": choices, "default": default}
+            (mode_items if sec == "global-modes" else fleet_items).append(entry)
+        items.extend(mode_items)
+        items.extend(declarative_config_files(self.ctx.get("cwd", "")))
+        items.extend(fleet_items)
         items.append({"scope": "action", "section": "fleet", "key": "reload-tmux", "label": "reload-tmux",
                       "field": "reload-tmux", "desc": "↻ Reload tmux config (~/.tmux.conf)", "choices": [], "default": ""})
         return items
@@ -2238,6 +2603,7 @@ class MenuApp:
             "pane": (f"This Pane ({pane_tag} only · overrides project & global)", FG_CYAN),
             "project": (f"This Project ({self.proj_name} · all panes on inherit)", FG_PURPLE),
             "global-modes": ("Global Modes (all projects)", FG_GREEN),
+            "config-files": ("Global Rules & Declarative Config (Enter: view · e: edit)", FG_AMBER),
             "fleet": ("Fleet & Resource Settings", FG_BLUE),
         }
         rows, item_to_row, last_sec = [], [], None
@@ -2429,8 +2795,59 @@ class MenuApp:
         verb = "Deleted project override for" if action == "delete" else "Switched off"
         self.status_msg = f"{verb} {what} on {it['project_name']} → D:{eff_d} M:{eff_m}"
 
+    def open_config_file(self, item):
+        self.config_file_view = item
+        self.config_file_data = read_config_file_preview(item["path"])
+        self.config_file_scroll = 0
+        self.config_file_lines = []
+        self.config_file_cache_key = None
+        self.status_msg = ""
+
+    def _build_config_file_lines(self, w):
+        data = self.config_file_data or {}
+        path = data.get("path") or ""
+        raw_lines = data.get("lines") or []
+        key = (path, w, len(raw_lines), data.get("error", ""))
+        if self.config_file_cache_key == key and self.config_file_lines:
+            return self.config_file_lines
+        is_md = path.lower().endswith(".md")
+        text_w = max(12, w - 7)
+        out = []
+        if data.get("error"):
+            out.append((FG_AMBER, f"  ({data['error']})"))
+            out.append((FG_MUTED, "  Press e to open the folder in afc-ide."))
+        elif not raw_lines:
+            out.append((FG_MUTED, "  (empty file — press e to edit in afc-ide)"))
+        else:
+            for lineno, raw in enumerate(raw_lines, 1):
+                expanded = raw.expandtabs(4)
+                stripped = expanded.lstrip()
+                if is_md and stripped.startswith("### "):
+                    col = FG_CYAN + BOLD
+                elif is_md and stripped.startswith("## "):
+                    col = FG_BLUE + BOLD
+                elif is_md and stripped.startswith("# "):
+                    col = FG_PURPLE + BOLD
+                elif is_md and (stripped.startswith("- ") or stripped.startswith("* ")):
+                    col = FG_TEXT
+                elif (not is_md) and stripped.startswith("#"):
+                    col = FG_DIM
+                else:
+                    col = FG_TEXT
+                chunks = [expanded[i : i + text_w] for i in range(0, len(expanded), text_w)] or [""]
+                for ci, ch in enumerate(chunks):
+                    prefix = f"{FG_DIM}{lineno:4d} {RESET}{BG_MAIN}" if ci == 0 else f"{FG_DIM}   · {RESET}{BG_MAIN}"
+                    out.append((col, prefix + col + ch))
+            if data.get("truncated"):
+                out.append((FG_AMBER, "  … preview truncated — press e to view/edit full file in afc-ide"))
+        self.config_file_lines = out
+        self.config_file_cache_key = key
+        return out
+
     def clamp_sel(self):
         n = self.current_items_len()
+        if self.tab == TAB_CONFIG and self.config_file_view is not None:
+            return
         if self.tab == TAB_SESSIONS and self.inspect_win is not None:
             if n <= 0:
                 self.inspect_sel = 0
@@ -2502,18 +2919,35 @@ class MenuApp:
         elif self.tab == TAB_HISTORY and 0 <= idx < len(self.history_date_groups):
             self.open_history_date(self.history_date_groups[idx])
         elif self.tab == TAB_CONFIG:
+            if self.config_file_view is not None:
+                self.pending_cmd = build_config_edit_cmd(self.ctx, self.config_file_view["path"])
+                self.running = False
+                return
             citems = self._config_items()
             if 0 <= idx < len(citems):
                 it = citems[idx]
-                if it["scope"] == "action":
+                if it["scope"] == "file":
+                    self.open_config_file(it)
+                elif it["scope"] == "action":
                     if it["field"] == "clear-modes":
+                        self.config_reset_confirm = False
                         save_pane_mode(self.ctx, "doctrine", "inherit")
                         save_pane_mode(self.ctx, "mental-model", "inherit")
                         self.pane_modes = {"doctrine": "inherit", "mental-model": "inherit"}
                         clear_project_modes(self.proj_key)
                         self.proj_modes = {}
                         self.status_msg = f"Cleared pane & project Doctrine/Model overrides for {self.proj_name}"
+                    elif it["field"] == "reset-memory":
+                        if not self.config_reset_confirm:
+                            self.config_reset_confirm = True
+                            self.status_msg = "Press Enter again to start fresh memory epoch (archives Claude mem, keeps acf.db). Esc cancels."
+                        else:
+                            self.config_reset_confirm = False
+                            ok_r, msg_r = run_project_memory_reset(self.log_proj, undo=False)
+                            self.proj_epoch = read_project_epoch(self.log_proj) if self.log_proj else None
+                            self.status_msg = msg_r if ok_r else f"Reset failed: {msg_r}"
                     else:
+                        self.config_reset_confirm = False
                         sock = shlex.quote(self.ctx["sock"]) if self.ctx["sock"] else ""
                         tbin = shlex.quote(TMUX_BIN) + (f" -S {sock}" if sock else " -L agents")
                         self.pending_cmd = f"{tbin} source-file {shlex.quote(os.path.join(HOME, '.tmux.conf'))} \\; display-message 'tmux config reloaded'"
@@ -2547,6 +2981,8 @@ class MenuApp:
         self.hist_mod_rects = {}
         self.hist_clr_rects = {}
         self.hist_copy_rects = {}
+        self.cfg_edit_rect = None
+        self.cfg_dir_rect = None
         self.scrollbar_rect = None      # (top_row, bot_row, col, total, visible, mode)
 
         # Row 1: Pill tab bar matching reference look
@@ -2606,6 +3042,22 @@ class MenuApp:
                 f"\x1b[{h - 1};1H{BG_MAIN}{FG_DIM}{'─' * left_bar}"
                 f"{FG_MUTED}{pos}{FG_DIM}{'─' * max(0, w - left_bar - len(pos))}{RESET}"
             )
+        elif self.tab == TAB_CONFIG and self.config_file_view is not None:
+            vis = max(1, body_rows - 3)
+            tot = len(self.config_file_lines)
+            if tot > vis:
+                sc = self.config_file_scroll
+                up = "▲" if sc > 0 else " "
+                dn = "▼" if sc + vis < tot else " "
+                pct = int(round((sc + vis) * 100 / max(1, tot)))
+                pos = f" {up}{dn} {min(100, pct)}% ({tot} lines) "
+                left_bar = max(0, w - len(pos) - 2)
+                out.append(
+                    f"\x1b[{h - 1};1H{BG_MAIN}{FG_DIM}{'─' * left_bar}"
+                    f"{FG_MUTED}{pos}{FG_DIM}{'─' * max(0, w - left_bar - len(pos))}{RESET}"
+                )
+            else:
+                out.append(f"\x1b[{h - 1};1H{BG_MAIN}{FG_DIM}{'─' * w}{RESET}")
         elif self.tab == TAB_HISTORY and self.history_detail is not None:
             vis = max(1, body_rows - 3)
             tot = len(self.history_detail_lines)
@@ -2688,8 +3140,10 @@ class MenuApp:
             footer = " Enter: go   d/m/Click: mode   x/X: off/del   y/⧉: copy id   H: handoff   i: view   ←/Esc: back"
         elif self.tab == TAB_HISTORY:
             footer = " Enter/Click: open   d: dates   /: search   p: proj   t: tool   c: clear   1-5: tabs"
+        elif self.tab == TAB_CONFIG and self.config_file_view is not None:
+            footer = " ↑/↓: scroll   e/Enter: edit (afc-ide)   o: folder   r: reload   ←/Esc: back"
         elif self.tab == TAB_CONFIG:
-            footer = " ↑/↓: select   Enter/Click: cycle   x: off   c/Del: delete   1-5: tabs   Esc: close"
+            footer = " ↑/↓: select   Enter: view/cycle   e: edit file   x: off   c/Del: reset   1-5: tabs"
         elif self.tab == TAB_COMMANDS:
             footer = " ↑/↓ PgUp/Dn: scroll   Enter/Click or Alt+key: run   1-5: tabs   q/Esc: close"
         else:
@@ -3603,7 +4057,75 @@ class MenuApp:
                 sb_col, sb_ch = sb_cells[r]
                 out.append(f"\x1b[{y};{w}H{BG_MAIN}{sb_col}{sb_ch}{RESET}")
 
+    def _render_config_file_view(self, out, w, top, rows):
+        item = self.config_file_view
+        data = self.config_file_data or {}
+        back_lbl = " ← Back "
+        edit_lbl = " e Edit "
+        dir_lbl = " o Folder "
+        self.back_rect = (top, 2, 2 + len(back_lbl) - 1)
+        dir_start = max(2 + len(back_lbl) + 6, w - len(dir_lbl))
+        edit_start = max(2 + len(back_lbl) + 4, dir_start - len(edit_lbl) - 1)
+        self.cfg_edit_rect = (top, edit_start, edit_start + len(edit_lbl) - 1)
+        self.cfg_dir_rect = (top, dir_start, dir_start + len(dir_lbl) - 1)
+
+        mid_start = 2 + len(back_lbl) + 1
+        mid_avail = max(4, edit_start - mid_start - 1)
+        title_txt = trunc(item.get("title") or item.get("key") or "Config File", mid_avail)
+        pad_mid = max(1, edit_start - mid_start - len(title_txt))
+        hdr = (
+            f"\x1b[{top};1H{BG_MAIN} "
+            f"{BG_TAB_OFF}{FG_BLUE}{BOLD}{back_lbl}{RESET}{BG_MAIN} "
+            f"{FG_WHITE}{BOLD}{title_txt}{RESET}{BG_MAIN}"
+            f"{' ' * pad_mid}"
+            f"{BG_TAB_OFF}{FG_GREEN}{BOLD}{edit_lbl}{RESET}{BG_MAIN} "
+            f"{BG_TAB_OFF}{FG_CYAN}{dir_lbl}{RESET}{BG_MAIN}\x1b[K{RESET}"
+        )
+        out.append(hdr)
+
+        if rows >= 2:
+            short_p = (data.get("path") or item["path"]).replace(HOME, "~")
+            meta = [short_p]
+            if data.get("is_link") and data.get("real_path"):
+                meta.append(f"-> {data['real_path'].replace(HOME, '~')}")
+            if data.get("exists"):
+                meta.append(f"{len(data.get('lines') or [])}L")
+                meta.append(fmt_bytes(data.get("size", 0)))
+            if data.get("links_total"):
+                meta.append(f"{data['links_ok']}/{data['links_total']} tool links")
+            meta_line = trunc("  " + " · ".join(meta), w)
+            out.append(f"\x1b[{top + 1};1H{BG_MAIN}{FG_MUTED}{meta_line.ljust(w)}{RESET}")
+
+        if rows >= 3:
+            out.append(f"\x1b[{top + 2};1H{BG_MAIN}{FG_DIM}{'─' * w}{RESET}")
+
+        body_top = top + 3
+        body_rows = max(0, rows - 3)
+        lines = self._build_config_file_lines(max(16, w - 1))
+        max_sc = max(0, len(lines) - max(1, body_rows))
+        self.config_file_scroll = max(0, min(self.config_file_scroll, max_sc))
+        sc = self.config_file_scroll
+        has_sb = len(lines) > body_rows and body_rows > 0
+        sb_cells = _scrollbar_cells(len(lines), body_rows, sc)
+        if has_sb:
+            self.scrollbar_rect = (body_top, body_top + body_rows - 1, w, len(lines), body_rows, "config_file")
+
+        for r in range(body_rows):
+            y = body_top + r
+            idx = sc + r
+            if idx >= len(lines):
+                out.append(f"\x1b[{y};1H{BG_MAIN}{' ' * w}{RESET}")
+            else:
+                col_seq, text = lines[idx]
+                out.append(f"\x1b[{y};1H{BG_MAIN}{col_seq}{text}{RESET}{BG_MAIN}\x1b[K{RESET}")
+            if has_sb:
+                sb_col, sb_ch = sb_cells[r]
+                out.append(f"\x1b[{y};{w}H{BG_MAIN}{sb_col}{sb_ch}{RESET}")
+
     def _render_config(self, out, w, top, rows):
+        if self.config_file_view is not None:
+            self._render_config_file_view(out, w, top, rows)
+            return
         summary_lines = 4
         list_rows = max(1, rows - summary_lines)
         citems = self._config_items()
@@ -3650,9 +4172,34 @@ class MenuApp:
             selected = idx == sel_idx
             bg = BG_SEL if selected else BG_MAIN
             ptr = f"{FG_BLUE}▸ " if selected else "  "
-            if it["scope"] == "action":
-                lbl = "✕ Clear pane & project Doctrine/Model overrides" if it["field"] == "clear-modes" else it["desc"]
-                acol = FG_AMBER if it["field"] == "clear-modes" else FG_BLUE
+            if it["scope"] == "file":
+                key_w = 16
+                val_w = 18
+                desc_w = max(0, cw - 2 - key_w - val_w - 2)
+                key_s = trunc(it.get("label") or it["key"], key_w).ljust(key_w)
+                badge = it.get("badge") or "Edit"
+                val_s = trunc(f"[{badge}]", val_w).ljust(val_w)
+                desc_s = trunc(it["desc"], desc_w).ljust(desc_w)
+                kcol = f"{FG_WHITE}{BOLD}" if selected else FG_AMBER
+                vcol = FG_GREEN if it.get("exists") else FG_DIM
+                out.append(
+                    f"\x1b[{y};1H{bg}{ptr}{kcol}{key_s}{RESET}{bg}"
+                    f"{vcol}{BOLD}{val_s}{RESET}{bg}{FG_MUTED}{desc_s}  {sb_str}{RESET}"
+                )
+            elif it["scope"] == "action":
+                if it["field"] == "clear-modes":
+                    lbl = "✕ Clear pane & project Doctrine/Model overrides"
+                    acol = FG_AMBER
+                elif it["field"] == "reset-memory":
+                    if self.config_reset_confirm and selected:
+                        lbl = "⚠ Confirm: Enter starts fresh epoch (archives Claude mem; acf.db kept)"
+                        acol = FG_RED
+                    else:
+                        lbl = it["desc"]
+                        acol = FG_CYAN
+                else:
+                    lbl = it["desc"]
+                    acol = FG_BLUE
                 txt = trunc(lbl, cw - 4).ljust(cw - 2)
                 out.append(f"\x1b[{y};1H{bg}{ptr}{acol}{BOLD}{txt}{sb_str}{RESET}")
             else:
@@ -3700,38 +4247,63 @@ class MenuApp:
                 f"  Active: D={eff['doctrine']} M={eff['mental-model']} "
                 f"STE={eff['style-ste']} DO-178C={eff['code-do178c']}"
             )
-        cpu = fmt_cpu_max(self.cg.get("cpu.max", ""))
-        mem_cur = fmt_bytes(self.cg.get("memory.current", ""))
-        mem_hi = fmt_bytes(self.cg.get("memory.high", ""))
-        mem_max = fmt_bytes(self.cg.get("memory.max", ""))
-        pids = f"{self.cg.get('pids.current', '?')}/{self.cg.get('pids.max', '?')}"
-        io_w = self.cg.get("io.weight", "").replace("default ", "") or "?"
+        has_cg = any(bool(v) for v in (self.cg or {}).values())
         if y0 < top + rows:
             out.append(f"\x1b[{y0};1H{BG_MAIN}{FG_DIM}{'─' * w}{RESET}")
         if y0 + 1 < top + rows:
             out.append(f"\x1b[{y0 + 1};1H{BG_MAIN}{FG_GREEN}{trunc(eff_line, w).ljust(w)}{RESET}")
+        if has_cg:
+            cpu = fmt_cpu_max(self.cg.get("cpu.max", ""))
+            mem_cur = fmt_bytes(self.cg.get("memory.current", ""))
+            mem_hi = fmt_bytes(self.cg.get("memory.high", ""))
+            mem_max = fmt_bytes(self.cg.get("memory.max", ""))
+            pids = f"{self.cg.get('pids.current', '?')}/{self.cg.get('pids.max', '?')}"
+            io_w = self.cg.get("io.weight", "").replace("default ", "") or "?"
+            s1_raw = f"  agents.slice   CPU: {cpu}   RAM: {mem_cur} / {mem_hi} soft / {mem_max} max"
+            s2_raw = f"  Tasks: {pids}   IOWeight: {io_w}   autonice: {self.autonice}"
+        else:
+            host = self.host or {}
+            os_lbl = host.get("os") or detect_platform_label()
+            cpus = host.get("cpus") or "?"
+            mem_u = fmt_bytes(host["mem_used"]) if host.get("mem_used") is not None else "?"
+            mem_t = fmt_bytes(host["mem_total"]) if host.get("mem_total") is not None else "?"
+            s1_raw = f"  {os_lbl} host   CPUs: {cpus}   RAM: {mem_u} / {mem_t}"
+            wall_ram, wall_cpu = machine_walls(self.settings)
+            s2_raw = f"  machine wall: RAM {wall_ram} · CPU {wall_cpu}   autonice: {self.autonice}"
         if y0 + 2 < top + rows:
-            s1 = trunc(f"  agents.slice   CPU: {cpu}   RAM: {mem_cur} / {mem_hi} soft / {mem_max} max", w)
-            out.append(f"\x1b[{y0 + 2};1H{BG_MAIN}{FG_CYAN}{s1.ljust(w)}{RESET}")
+            out.append(f"\x1b[{y0 + 2};1H{BG_MAIN}{FG_CYAN}{trunc(s1_raw, w).ljust(w)}{RESET}")
         if y0 + 3 < top + rows:
-            s2 = trunc(f"  Tasks: {pids}   IOWeight: {io_w}   autonice: {self.autonice}", w)
-            out.append(f"\x1b[{y0 + 3};1H{BG_MAIN}{FG_MUTED}{s2.ljust(w)}{RESET}")
+            out.append(f"\x1b[{y0 + 3};1H{BG_MAIN}{FG_MUTED}{trunc(s2_raw, w).ljust(w)}{RESET}")
 
     def _render_about(self, out, w, top, rows):
         a = self.about
         cg = a["cg"]
+        has_cg = any(bool(v) for v in (cg or {}).values())
+        host = a.get("host") or self.host or {}
         prov_parts = []
         for name, ok in a["providers"]:
             prov_parts.append(f"{FG_GREEN}● {name}" if ok else f"{FG_DIM}○ {name}")
         prov_line = "   ".join(prov_parts)
 
         val_w = max(10, w - 16)
-        cg_line = trunc(
-            f"CPU {fmt_cpu_max(cg.get('cpu.max', ''))} · RAM {fmt_bytes(cg.get('memory.current', ''))}/{fmt_bytes(cg.get('memory.high', ''))} (max {fmt_bytes(cg.get('memory.max', ''))}) · Tasks {cg.get('pids.current', '?')}/{cg.get('pids.max', '?')}",
-            val_w,
-        )
+        if has_cg:
+            res_label = f"{FG_AMBER}  agents.slice  "
+            res_line = trunc(
+                f"CPU {fmt_cpu_max(cg.get('cpu.max', ''))} · RAM {fmt_bytes(cg.get('memory.current', ''))}/{fmt_bytes(cg.get('memory.high', ''))} (max {fmt_bytes(cg.get('memory.max', ''))}) · Tasks {cg.get('pids.current', '?')}/{cg.get('pids.max', '?')}",
+                val_w,
+            )
+            rt_tail = f"autonice: {a['autonice']}"
+        else:
+            os_lbl = host.get("os") or detect_platform_label()
+            cpus = host.get("cpus") or "?"
+            mem_u = fmt_bytes(host["mem_used"]) if host.get("mem_used") is not None else "?"
+            mem_t = fmt_bytes(host["mem_total"]) if host.get("mem_total") is not None else "?"
+            res_label = f"{FG_AMBER}  Host          "
+            wall_ram, wall_cpu = machine_walls(self.settings)
+            res_line = trunc(f"{os_lbl} · {cpus} CPUs · RAM {mem_u}/{mem_t} · wall RAM {wall_ram}, CPU {wall_cpu}", val_w)
+            rt_tail = os_lbl if str(a.get("autonice", "")).startswith("n/a") else f"autonice: {a['autonice']}"
         rt_line = trunc(
-            f"{a['tmux_v']} · {a['win_cnt']} tabs, {a['pane_cnt']} panes · autonice: {a['autonice']}",
+            f"{a['tmux_v']} · {a['win_cnt']} tabs, {a['pane_cnt']} panes · {rt_tail}",
             val_w,
         )
         repo_line = trunc(
@@ -3762,7 +4334,7 @@ class MenuApp:
             ("", ""),
             (f"{FG_AMBER}  Repository    ", f"{FG_TEXT}{repo_line}"),
             (f"{FG_AMBER}  Runtime       ", f"{FG_TEXT}{rt_line}"),
-            (f"{FG_AMBER}  agents.slice  ", f"{FG_TEXT}{cg_line}"),
+            (res_label, f"{FG_TEXT}{res_line}"),
             (f"{FG_AMBER}  Providers     ", prov_line),
             (f"{FG_BLUE}  Source        ", f"{FG_CYAN}{trunc('github.com/Geek2017/ACF', val_w)}"),
         ]
@@ -3780,6 +4352,11 @@ class MenuApp:
             self.inspect_sel = max(0, min(idx, max(0, len(self.inspect_agents) - 1)))
         elif self.tab == TAB_HISTORY and self.history_handoff_item is not None:
             self.history_handoff_sel = max(0, min(idx, max(0, len(self.history_handoff_targets) - 1)))
+        elif self.tab == TAB_CONFIG and self.config_file_view is not None:
+            _, h = get_term_size()
+            vis = max(1, h - 7)
+            max_sc = max(0, len(self.config_file_lines) - vis)
+            self.config_file_scroll = max(0, min(idx, max_sc))
         elif self.tab == TAB_HISTORY and self.history_detail is not None:
             _, h = get_term_size()
             vis = max(1, h - 7)
@@ -3791,10 +4368,14 @@ class MenuApp:
             self.history_date_sel = max(0, min(idx, max(0, n - 1)))
         else:
             self.sel[self.tab] = max(0, min(idx, max(0, self.current_items_len() - 1)))
+            if self.tab == TAB_CONFIG:
+                self.config_reset_confirm = False
 
     def _get_active_sel(self):
         if self.tab == TAB_SESSIONS and self.inspect_win is not None:
             return self.inspect_sel
+        if self.tab == TAB_CONFIG and self.config_file_view is not None:
+            return self.config_file_scroll
         if self.tab == TAB_HISTORY and self.history_handoff_item is not None:
             return self.history_handoff_sel
         if self.tab == TAB_HISTORY and self.history_detail is not None:
@@ -3813,6 +4394,8 @@ class MenuApp:
         sc = int(round(frac * max_sc))
         if mode == "history_detail":
             self.history_detail_scroll = sc
+        elif mode == "config_file":
+            self.config_file_scroll = sc
         elif mode == "history_cards":
             self.history_date_scroll = sc
             self.history_date_sel = max(0, min(total - 1, sc + int(round(frac * max(0, visible - 1)))))
@@ -3884,7 +4467,10 @@ class MenuApp:
                 return
             return
 
-        step = 3 if (self.tab == TAB_HISTORY and self.history_detail is not None) else 1
+        step = 3 if (
+            (self.tab == TAB_HISTORY and self.history_detail is not None)
+            or (self.tab == TAB_CONFIG and self.config_file_view is not None)
+        ) else 1
         if btn == 64:
             self._set_active_sel(self._get_active_sel() - step)
             return
@@ -3975,7 +4561,9 @@ class MenuApp:
                     self.running = False
                 return
             if self.back_rect and row == self.back_rect[0] and self.back_rect[1] <= col <= self.back_rect[2]:
-                if self.tab == TAB_HISTORY and self.history_handoff_item is not None:
+                if self.tab == TAB_CONFIG and self.config_file_view is not None:
+                    self.config_file_view = None
+                elif self.tab == TAB_HISTORY and self.history_handoff_item is not None:
                     self.history_handoff_item = None
                 elif self.tab == TAB_HISTORY and self.history_detail is not None:
                     self.history_detail = None
@@ -3985,6 +4573,15 @@ class MenuApp:
                     self.inspect_win = None
                 self.status_msg = ""
                 return
+            if self.tab == TAB_CONFIG and self.config_file_view is not None:
+                if self.cfg_edit_rect and row == self.cfg_edit_rect[0] and self.cfg_edit_rect[1] <= col <= self.cfg_edit_rect[2]:
+                    self.pending_cmd = build_config_edit_cmd(self.ctx, self.config_file_view["path"])
+                    self.running = False
+                    return
+                if self.cfg_dir_rect and row == self.cfg_dir_rect[0] and self.cfg_dir_rect[1] <= col <= self.cfg_dir_rect[2]:
+                    self.pending_cmd = build_config_edit_cmd(self.ctx, self.config_file_view["path"], folder_only=True)
+                    self.running = False
+                    return
             if self.jump_rect and row == self.jump_rect[0] and self.jump_rect[1] <= col <= self.jump_rect[2]:
                 if self.inspect_win is not None:
                     self.pending_cmd = self.inspect_win["cmd"]
@@ -4148,6 +4745,29 @@ class MenuApp:
                 self._apply_history_filter()
                 return
             return
+        # Inside Config inline file viewer: Esc/Left/h back, e/Enter edit in afc-ide, o folder, r reload
+        if self.tab == TAB_CONFIG and self.config_file_view is not None:
+            if data in ("\x1b", "\x7f", "\x08", "\x1b[D", "h"):
+                self.config_file_view = None
+                self.status_msg = ""
+                return
+            if data in ("e", "E"):
+                self.pending_cmd = build_config_edit_cmd(self.ctx, self.config_file_view["path"])
+                self.running = False
+                return
+            if data in ("o", "O"):
+                self.pending_cmd = build_config_edit_cmd(self.ctx, self.config_file_view["path"], folder_only=True)
+                self.running = False
+                return
+            if data in ("r", "R"):
+                self.open_config_file(self.config_file_view)
+                self.status_msg = f"Reloaded {os.path.basename(self.config_file_view['path'])}"
+                return
+            if data == " ":
+                _, h = get_term_size()
+                self._set_active_sel(self._get_active_sel() + max(1, h - 8))
+                self.status_msg = ""
+                return
         # Inside Session Inspector: Esc / Backspace / Left / h returns to Sessions list
         if self.tab == TAB_SESSIONS and self.inspect_win is not None:
             if data in ("\x1b", "\x7f", "\x08", "\x1b[D", "h"):
@@ -4227,6 +4847,10 @@ class MenuApp:
                 self.status_msg = ""
                 return
         if data in ("\x1b", "\x1b\x1b", "\x1b[99~", "q", "Q", "\x03"):
+            if self.tab == TAB_CONFIG and self.config_reset_confirm and data == "\x1b":
+                self.config_reset_confirm = False
+                self.status_msg = "Cancelled project memory reset"
+                return
             self.running = False
         elif data in ("\t", "\x1b[C", "l"):
             if self.tab == TAB_SESSIONS and self.inspect_win is None and data in ("\x1b[C", "l"):
@@ -4303,6 +4927,22 @@ class MenuApp:
         elif data in ("r", "R") and self.tab == TAB_SESSIONS:
             self.sessions = load_sessions(self.ctx)
             self.status_msg = "Refreshed sessions"
+        elif self.tab == TAB_CONFIG and self.config_file_view is None and data in ("u", "U"):
+            self.clamp_sel()
+            citems = self._config_items()
+            idx = self.sel[TAB_CONFIG]
+            if 0 <= idx < len(citems) and citems[idx].get("field") == "reset-memory":
+                self.config_reset_confirm = False
+                ok_u, msg_u = run_project_memory_reset(self.log_proj, undo=True)
+                self.proj_epoch = read_project_epoch(self.log_proj) if self.log_proj else None
+                self.status_msg = msg_u if ok_u else f"Undo: {msg_u}"
+        elif self.tab == TAB_CONFIG and self.config_file_view is None and data in ("e", "E", "o", "O"):
+            self.clamp_sel()
+            citems = self._config_items()
+            idx = self.sel[TAB_CONFIG]
+            if 0 <= idx < len(citems) and citems[idx]["scope"] == "file":
+                self.pending_cmd = build_config_edit_cmd(self.ctx, citems[idx]["path"], folder_only=(data in ("o", "O")))
+                self.running = False
         elif self.tab == TAB_CONFIG and data in ("x", "X", "c", "C", "\x7f", "\x08", "\x1b[3~"):
             self.clamp_sel()
             citems = self._config_items()
@@ -4503,7 +5143,7 @@ def main():
             "display-popup", "-E",
             *(["-c", client] if client else []),
             "-x", "C", "-y", "C", "-w", "84", "-h", "32",
-            "-b", "rounded", "-S", "fg=#7aa2f7", "-T", " [ACF] ",
+            "-b", "rounded", "-s", "bg=#1a1b26,fg=#c0caf5", "-S", "bg=#1a1b26,fg=#7aa2f7", "-T", " [ACF] ",
             inner,
         )
         # Interactive popup blocks until the user closes the menu (no short timeout).

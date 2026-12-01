@@ -11,10 +11,11 @@
 # GNU tools, and read processes through afc-procfs instead of /proc (lib/afc/mac.sh says how).
 # What this does:
 #   1. Homebrew packages: bash, coreutils, gnu-sed, gawk, grep, findutils, flock (what the
-#      programs use), pkgconf, libevent, utf8proc (what the tmux build needs), jq when missing.
-#   2. _tools/install.sh --apply: programs, tmux config and lists into the home folder. First run
-#      only: a later run just reports what install.sh would change, because it would put this
-#      folder's copies of the lists back over yours.
+#      programs use), pkgconf, libevent, utf8proc (what the tmux build needs), jq when missing,
+#      plus Alacritty and JetBrains Mono casks for the exact Tokyo Night UI used on Linux.
+#   2. _tools/install.sh --apply: programs, tmux config, shared Alacritty config, and lists into
+#      the home folder. First run only: a later run just reports what install.sh would change,
+#      because it would put this folder's copies of the lists back over yours.
 #   3. _tools/build-tmux.sh: the patched tmux, and ~/.local/bin/tmux pointing at it.
 #   4. ~/.claude/settings.json: the fleet's keys (classic mode, status line, hooks).
 #   5. The chat log every 15 minutes, as a launchd job (io.github.acf.afc-logs).
@@ -31,8 +32,9 @@
 # and systemd, so nothing caps the agents here), keep-awake, desktop notifications, and the plan
 # limits in the pane headers (Claude keeps its sign-in in the Keychain on a Mac, not in a file).
 # It leaves alone: sign-ins, and the agents themselves (claude, codex, gemini, agy: install the
-# ones you want). In Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key":
-# the fleet's keys are all Alt+something.
+# ones you want). Alacritty uses the shared config/alacritty/alacritty.toml (Tokyo Night, JetBrains
+# Mono, option_as_alt = "Both"). If you fall back to Apple Terminal, turn on
+# Settings > Profiles > Keyboard > "Use Option as Meta key": the fleet's keys are all Alt+something.
 #
 # Written for the Mac's own bash 3.2: it runs before Homebrew's bash is there.
 set -euo pipefail
@@ -69,6 +71,25 @@ else
   # shellcheck disable=SC2086
   run env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "$BREW/bin/brew" install $need
 fi
+casks=""
+if [[ ! -d /Applications/Alacritty.app && ! -d "$HOME/Applications/Alacritty.app" ]] \
+   && ! PATH="$BREW/bin:$PATH" command -v alacritty >/dev/null 2>&1; then
+  casks="$casks alacritty"
+fi
+if [[ -z "$(find /Library/Fonts "$HOME/Library/Fonts" -maxdepth 2 -iname 'JetBrainsMono*' 2>/dev/null | head -n 1)" ]]; then
+  casks="$casks font-jetbrains-mono"
+fi
+if [[ -z "$casks" ]]; then
+  echo "  UI: Alacritty and JetBrains Mono are installed"
+elif (( DRY )); then
+  echo "  would run: $BREW/bin/brew install --cask$casks"
+else
+  # shellcheck disable=SC2086
+  if ! env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "$BREW/bin/brew" install --cask $casks; then
+    echo "  !! could not install UI cask(s):$casks (fleet can still fall back to Terminal.app)"
+    left "For the uniform Linux UI on macOS:  brew install --cask$casks"
+  fi
+fi
 for c in claude codex gemini agy; do
   if PATH="$HOME/.local/bin:$BREW/bin:$PATH" command -v "$c" >/dev/null 2>&1; then have="${have:-} $c"; fi
 done
@@ -101,6 +122,14 @@ else
     if [[ -n "$COPY" ]]; then run cp "$f" "$dst"; run chmod 755 "$dst"; else run ln -s "$f" "$dst"; fi
     (( DRY )) || echo "  new since the last set-up, now in place: $dst"
   done
+  # Install the shared Alacritty theme/keybind config on upgrades if not present yet.
+  ACFG="$HOME/.config/alacritty/alacritty.toml"
+  ASRC="$HERE/config/alacritty/alacritty.toml"
+  if [[ -f "$ASRC" && ! -e "$ACFG" ]]; then
+    run mkdir -p "${ACFG%/*}"
+    run cp -p "$ASRC" "$ACFG"
+    (( DRY )) || echo "  installed uniform terminal config: $ACFG"
+  fi
 fi
 
 step "3. The patched tmux"
@@ -350,9 +379,16 @@ acct=$(awk '!/^#/ && NF { print $1; exit }' "$HOME/.config/agents/accounts" 2>/d
 echo "Done. Left for you:"
 n=1
 while IFS= read -r l; do [[ -n "$l" ]] || continue; echo "  $n. $l"; n=$((n + 1)); done <<< "$LEFT"
-echo "  $n. Terminal > Settings > Profiles > Keyboard: turn on \"Use Option as Meta key\" (the fleet's keys are Alt+something)."
-echo "  $((n + 1)). Open a new Terminal window, then add a project:  cd <its folder> && agents --add"
-echo "  $((n + 2)). Start:  agents     (leave it running: Ctrl+B then D; come back: agents)"
+if [[ -d /Applications/Alacritty.app || -d "$HOME/Applications/Alacritty.app" ]] \
+   || PATH="$BREW/bin:$PATH" command -v alacritty >/dev/null 2>&1; then
+  echo "  $n. Open ACF.app, Option+A, or Alacritty (Tokyo Night, JetBrains Mono & Option-as-Alt are ready)."
+  echo "  $((n + 1)). Add a project:  cd <its folder> && agents --add"
+  echo "  $((n + 2)). Start:  agents     (leave it running: Ctrl+B then D; come back: agents)"
+else
+  echo "  $n. Terminal > Settings > Profiles > Keyboard: turn on \"Use Option as Meta key\" (the fleet's keys are Alt+something)."
+  echo "  $((n + 1)). Open a new Terminal window, then add a project:  cd <its folder> && agents --add"
+  echo "  $((n + 2)). Start:  agents     (leave it running: Ctrl+B then D; come back: agents)"
+fi
 echo
 echo "Claude uses the sign-in this Mac already has. Other accounts are listed in ~/.config/agents/accounts"
 echo "(sign one in: agents --as ${acct:-main}, then /login). agents --doctor checks the set-up."

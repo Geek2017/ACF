@@ -1,0 +1,23 @@
+{
+  "productName": "ACF Desktop",
+  "version": "0.2.0",
+  "identifier": "io.github.acf.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../../share/icons/hicolor/256x256/apps/acf.png",
+      "../../share/icons/hicolor/128x128/apps/acf.png",
+      "../../share/icons/hicolor/32x32/apps/acf.png"
+    ]
+  }
+}

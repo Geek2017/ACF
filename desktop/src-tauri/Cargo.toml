@@ -1,0 +1,28 @@
+[package]
+name = "acf-desktop"
+version = "0.2.0"
+description = "The Agentic CLI Fleet as a desktop app: the fleet in a window of its own, with a sidebar of projects and agents"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+
+[features]
+# A program that carries its page inside it, as `tauri build` asks for. Without it Tauri makes a
+# development program that looks for the page elsewhere. desktop/tools/build.sh turns it on.
+custom-protocol = ["tauri/custom-protocol"]
+# What desktop/test/smoke.sh needs and an installed program must not have: --eval-file (runs a
+# script in the page), --dump (writes a file), --hidden, --quit-after. Never in build.sh's program.
+test-hooks = []
+
+[profile.release]
+opt-level = "s"
+strip = true

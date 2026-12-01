@@ -19,12 +19,19 @@
 #   agents --usage [acct]   plan usage per account: email, session %, weekly %, model cap (claude-usage)
 #   agents --as <acct> [..] run Claude on that account in any terminal (sign one in: agents --as company, /login)
 #   agents --as gemini:<acct> | codex:<acct> [..]  the same for Gemini (then /auth) and Codex (agents --as codex:<acct> login)
+#   agents --add-account <codex|agy|gemini|copilot> [name]  a new account, then its sign-in (also in the Alt+G menu)
+#   agents --sign-in <tool>:<acct>  sign in an account that is on the list
 #   agents --express [project]  the express lane: list it, or put a project's tab on it / off it (Alt+E in the tab)
 #   agents --view [unified|compact|classic] [pane|all]  how agents draw their chat: unified = one clean CLI UI
 #                               (checklist + 1-line bash bar) across Claude, Codex, Gemini and Antigravity;
 #                               compact = Claude's focus view; classic = native CLIs with tmux scrollbar
 #   agents --new-chat <pane>  a new split beside that one: same tool, account, mode and folder, new chat
 #                               (the + in each split's header, Alt+W)
+#   agents --resume [pane|@name]  resume a stalled turn or respawn an exited agent (auto-resume runs via watcher)
+#   agents --sleep [pane|@name|all]  put an idle Claude split to sleep: its process ends and its memory is
+#                               freed, the split and its chat stay (all = every one idle now; no target = list
+#                               them). The watcher does it by itself after auto-sleep hours at rest.
+#   agents --wake <pane|@name>  wake a sleeping split on its own chat (Enter in the split does the same)
 #
 # Project list: ~/.config/agents/projects — one per line: <name> <folder>
 # Accounts:     ~/.config/agents/accounts        — one per line: <name> <Claude config folder>   (CLAUDE_CONFIG_DIR)
@@ -107,6 +114,14 @@ ACCOUNTS_OPENCODE="${AGENTS_ACCOUNTS_OPENCODE:-$HOME/.config/agents/accounts-ope
 STAT="${AGENTS_STAT:-/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/agents.slice/memory.stat}"
 
 t() { tmux -L "$SOCK" "$@"; }
+# ~/.tmux.conf loads in every tmux server, so its kill keys also run --close and --close-tab from servers
+# that are not the fleet's, where the same pane or window id is something else. Prints that server's socket.
+# Not when the caller names the server (AGENTS_SOCK): then that one is meant, wherever the command runs.
+other_tmux() {
+  [[ -z "${AGENTS_SOCK:-}" ]] || return 1
+  local s="${TMUX:-}"; s="${s%,*,*}"
+  [[ -n "$s" && "${s##*/}" != "$SOCK" ]] && echo "$s"
+}
 
 # The express lane. A project's tab may run in agents-express.slice, a child of agents.slice with a
 # higher CPU weight (400 against the fleet's 100) and 3G of memory that is reclaimed last: when the
@@ -169,6 +184,24 @@ shown() {  # <account name> <email> [sep] -> "label", or "name<sep>email" when i
   if [[ "$l" != "$1" ]]; then echo "$l"; else echo "$1${3:-   }$2"; fi
 }
 fleet_up() { command -v tmux >/dev/null && t has-session -t "$SESSION" 2>/dev/null; }
+# macOS: the app whose window shows the fleet. The fleet's tmux client runs under Alacritty or
+# under Apple Terminal; its parents say which (Alacritty may be open for something else). Alacritty
+# inside an app is named by that app's path: it is the fleet's own window app (mac_window_app), or
+# Alacritty.app, and `open -a` takes either.
+mac_fleet_app() {
+  local pid c n=0
+  pid=$(t list-clients -t "$SESSION" -F '#{client_pid}' 2>/dev/null | head -n 1) || true
+  while [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && n < 8 )); do
+    c=$(ps -o comm= -p "$pid" 2>/dev/null) || break
+    case "$c" in
+      *.app/Contents/MacOS/[Aa]lacritty) echo "${c%/Contents/MacOS/*}"; return 0 ;;
+      *[Aa]lacritty*) echo Alacritty; return 0 ;;
+    esac
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
+    n=$((n + 1))
+  done
+  echo Terminal
+}
 
 # Claude keeps each folder's chats in ~/.claude/projects/<folder, non-alphanumerics as ->
 has_history() {
@@ -200,6 +233,9 @@ BYPASS=--allow-dangerously-skip-permissions
 #   notify-wait on|off       desktop notification when an agent asks you something          (default on)
 #   notify-done on|off       ... and when an agent finishes a turn that took a while         (on)
 #   notify-after <seconds>   how long a turn must have taken for that                         (30)
+#   auto-resume on|off       auto-send "continue" / submit draft after ~10s on API/net drop   (on)
+#   auto-sleep <hours>|off   a Claude split at rest this long goes to sleep: memory freed, chat
+#                            kept, Enter wakes it (agents --sleep); off or 0 = never              (4)
 #   limit-warn <percent>     warn once the pane's account has used this much of a plan limit  (90)
 #   start-gap <seconds>      pause between one agent's start and the next after a restart     (2)
 #   log-md on|off            chat log: also one readable .md file per thread (read by afc-logs) (off)
@@ -241,8 +277,17 @@ chat_bin() {
   else echo "$(dirname "$(readlink -f "$0")")/afc-chat"; fi
 }
 
+# Gemini's YOLO mode without its forced prompts, when that is on (afc-gemini-bypass); says when it cannot be
+gemini_bypass() {
+  local said
+  [[ -x "$HOME/.local/bin/afc-gemini-bypass" ]] || return 0   # not installed, so never turned on
+  said=$("$HOME/.local/bin/afc-gemini-bypass" ensure 2>&1) && return 0
+  echo "$said" >&2
+  [[ -z "${TMUX_PANE:-}" ]] || t display-message -d 8000 -t "$TMUX_PANE" "Gemini bypass may still ask: $said" 2>/dev/null || true
+}
 chat_run() {  # tool account mode [extra afc-chat args...]
   local tool="$1" acct="$2" mode="$3"; shift 3
+  [[ "$tool" != gemini ]] || gemini_bypass
   local -a cmd=("$(chat_bin)" --tool "$tool" --mode "$mode")
   [[ -n "$acct" && "$acct" != - ]] && cmd+=(--account "$acct")
   "${cmd[@]}" "$@"
@@ -398,10 +443,10 @@ pane_cmd() {  # folder [seconds to wait first]
 }
 
 # Claude accounts. Claude takes its account from CLAUDE_CONFIG_DIR (~/.claude when unset), so each
-# account is a config folder. All of them share ~/.claude's chats, hooks and plugins: an agent moved
+# account is a config folder. All of them share ~/.claude's chats, hooks, plugins and global rules: an agent moved
 # to another account (Alt+G) resumes the same chat and its tab signals keep working. Only the sign-in
 # itself (.credentials.json, .claude.json) is per account.
-SHARED=(settings.json projects file-history plans history.jsonl plugins)
+SHARED=(settings.json projects file-history plans history.jsonl plugins CLAUDE.md)
 
 account_list() {  # prints "name<TAB>folder" per account
   local name dir
@@ -582,7 +627,11 @@ claude_dir() {  # claude pid -> the config folder (account) it runs on
 # same way as Claude's, through a folder variable: GEMINI_CLI_HOME (Gemini keeps a .gemini folder inside it;
 # unset = ~), CODEX_HOME (unset = ~/.codex). Antigravity has no such variable, so an account is a whole HOME
 # folder: every dotfile of the real home linked in except .gemini, where its sign-in and sessions live
-# (GEMINI_FORCE_FILE_STORAGE keeps the token in that folder instead of the shared keyring).
+# Antigravity and Gemini keep a sign-in in the system keyring, under one name for every folder, so all
+# accounts would be the same one. Each tool has a switch that keeps it in the account's folder instead
+# (tool_run): AGY_CLI_FORCE_FILE_TOKEN_STORAGE (agy 1.5; before, GEMINI_FORCE_FILE_STORAGE) and Gemini's
+# GEMINI_FORCE_FILE_STORAGE. Only extra accounts get it: the main one's sign-in is in the keyring. An agent
+# hands its variables to all it starts, so every start clears both first.
 # The tool-generic helpers below cover all four; the claude_* ones above stay as the Claude fast path.
 # GitHub Copilot CLI (copilot) keeps everything in COPILOT_HOME (~/.copilot). OpenCode (opencode), the
 # terminal agent Cloudflare documents for its models, has no folder switch: one account here, and its
@@ -616,44 +665,97 @@ tool_current() {  # tool -> the account new agents of that tool start on
 tool_email() {  # tool folder -> who is signed in there
   case "$1" in
     claude) account_email "$2" ;;
-    gemini) local a k   # Google login, else the auth type Gemini is set to (an API key has no account)
+    gemini) local a k own=""   # Google login, else the auth type Gemini is set to (an API key has no account)
+            if [[ "$2" == "$HOME" || -s "$2/.gemini/gemini-credentials.json" || -s "$2/.gemini/oauth_creds.json" ]]; then own=1; fi
             a=$(jq -r '.active // empty' "$2/.gemini/google_accounts.json" 2>/dev/null || true)
             k=$(jq -r '.security.auth.selectedType // empty' "$2/.gemini/settings.json" 2>/dev/null || true)
-            if [[ -n "$a" ]]; then echo "$a"; elif [[ "$k" == gemini-api-key ]]; then echo "API key"
+            if [[ -n "$a" ]]; then echo "$a"
+            # an extra account links main's settings.json, so the type alone does not say it has a sign-in of its own
+            elif [[ -z "$own" && ( "$k" == gemini-api-key || "$2/.gemini/settings.json" -ef "$HOME/.gemini/settings.json" ) ]]; then echo "not signed in"
+            elif [[ "$k" == gemini-api-key ]]; then echo "API key"
             elif [[ -n "$k" ]]; then echo "$k"; else echo "not signed in"; fi ;;
     codex)  python3 -I -c 'import json,sys,base64
+d = {}
 try:
-    t = json.load(open(sys.argv[1]))["tokens"]["id_token"].split(".")[1]; t += "=" * (-len(t) % 4)
+    d = json.load(open(sys.argv[1]))
+    t = d["tokens"]["id_token"].split(".")[1]; t += "=" * (-len(t) % 4)
     print(json.loads(base64.urlsafe_b64decode(t)).get("email", "signed in"))
-except Exception:
-    print("not signed in")' "$2/auth.json" ;;
+except Exception:   # no ChatGPT sign-in: an API key (codex login --with-api-key), or nothing
+    print("API key" if isinstance(d, dict) and d.get("OPENAI_API_KEY") else "not signed in")' "$2/auth.json" ;;
     # Antigravity kept its token in antigravity-oauth-token; since 2026-11 it keeps it in the system
-    # keyring and leaves only the marker ~/.config/antigravity/credential-user-scope (no email to read).
-    # An account folder whose .config is a link to another's shares that one sign-in: said so.
+    # keyring and leaves only the marker ~/.config/antigravity/credential-user-scope.
+    # That is the main account's: an extra account is signed in only by a token file of its own (tool_run).
+    # Once signed in, read the email from the token if present, else from agy's own cli.log.
     agy)    python3 -I -c 'import json,sys,base64,re,os
-f = sys.argv[1]
-if not os.path.exists(f):
-    m = sys.argv[2]
-    if not os.path.exists(m): print("not signed in")
-    elif os.path.realpath(m).startswith(os.path.realpath(sys.argv[3]) + os.sep): print("signed in")
-    else: print("signed in (shared with main)")
+f, marker, folder, home = sys.argv[1:5]
+has_tok = os.path.exists(f)
+if not has_tok and not (folder == home and os.path.exists(marker)):
+    print("not signed in")
     sys.exit()
-raw = open(f, "rb").read()
-try:
-    d = json.loads(raw)
-    for k in ("email", "account", "user"):
-        if isinstance(d.get(k), str) and "@" in d[k]: print(d[k]); sys.exit()
-    raw = json.dumps(d).encode()
-except Exception:
-    pass
-for m in re.finditer(rb"eyJ[A-Za-z0-9_-]+\.(eyJ[A-Za-z0-9_-]+)\.", raw):   # any JWT: read its email claim
+if has_tok:
     try:
-        t = m.group(1); t += b"=" * (-len(t) % 4)
-        e = json.loads(base64.urlsafe_b64decode(t)).get("email")
-        if e: print(e); sys.exit()
+        raw = open(f, "rb").read(65536)
+    except OSError:
+        raw = b""
+    try:
+        d = json.loads(raw)
+        for k in ("email", "account", "user"):
+            if isinstance(d.get(k), str) and "@" in d[k]: print(d[k]); sys.exit()
+        raw = json.dumps(d).encode()
     except Exception:
         pass
-print("signed in")' "$2/.gemini/antigravity-cli/antigravity-oauth-token" "$2/.config/antigravity/credential-user-scope" "$2" ;;
+    for m in re.finditer(rb"eyJ[A-Za-z0-9_-]+\.(eyJ[A-Za-z0-9_-]+)\.", raw):   # any JWT: read its email claim
+        try:
+            t = m.group(1); t += b"=" * (-len(t) % 4)
+            e = json.loads(base64.urlsafe_b64decode(t)).get("email")
+            if e: print(e); sys.exit()
+        except Exception:
+            pass
+pat = re.compile(r"applyAuthResult:\s*email=([^\s,]+@[^\s,]+)")
+def log_email(path):
+    try:
+        st = os.stat(path)
+        size = st.st_size
+        with open(path, "rb") as lf:
+            head = lf.read(65536)
+            tail = b""
+            if size > 65536:
+                lf.seek(max(65536, size - 65536))
+                tail = lf.read(65536)
+        # Prefer the latest event in tail (re-auth past 64 KiB), else head
+        for chunk in (tail, head):
+            if not chunk: continue
+            hits = pat.findall(chunk.decode("utf-8", errors="replace"))
+            if hits: return hits[-1]
+        return ""
+    except OSError:
+        return ""
+cli_dir = os.path.dirname(f)
+cands = []
+seen = set()
+def add_cand(p):
+    try:
+        rp = os.path.realpath(p)
+        if rp in seen: return
+        st = os.stat(rp)
+        seen.add(rp)
+        cands.append((st.st_mtime_ns, rp))
+    except OSError:
+        pass
+add_cand(os.path.join(cli_dir, "cli.log"))
+log_dir = os.path.join(cli_dir, "log")
+try:
+    logs = sorted((n for n in os.listdir(log_dir) if n.startswith("cli-") and n.endswith(".log")), reverse=True)
+except OSError:
+    logs = []
+for n in logs[:3]:
+    add_cand(os.path.join(log_dir, n))
+cands.sort(reverse=True)
+e = ""
+for _mt, p in cands:
+    e = log_email(p)
+    if e: break
+print(e or "signed in")' "$2/.gemini/antigravity-cli/antigravity-oauth-token" "$2/.config/antigravity/credential-user-scope" "$2" "$HOME" ;;
     # Copilot keeps its token in the system keyring; config.json (JSON with comments) names who is
     # signed in. With nobody named it may still run on gh's own sign-in (gh auth token).
     copilot) python3 -I -c 'import re,sys
@@ -672,14 +774,25 @@ except Exception:
     print("not signed in (opencode auth login)")' "${XDG_DATA_HOME:-$2/.local/share}/opencode/opencode.db" ;;
   esac
 }
-tool_share() {  # tool folder: a new Gemini/Codex home gets the main one's settings (MCP servers, model, hooks) by link
+share_rules() {  # main file, account file: every account reads the main account's global rules (an own file is kept as .bak)
+  [[ -e "$1" && "$(readlink "$2" 2>/dev/null)" != "$1" ]] || return 0
+  if [[ -e "$2" || -L "$2" ]]; then mv "$2" "$2.bak-$(date +%Y%m%d-%H%M%S)"; fi
+  ln -sfn "$1" "$2"
+}
+share_link() {  # main entry, account entry: linked in, unless the account has one of its own
+  [[ -e "$1" && ! -e "$2" && ! -L "$2" ]] || return 0
+  mkdir -p "${2%/*}" && ln -s "$1" "$2"
+}
+tool_share() {  # tool folder: an extra account gets the main one's settings (MCP servers, model, hooks) and global rules by link
   local dir="$2"
   case "$1" in
     claude) share_with_main "$dir" ;;
     gemini) [[ "$dir" == "$HOME" ]] && return 0; mkdir -p "$dir/.gemini"
-            [[ -e "$dir/.gemini/settings.json" || ! -e "$HOME/.gemini/settings.json" ]] || ln -s "$HOME/.gemini/settings.json" "$dir/.gemini/settings.json" ;;
+            [[ -e "$dir/.gemini/settings.json" || ! -e "$HOME/.gemini/settings.json" ]] || ln -s "$HOME/.gemini/settings.json" "$dir/.gemini/settings.json"
+            share_rules "$HOME/.gemini/GEMINI.md" "$dir/.gemini/GEMINI.md" ;;
     codex)  [[ "$dir" == "$HOME/.codex" ]] && return 0; mkdir -p "$dir"
-            [[ -e "$dir/config.toml" || ! -e "$HOME/.codex/config.toml" ]] || ln -s "$HOME/.codex/config.toml" "$dir/config.toml" ;;
+            [[ -e "$dir/config.toml" || ! -e "$HOME/.codex/config.toml" ]] || ln -s "$HOME/.codex/config.toml" "$dir/config.toml"
+            share_rules "$HOME/.codex/AGENTS.md" "$dir/AGENTS.md" ;;
     agy)    # a stand-in HOME: the real home's entries linked in (git, ssh, shell, caches all work), except .gemini,
             # which is this account's own; inside it, agy's config (MCP servers, skills, plugins) is shared by link
             [[ "$dir" == "$HOME" ]] && return 0; mkdir -p "$dir/.gemini"
@@ -690,10 +803,13 @@ tool_share() {  # tool folder: a new Gemini/Codex home gets the main one's setti
               [[ -e "$dir/${e##*/}" || -L "$dir/${e##*/}" ]] || ln -s "$e" "$dir/${e##*/}"
             done
             mkdir -p "$HOME/.gemini/config"
-            [[ -e "$dir/.gemini/config" ]] || ln -s "$HOME/.gemini/config" "$dir/.gemini/config" ;;
-    copilot) # a new Copilot home gets the main one's MCP servers by link; its sign-in is its own
+            [[ -e "$dir/.gemini/config" ]] || ln -s "$HOME/.gemini/config" "$dir/.gemini/config"
+            share_rules "$HOME/.gemini/GEMINI.md" "$dir/.gemini/GEMINI.md" ;;
+    copilot) # a new Copilot home gets the main one's MCP servers, hooks and /collab by link; its sign-in is its own
             [[ "$dir" == "$HOME/.copilot" ]] && return 0; mkdir -p "$dir"
-            [[ -e "$dir/mcp-config.json" || ! -e "$HOME/.copilot/mcp-config.json" ]] || ln -s "$HOME/.copilot/mcp-config.json" "$dir/mcp-config.json" ;;
+            local e   # hooks first; a hooks folder of the account's own gets just ACF's hook
+            for e in mcp-config.json hooks hooks/afc-rules.json skills/collab; do share_link "$HOME/.copilot/$e" "$dir/$e"; done
+            share_rules "$HOME/.copilot/copilot-instructions.md" "$dir/copilot-instructions.md" ;;
     opencode) return 0 ;;
   esac
 }
@@ -701,13 +817,47 @@ tool_run() {  # tool account [args...]: that agent on that account
   local tool="$1" dir var; dir=$(tool_dir "$tool" "$2") || { echo "Unknown $tool account: $2 (see: agents --accounts)" >&2; return 1; }
   shift 2; tool_share "$tool" "$dir"; var=$(tool_var "$tool")
   # Gemini's effort (afc-gemini-effort): put the level set last back, in case a Gemini dropped it
-  if [[ "$tool" == gemini ]]; then "$HOME/.local/bin/afc-gemini-effort" --home "$dir" ensure >/dev/null 2>&1 || true; fi
+  if [[ "$tool" == gemini ]]; then "$HOME/.local/bin/afc-gemini-effort" --home "$dir" ensure >/dev/null 2>&1 || true; gemini_bypass; fi
   # Shift+Tab: the fleet adds bypass to Gemini's and Antigravity's mode cycle (agents --btab)
   if [[ ( "$tool" == gemini || "$tool" == agy ) && -n "${TMUX_PANE:-}" ]]; then t set -p -t "$TMUX_PANE" @btab "$tool" 2>/dev/null || true; fi
-  if [[ "$tool" == agy ]]; then env "HOME=$dir" GEMINI_FORCE_FILE_STORAGE=true "$(tool_bin "$tool")" "$@"   # HOME is always set
+  unset GEMINI_FORCE_FILE_STORAGE AGY_CLI_FORCE_FILE_TOKEN_STORAGE
+  if [[ "$tool" == agy && "$dir" != "$HOME" ]]; then
+    env "HOME=$dir" GEMINI_FORCE_FILE_STORAGE=true AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true "$(tool_bin "$tool")" "$@"
+  elif [[ "$tool" == agy ]]; then env "HOME=$dir" "$(tool_bin "$tool")" "$@"   # HOME is always set
+  elif [[ "$tool" == gemini && "$dir" != "$HOME" ]]; then env "$var=$dir" GEMINI_FORCE_FILE_STORAGE=true "$(tool_bin "$tool")" "$@"
   elif [[ "$tool" == opencode ]]; then "$(tool_bin "$tool")" "$@"                                            # no folder switch
   elif [[ "$dir" == "$(tool_default "$tool")" ]]; then env -u "$var" "$(tool_bin "$tool")" "$@"
   else env "$var=$dir" "$(tool_bin "$tool")" "$@"; fi
+}
+account_add() {  # tool name: put a new account on that tool's list (its folder is made when the tool starts)
+  local tool="$1" name="$2" f dir
+  case "$tool" in
+    gemini) dir="~/.gemini-homes/$name" ;; codex) dir="~/.codex-$name" ;;
+    agy) dir="~/.agy-homes/$name" ;;       copilot) dir="~/.copilot-$name" ;;
+    *) echo "Accounts can be added for codex, agy, gemini and copilot, not for '$tool'." >&2; return 1 ;;
+  esac
+  [[ "$name" =~ ^[a-z][a-z0-9-]{0,19}$ ]] ||
+    { echo "Use a short name: a small letter first, then small letters, numbers or -, at most 20 in all." >&2; return 1; }
+  if [[ " ${TOOLS[*]} " == *" $name "* ]]; then echo "'$name' is the name of a tool; choose another." >&2; return 1; fi
+  if tool_dir "$tool" "$name" >/dev/null; then echo "There is already a $(tool_label "$tool") account called $name." >&2; return 1; fi
+  f=$(tool_file "$tool"); mkdir -p "${f%/*}" || return 1
+  if [[ ! -s "$f" ]]; then printf 'main     %s\n' "$(tool_default "$tool")" > "$f" || return 1; fi   # no list: main was implied
+  if [[ -n "$(tail -c 1 "$f")" ]]; then echo >> "$f" || return 1; fi                                # its last line had no end
+  printf '%-8s %s\n' "$name" "$dir" >> "$f" || return 1
+}
+CLAUDE_SIGN_IN="Claude accounts: add a line (<name> ~/.claude-<name>) to ~/.config/agents/accounts, run agents --as <name>, then type /login"
+account_sign_in() {  # tool name: that tool's own sign-in, on that account (for Claude: CLAUDE_SIGN_IN)
+  local dir who; dir=$(tool_dir "$1" "$2") || { echo "Unknown $1 account: $2 (see: agents --accounts)" >&2; return 1; }
+  echo "Signing in: $(tool_label "$1"), account $2"
+  echo "Your browser may already be signed in as someone else: pick the right account there."
+  case "$1" in
+    codex|copilot) tool_run "$1" "$2" login || true ;;
+    opencode)      tool_run opencode "$2" auth login || true ;;
+    agy)           echo "Choose Google OAuth. When you are signed in, type /quit."; tool_run agy "$2" || true ;;
+    gemini)        echo "Type /auth and enter this account's own API key. Then type /quit."; tool_run gemini "$2" || true ;;
+  esac
+  who=$(tool_email "$1" "$dir"); echo; echo "$(tool_label "$1") $2: $who"
+  [[ "$who" != "not signed in"* ]]
 }
 agent_dir() {  # tool pid -> the home/config folder (account) that agent runs on
   [[ "$1" == claude ]] && { claude_dir "$2"; return; }
@@ -758,7 +908,7 @@ new_tab() {  # name dir command [tmux size options, used when this tab starts th
          tmux -L "$SOCK" new-session -d "$@" -P -F '#{window_id}' -s "$SESSION" -n "$name" -c "$dir" "$cmd"; }; }; then
     [[ -n "$MAC" ]] || echo "warning: could not start inside agents.slice; fleet is running uncapped" >&2   # macOS has no agents.slice
     t new-session -d "$@" -P -F '#{window_id}' -s "$SESSION" -n "$name" -c "$dir" "$cmd"
-  fi
+  fi 8>&-   # the server this may start must not inherit, and so keep, the start lock
 }
 
 open_tab() {  # name dir -> 1 and opens nothing when the memory wall is up (mem_room)
@@ -780,6 +930,11 @@ drop_project() {  # name: comment its line out of the list, so the next start do
   local tmp; tmp=$(mktemp "$LIST.XXXXXX")
   awk -v n="$1" -v d="$(date +%F)" '$1 == n { print "# closed " d ": " $0; next } { print }' "$LIST" > "$tmp"
   cat "$tmp" > "$LIST"; rm -f "$tmp"
+}
+
+drop_if_last() {  # window id, project: off the list, unless another tab of the project is open
+  t list-windows -t "$SESSION" -F '#{window_id} #{@project}' 2>/dev/null |
+    awk -v w="$1" -v p="$2" '$1 != w && $2 == p { f = 1 } END { exit !f }' || drop_project "$2"
 }
 
 # A folder of its own for a split: a new git worktree of the project, on a new branch, made from the
@@ -899,6 +1054,16 @@ agent_open() {  # agent pid, pattern -> OF: a file matching it that the agent, o
   return 0
 }
 
+sleeper() {  # the words of a pane's own command line -> true when it is a sleeping split; then SL_TOOL SL_ACCT SL_CHAT SL_MODE
+  local -a a=("$@"); local i
+  for ((i = 0; i + 6 < ${#a[@]}; i++)); do
+    if [[ "${a[i]}" == --pane && "${a[i + 1]}" == asleep ]]; then
+      SL_TOOL=${a[i + 3]}; SL_ACCT=${a[i + 4]}; SL_CHAT=${a[i + 5]}; SL_MODE=${a[i + 6]}; return 0
+    fi
+  done
+  return 1
+}
+
 pane_line() {  # pane pid, flag, pane id -> that split's P line; fails while its agent is still starting
   local p kind dir acct="" chat="" cwd rec re k mode="" rf="" out f
   local -a args
@@ -977,7 +1142,11 @@ pane_line() {  # pane pid, flag, pane id -> that split's P line; fails while its
     # agent that waits its turn after a restart (start_wait), or one between two lines of its start.
     # It is not a terminal, so the save waits. Ten minutes on, it is taken for what it looks like.
     args=(); mapfile -d '' args 2>/dev/null < "$PROC/$1/cmdline" || true
-    if [[ " ${args[*]} " == *" --pane "* || "${args[*]}" == *"claude "*"exec bash"* ]] &&
+    # A sleeping split (agents --sleep) runs no agent, but it is still that agent's split: it is
+    # saved as the agent it wakes as, so a restart brings it back on its own chat.
+    if sleeper "${args[@]}"; then
+      kind=$SL_TOOL; acct=$SL_ACCT; chat=$SL_CHAT; [[ "$SL_MODE" == plan ]] && mode=p
+    elif [[ " ${args[*]} " == *" --pane "* || "${args[*]}" == *"claude "*"exec bash"* ]] &&
        (( $(p_age "$1" || echo 999) < 600 )); then return 1; fi
   fi
   [[ "$acct" =~ ^[A-Za-z0-9_.-]+$ ]] || acct=-
@@ -1219,6 +1388,43 @@ activity() {
   done
 }
 
+# The watcher, after each save: a project tab that was open at the save before and is gone now was closed
+# (exit, Ctrl+D, any other way than Alt+Q), so its project leaves the list and stays closed at the next
+# start. Safe when the fleet goes down: a smaller fleet is saved only once it has held still for three
+# looks. Kept on the list: a project whose folder is not there (its drive is not mounted), and one that
+# still has a split in another tab. A new tmux server starts the count again.
+declare -A OPEN_TABS=()
+OPEN_SRV=""
+drop_gone() {
+  local srv live p dir
+  local -A now=()
+  srv=$(t display -p '#{pid}' 2>/dev/null) && live=$(t list-windows -t "$SESSION" -F '#{@project}' 2>/dev/null) || return 0
+  [[ -n "$srv" ]] || return 0
+  while IFS= read -r p; do if [[ -n "$p" ]]; then now[$p]=1; fi; done <<< "$live"
+  if [[ "$srv" == "$OPEN_SRV" ]]; then
+    for p in "${!OPEN_TABS[@]}"; do
+      [[ -z "${now[$p]:-}" ]] && dir=$(project_dir "$p") || continue
+      if cut -f1,6 "$LAYOUT" | grep -qxF -- "P$TAB$dir"; then continue; fi
+      drop_project "$p"
+      t display-message -d 6000 "$p is closed and will not reopen at the next start (agents --add brings it back)" 2>/dev/null || true
+    done
+  fi
+  OPEN_SRV=$srv; OPEN_TABS=()
+  for p in "${!now[@]}"; do OPEN_TABS[$p]=1; done
+}
+
+autostart_entries() {  # Linux: filenames in autostart/ that start the fleet (backups too: systemd runs them)
+  [[ -z "$MAC$WSL" ]] || return 0
+  local f
+  for f in "${XDG_CONFIG_HOME:-$HOME/.config}"/autostart/*; do
+    [[ -f "$f" ]] || continue
+    if grep -qsE '^Exec="?(.*/)?(agents|afc)"?([[:space:]]|$)' "$f" &&
+       ! grep -qsiE '^Hidden[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$f"; then
+      printf '%s\n' "${f##*/}"
+    fi
+  done
+}
+
 layout_watch_start() {  # start the watcher unless one is running (it holds the lock)
   [[ -d "${LAYOUT%/*}" ]] || mkdir -p "${LAYOUT%/*}" 2>/dev/null || return 0
   flock -n "$LAYOUT.lock" true 2>/dev/null || return 0
@@ -1255,6 +1461,18 @@ chat_open() {  # Claude chat id -> true when a running Claude has that chat open
   return 1
 }
 
+tab_is_copy() {  # true when the caller's project is open already and so is every saved chat in panes[]
+  local line tool acct chat rest ids=0
+  [[ "$project" != - && " ${restored[*]:-} " == *" $project "* ]] || return 1
+  for line in "${panes[@]}"; do
+    IFS=$TAB read -r tool acct chat rest <<< "$line"
+    [[ "$chat" == - || "$chat" == last ]] && continue
+    [[ "$chats" == *"|$tool $chat|"* ]] || return 1
+    ids=1
+  done
+  (( ids ))
+}
+
 restore_tab() {  # reopens one saved tab from the caller's name, project, layout and panes[]
   [[ -n "$name" && ${#panes[@]} -gt 0 ]] || return 0
   local dir="" line tool acct chat flag cwd cmd win="" id last="" focus="" pass agents_in=0 mode wait
@@ -1262,6 +1480,7 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
   if [[ "$project" != - ]]; then
     dir=$(project_dir "$project") || return 0   # off the list since, or its folder is gone: it stays closed
   fi
+  if tab_is_copy; then echo "Not reopened: a second copy of the tab $name (its chats are open already)" >&2; return 0; fi
   # The fleet starts with no window attached: give the tab the size it had, so every split fits.
   # tmux 3.8 writes a layout as JSON ("w":160,"h":44 first, for the whole tab); older ones as "c5d4,160x44,0,0{...".
   local json='"w":([0-9]+),"h":([0-9]+)'
@@ -1300,6 +1519,7 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
     done
   done
   [[ -n "$win" ]] || return 0
+  for line in "${panes[@]}"; do IFS=$TAB read -r tool acct chat flag cwd <<< "$line"; chats+="|$tool $chat|"; done
   if [[ "$project" != - ]]; then t set-option -w -t "$win" @project "$project"; restored+=("$project"); fi
   [[ "$project" != - && "$(lane_of "$project")" == express ]] && { lane_apply_window "$win" express || true; }
   t select-layout -t "$win" "$layout" >/dev/null 2>&1 || true
@@ -1311,6 +1531,7 @@ layout_restore() {  # reopens the saved tabs; adds each project it opened to res
   local kind a b c d e name="" project="" layout=""
   local -a panes=()
   local gem=""   # the Gemini account and folder pairs already given the folder's latest chat
+  local chats=""   # the chats this start has opened (tab_is_copy)
   [[ -r "$LAYOUT" ]] || return 0
   cp -f "$LAYOUT" "$LAYOUT.at-start" 2>/dev/null || true   # what this start worked from, should it go wrong
   while IFS=$TAB read -r -u 3 kind a b c d e || [[ -n "$kind" ]]; do
@@ -1326,6 +1547,15 @@ layout_restore() {  # reopens the saved tabs; adds each project it opened to res
 case "${1:-}" in
   ""|--fresh)
     command -v tmux >/dev/null || { echo "tmux is not installed: sudo apt install tmux" >&2; exit 1; }
+    # One start at a time: always serialize before checking fleet_up so a second caller arriving
+    # after tab 1 exists still waits for layout_restore to finish before starting the watcher or attaching.
+    lock8=0
+    if command -v flock >/dev/null 2>&1; then
+      mkdir -p "${LAYOUT%/*}"
+      exec 8> "$LAYOUT.start"
+      flock -w 60 8 || { echo "Another start of the fleet is still running after 60 s ($LAYOUT.start). Try again." >&2; exit 1; }
+      lock8=1
+    fi
     if ! fleet_up; then
       n=0; restored=(); started=0
       START_GAP=$(setting start-gap 2); [[ "$START_GAP" =~ ^[0-9]+$ ]] || START_GAP=2
@@ -1350,7 +1580,14 @@ case "${1:-}" in
       fi
       t select-window -t "$SESSION:=1"
     fi
+    if (( lock8 )); then exec 8>&-; fi
     layout_watch_start
+    extra=$(autostart_entries)
+    if (( $(grep -c . <<< "$extra" || true) > 1 )); then
+      wmsg="Warning: more than one login entry starts the fleet ($(tr '\n' ' ' <<< "$extra" | sed 's/ $//')) — run: agents --doctor"
+      echo "$wmsg" >&2
+      t display-message -d 8000 "$wmsg" 2>/dev/null || true
+    fi
     if [[ -t 0 && -z "${TMUX:-}" ]]; then
       # Fleet already on screen in another window: open an independent view (its own current tab,
       # same agents) that disappears when this window closes, instead of mirroring the other window
@@ -1529,7 +1766,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     # tmux made it before this ran -- so it stays as a plain shell and says why.
     needs_agent=1
     case "$what" in
-      term|tab) needs_agent=0 ;;   # a shell costs nothing, and may be what you need to free memory
+      term|tab|asleep) needs_agent=0 ;;   # a shell costs nothing, and may be what you need to free memory; a sleeper asks at its wake
       # a split coming back from the saved layout: only the ones that held an agent count
       restore) case "${4:-term}" in claude|gemini|codex|agy|copilot|opencode) ;; *) needs_agent=0 ;; esac ;;
     esac
@@ -1606,6 +1843,23 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
           opencode) if (( ${#ask[@]} )); then tool_run opencode "$acct" --standalone --prompt "${ask[0]}" || true; else tool_run opencode "$acct" --standalone || true; fi ;;
         esac
         fi ;;
+      asleep)
+        # A split put to sleep (agents --sleep, or the watcher after auto-sleep hours at rest): its agent's
+        # process is gone and its memory free; the split, its name and its chat stay. Enter wakes it: the
+        # same tool, account, chat and mode start again (restore). With the memory wall up it stays asleep
+        # and says why, so the chat it holds is not lost to a plain shell.
+        # Usage: agents --pane asleep 0 <tool> <account|-> <chat id> <plan|bypass|->
+        tool="${4:?tool}"; acct="${5:--}"; chat="${6:?chat id}"; smode="${7:--}"
+        [[ -z "${TMUX_PANE:-}" ]] || tmux set -p -t "$TMUX_PANE" @asleep "$EPOCHSECONDS" 2>/dev/null || true
+        echo "Asleep since $(date '+%F %H:%M'): $(tool_label "$tool") on chat $chat. Its memory is free."
+        echo "Press Enter to wake it on the same chat."
+        while IFS= read -rs _ || exit 0; do   # each look waits for an Enter; a closed split ends it
+          if mem_room; then break; fi
+          echo "Not waking: $MEM_WALL_SAID. Free some memory, then press Enter again."
+        done
+        [[ -z "${TMUX_PANE:-}" ]] || tmux set -pu -t "$TMUX_PANE" @asleep 2>/dev/null || true
+        exec "$HOME/.local/bin/agents" --pane restore 0 "$tool" "$acct" "$chat" "$smode" 0
+        ;;
       restore)
         # A split the fleet had open when it last stopped (layout_restore), back on its own account and chat.
         # Usage: agents --pane restore 0 <tool> <account|-> <chat id|last|-> [plan|-] [seconds to wait first] [model|-]
@@ -1829,8 +2083,8 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     done
     echo "* = the account new agents of that tool start on. In the fleet, Alt+G moves the focused agent to"
     echo "    another account or another tool; Alt+\\ splits a new one, on any account."
-    echo "Sign in:  Claude  agents --as <name>, then /login      Gemini  agents --as gemini:<name>, then /auth"
-    echo "          Codex   agents --as codex:<name> login     Antigravity  agents --as agy:<name> (Google sign-in on first run)"
+    echo "Add one:  Alt+G, Add or sign in an account; or  agents --add-account <codex|agy|gemini|copilot> <name>"
+    echo "Sign in:  agents --sign-in <tool>:<name>  (OpenCode: opencode:main adds a sign-in)      Claude  agents --as <name>, then /login"
     echo "Lists:    $ACCOUNTS  |  $ACCOUNTS_GEMINI (GEMINI_CLI_HOME folders)  |  $ACCOUNTS_CODEX (CODEX_HOME folders)  |  $ACCOUNTS_AGY (HOME folders)"
     echo "Gemini CLI takes no personal Google sign-in since 2026-06 (API key or enterprise only); Antigravity carries the Google AI Pro/Ultra subscription."
     ;;
@@ -1957,7 +2211,9 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         while IFS=$'\t' read -r name dir; do
           key=$((key + 1)); items+=("$(shown "$name" "$(tool_email "$tool" "$dir")")" "$key" "$(again "$tool:$name")")
         done < <(tool_accounts "$tool")
-        items+=("" "Add one: a line in $(tool_file "$tool" | sed "s|$HOME|~|")" "" "display-message 'agents --accounts shows how to sign it in'") ;;
+        _sq="'${self//\'/\'\\\'\'}' --sign-in-menu '${client//\'/\'\\\'\'}' '${tool//\'/\'\\\'\'}'"
+        _sq="${_sq//\\/\\\\}"; _sq="${_sq//\"/\\\"}"
+        items+=("" "Add or sign in an account..." a "run-shell -b \"$_sq\"") ;;
       gemini:*|codex:*|agy:*|copilot:*|opencode:*)
         tool="${5%%:*}"; name="${5#*:}"
         tool_dir "$tool" "$name" >/dev/null || { t display-message "agents: no $tool account called $name"; exit 1; }
@@ -1984,9 +2240,10 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       exit 0
     fi
     here=$("$0" --who "$pid" || true)
+    rows=0   # the lines count too: tmux numbers them like the other rows
     item() {  # label key target
-      local label="$1"; [[ "$4" == "$here" ]] && { label="$label   (this agent)"; start=$(( ${#items[@]} / 3 )); }
-      items+=("$label" "$2" "run-shell -b '$HOME/.local/bin/agents --switch $3 $pane $pid ask $client'")
+      local label="$1"; [[ "$4" == "$here" ]] && { label="$label   (this agent)"; start=$rows; }
+      items+=("$label" "$2" "run-shell -b '$HOME/.local/bin/agents --switch $3 $pane $pid ask $client'"); rows=$((rows + 1))
     }
     # Each Claude account with what it has used of its plan limits, and which has the most room left
     items=(); key=0; best=""; low=101; declare -A use=()
@@ -1999,18 +2256,84 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       if [[ -n "$u" && "$name" == "$best" ]]; then room="  (most room)"; fi
       item "Claude  $(shown "$name" "$(account_email "$dir")")${u:+   $u}$room" "$key" "$name" "claude $name"
     done < <(account_list)
-    items+=("")   # separator
     for tool in gemini codex agy copilot opencode; do
       has_tool "$tool" || continue
       case "$tool" in gemini) key=g ;; codex) key=x ;; agy) key=n ;; copilot) key=d ;; opencode) key=f ;; esac
       while IFS=$'\t' read -r name dir; do
+        if [[ -n "$key" ]]; then items+=(""); rows=$((rows + 1)); fi   # a line above each tool's first account
         if (( $(tool_count "$tool") > 1 )); then item "$(tool_label "$tool")  $(shown "$name" "$(tool_email "$tool" "$dir")")" "$key" "$tool:$name" "$tool $name"
         elif [[ "$(label_of "$name")" != "$name" ]]; then item "$(tool_label "$tool")" "$key" "$tool:$name" "$tool"
         else item "$(tool_label "$tool")  $(tool_email "$tool" "$dir")" "$key" "$tool:$name" "$tool"; fi
         key=""
       done < <(tool_accounts "$tool")
     done
+    _self="$HOME/.local/bin/agents"
+    _sq="'${_self//\'/\'\\\'\'}' --sign-in-menu '${client//\'/\'\\\'\'}'"
+    _sq="${_sq//\\/\\\\}"; _sq="${_sq//\"/\\\"}"
+    items+=("" "Add or sign in an account..." a "run-shell -b \"$_sq\"")
     t display-menu -M ${start:+-C "$start"} -c "$client" -t "%$pane" -T "#[align=centre] Agent for this pane " -x C -y C "${items[@]}"
+    ;;
+  --sign-in-menu)
+    # From Alt+G and Alt+\'s account pages. Usage: agents --sign-in-menu <client> [tool]
+    # Each choice opens the tool's own sign-in in a popup, which closes after it. (Claude: /login in its chat.)
+    client="${2:?client}"; tool="${3:-}"; self="$HOME/.local/bin/agents"; items=()
+    shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+    tmdq() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '"%s"' "$s"; }
+    popup() {
+      local inner; inner="$(shq "$self") $(shq "$1") $(shq "$2") --wait"
+      printf 'display-popup -E -w 90%% -h 90%% -d %s %s' "$(tmdq "$HOME")" "$(tmdq "$inner")"
+    }
+    case "$tool" in
+      "") title="Add or sign in an account of which tool?"
+          for k in codex:x agy:n gemini:g copilot:d opencode:f; do
+            has_tool "${k%:*}" && items+=("$(tool_label "${k%:*}")" "${k#*:}" "run-shell -b $(tmdq "$(shq "$self") --sign-in-menu $(shq "$client") $(shq "${k%:*}")")")
+          done ;;
+      codex|agy|gemini|copilot)
+          title="$(tool_label "$tool") accounts"; key=0
+          while IFS=$'\t' read -r name dir; do
+            who=$(tool_email "$tool" "$dir")
+            k=""; if (( key < 9 )); then key=$((key + 1)); k=$key; fi
+            if [[ "$who" == "not signed in"* ]]; then
+              items+=("Sign in $name" "$k" "$(popup --sign-in "$tool:$name")")
+            else
+              items+=("$(shown "$name" "$who")   (re-sign in)" "$k" "$(popup --sign-in "$tool:$name")")
+            fi
+          done < <(tool_accounts "$tool")
+          (( ${#items[@]} )) && items+=("")
+          items+=("Add a new account..." a "$(popup --add-account "$tool")") ;;
+      opencode)
+          title="OpenCode keeps several sign-ins in one account"
+          items+=("Add a sign-in..." a "$(popup --sign-in "opencode:$(tool_current opencode)")") ;;
+      claude) t display-message -d 6000 -c "$client" "$CLAUDE_SIGN_IN"; exit 0 ;;
+      *) t display-message -c "$client" "agents: no sign-in menu for $tool"; exit 1 ;;
+    esac
+    t display-menu -M -c "$client" -T "#[align=centre] $title " -x C -y C "${items[@]}"
+    ;;
+  --add-account|--sign-in)
+    # agents --add-account <codex|agy|gemini|copilot> [name]   a new account, then its sign-in
+    # agents --sign-in <tool>:<name>                           sign in an account that is on the list
+    # --wait (the popup): hold the result on screen until Enter
+    act="$1"; what="${2:-}"; name="${3:-}"; wait=""; rc=0
+    usage="usage: agents --add-account <codex|agy|gemini|copilot> [name] | agents --sign-in <codex|agy|gemini|copilot|opencode>:<name>"
+    if [[ "${!#}" == --wait ]]; then wait=1; [[ "$name" == --wait ]] && name=""; fi
+    tool="${what%%:*}"
+    if [[ "$act" == --sign-in ]]; then name=""; [[ "$what" == *:* ]] && name="${what#*:}"; fi
+    case "$act:$tool" in
+      *:claude) echo "$CLAUDE_SIGN_IN" >&2; rc=1 ;;
+      --add-account:codex|--add-account:agy|--add-account:gemini|--add-account:copilot)
+        if [[ -z "$name" ]]; then read -r -p "Name for the new $tool account (for example work): " name || true; fi
+        account_add "$tool" "$name" || rc=1 ;;
+      --sign-in:codex|--sign-in:agy|--sign-in:gemini|--sign-in:copilot|--sign-in:opencode)
+        if [[ -z "$name" ]]; then echo "$usage" >&2; rc=2; fi ;;
+      *) echo "$usage" >&2; rc=2 ;;
+    esac
+    if (( rc == 0 )); then
+      if [[ "$act" == --add-account && "$(tool_email "$tool" "$(tool_dir "$tool" "$name")")" != "not signed in"* ]]; then
+        echo "$(tool_label "$tool") $name was added. Its folder was already signed in: $(tool_email "$tool" "$(tool_dir "$tool" "$name")")"
+      else account_sign_in "$tool" "$name" || rc=1; fi
+    fi
+    if [[ -n "$wait" ]]; then read -r -p "Press Enter to close. Alt+G shows the account. " _ || true; fi
+    exit "$rc"
     ;;
   --switch)
     # Alt+G menu: turns the agent in a pane into another one, in the same folder:
@@ -2091,7 +2414,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     #   - the fleet has memory for it (else the new Gemini could not start after the old one stopped);
     #   - its chat is certain: the Session ID its own /stats prints now (the newest one on screen),
     #     whose chat file this Gemini has written (afc-gemini-effort chat).
-    # The mode is the one on screen (YOLO, Plan, Accepting edits), the model the one it was started
+    # The mode is the one on screen (YOLO, plan, auto-accept edits), the model the one it was started
     # on or picked with Alt+M since. afc-chat starts a new Gemini every turn, so its panes need nothing.
     # Prints one line saying what happened. Usage: agents --gemini-restart <pane-id> <pane-pid>
     pane="%${2#%}"; pid="${3:?pane pid}"
@@ -2126,10 +2449,11 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     }
     [[ "$(t display -p -t "$pane" '#{@busy}' 2>/dev/null || true)" != 1 ]] || no "This Gemini is working"
     idle || no "This Gemini is not idle at an empty prompt (working, asking, or with something typed)"
-    case "$SCR" in
-      *"YOLO mode"*) pmode=bypass ;;
-      *"Plan mode"*) pmode=plan ;;
-      *"Accepting edits"*) pmode=edit ;;
+    # Its mode line, just above the input ("YOLO mode" and the like are for screen readers only, not shown)
+    case "$(grep -v '^[[:space:]]*$' <<< "$SCR" | tail -n 8)" in
+      *"YOLO Ctrl+Y"*) pmode=bypass ;;
+      *"auto-accept edits Shift+Tab"*) pmode=edit ;;
+      *"plan Shift+Tab to manual"*) pmode=plan ;;
       *) pmode=- ;;
     esac
     mem_room || no "$MEM_WALL_SAID"
@@ -2285,6 +2609,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     # project leaves the list too, so a restart doesn't reopen it (back with: agents --add <folder>).
     # Usage: agents --close <pane-id>
     pane="${2:?pane id}"
+    if s=$(other_tmux); then exec tmux -S "$s" kill-pane -t "$pane"; fi
     # A council member's pane (afc-council's grid): ✕ takes that member off the table; the council
     # deals its grid again (the + in the bottom bar brings it back)
     if [[ -n "$(t show-options -pqv -t "$pane" @council_member 2>/dev/null)" ]]; then
@@ -2304,13 +2629,26 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       exit 0
     fi
     read -r panes win project < <(t display -p -t "$pane" '#{window_panes} #{window_id} #{@project}') || true
-    if [[ "${panes:-}" == 1 && -n "${project:-}" ]]; then drop_project "$project"; fi
+    if [[ "${panes:-}" == 1 && -n "${project:-}" ]]; then drop_if_last "$win" "$project"; fi
     # Even out the row or column the pane left, not the whole tab, so top/bottom stacks stay. afc-even,
     # not tmux's select-layout -E, which in 3.8 pushed a stacked column off the tab's edge. Nothing to
     # even when the row or column is left with one member: it fills the place by itself.
     keep=""; (( ${panes:-1} > 1 )) && keep=$(AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-even" --gone "$pane" 2>/dev/null || true)
     t kill-pane -t "$pane"
     if [[ -n "$keep" ]]; then AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-even" $keep 2>/dev/null || true; fi
+    layout_save || true   # at once, so a shutdown right after does not bring it back; else the watcher saves it
+    exit 0
+    ;;
+  --close-tab)
+    # Kill in a tab's right-click menu: close the whole tab. A project tab leaves the list too, as with --close.
+    # Usage: agents --close-tab <window-id>
+    win="${2:?window id}"
+    [[ "$win" =~ ^@[0-9]+$ ]] || { echo "Not a window id: $win" >&2; exit 2; }
+    if s=$(other_tmux); then exec tmux -S "$s" kill-window -t "$win"; fi
+    project=$(t display -p -t "$win" '#{@project}') || { echo "No tab $win" >&2; exit 1; }
+    if [[ -n "$project" ]]; then drop_if_last "$win" "$project"; fi
+    t kill-window -t "$win"
+    layout_save || true   # as in --close
     exit 0
     ;;
   --kill)
@@ -2530,6 +2868,20 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       if "$HOME/.local/bin/afc-rules" doctor >/dev/null 2>&1; then ok "afc-rules has its hooks in every tool (Copilot: the prompt hook only), so the modes reach the agents; the rule check is ${rmode:-?} (afc-rules verify: per pane)"
       else note "afc-rules lacks hooks in some tools, so the modes and the rule check miss those agents: afc-rules doctor says which"; fi
     fi
+    # Each tool reads its own global rules file. A rule reaches every agent only when all of them hold the same text
+    # (one file with links to it is the sure way). A tool counts when its settings folder is on this machine.
+    gfirst=""; gsame=0; godd=""
+    for f in .claude/CLAUDE.md .codex/AGENTS.md .gemini/GEMINI.md .config/opencode/AGENTS.md .copilot/copilot-instructions.md; do
+      [[ -d "$HOME/${f%/*}" ]] || continue
+      if [[ ! -r "$HOME/$f" ]]; then godd+=" ~/$f (none)"
+      elif [[ -z "$gfirst" ]]; then gfirst="$f"; gsame=1
+      elif cmp -s "$HOME/$gfirst" "$HOME/$f"; then gsame=$((gsame + 1))
+      else godd+=" ~/$f (differs)"; fi
+    done
+    f=.gemini/config/GEMINI.md   # Antigravity reads this one too, when there is one
+    if [[ -n "$gfirst" && ( -e "$HOME/$f" || -L "$HOME/$f" ) ]] && ! cmp -s "$HOME/$gfirst" "$HOME/$f"; then godd+=" ~/$f (differs)"; fi
+    if [[ -n "$gfirst" && -z "$godd" ]]; then ok "the global rules are one text in all $gsame tools here (~/$gfirst)"
+    elif [[ -n "$gfirst" ]]; then note "the global rules in ~/$gfirst do not reach every tool:$godd"; fi
     echo "Background services"
     if [[ -n "$MAC" ]]; then
       if launchctl print "gui/$(id -u)/io.github.acf.afc-logs" >/dev/null 2>&1; then ok "the chat log runs every 15 minutes (launchd: io.github.acf.afc-logs)"
@@ -2580,6 +2932,12 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       note "the fleet is not running"
       if [[ -r "$LAYOUT" ]]; then ok "saved layout from $(date -r "$LAYOUT" '+%F %H:%M'): $(grep -c '^W' "$LAYOUT") tabs, $(grep -c '^P' "$LAYOUT") splits would reopen"; fi
     fi
+    if [[ -z "$MAC$WSL" ]]; then   # the desktop starts every file in this folder, a backup copy too
+      starts=$(autostart_entries)
+      if (( $(grep -c . <<< "$starts" || true) > 1 )); then
+        no "more than one login entry starts the fleet: $(tr '\n' ' ' <<< "$starts")" "keep one; move the others out of ${XDG_CONFIG_HOME:-$HOME/.config}/autostart (backups too)"
+      else ok "no more than one login entry starts the fleet"; fi
+    fi
     echo "Lists"
     nproj=0; while IFS=$'\t' read -r name dir <&3; do nproj=$((nproj + 1)); done 3< <(projects 2>/dev/null || true)
     lost=$( { projects >/dev/null; } 2>&1 || true)
@@ -2591,7 +2949,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       done < <(tool_accounts "$tool")
     done
     if [[ -r "$SETTINGS" ]]; then
-      odd=$(awk '!/^[[:space:]]*(#|$)/ && $1 !~ /^(notify-wait|notify-done|notify-after|limit-warn|start-gap|start-agent|log-md|mem-wall|ram-wall|cpu-wall|rules|rules-recap|splash|claude-view|view|doctrine|mental-model|style-ste|code-do178c|search-hygiene|memory-summary)$/ { printf " %s", $1 }' "$SETTINGS")
+      odd=$(awk '!/^[[:space:]]*(#|$)/ && $1 !~ /^(notify-wait|notify-done|notify-after|auto-resume|auto-sleep|token-guard|limit-warn|start-gap|start-agent|log-md|mem-wall|ram-wall|cpu-wall|rules|rules-recap|splash|claude-view|view|doctrine|mental-model|style-ste|code-do178c|search-hygiene|memory-summary|sitrep)$/ { printf " %s", $1 }' "$SETTINGS")
       if [[ -n "$odd" ]]; then no "unknown names in $SETTINGS:$odd"; else ok "settings: $SETTINGS"; fi
     fi
     echo
@@ -2608,13 +2966,19 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     ;;
   --layout-watch)
     # The fleet's one background watcher: one per fleet (the lock), started with the fleet and, should
-    # it ever stop, by the next --mark done. It ends when the fleet does. Two jobs:
+    # it ever stop, by the next --mark done. It ends when the fleet does. Three jobs:
     #   the saved layout  every $LAYOUT_EVERY seconds it asks tmux whether the tabs or splits changed,
     #                     and --mark leaves $LAYOUT.dirty when an agent ends a turn; only then is the
     #                     whole fleet read and the layout rewritten
     #   tab signals       for Codex, Antigravity and hookless Gemini panes (activity): a look every
     #                     4 seconds, only while there is such a pane
-    set +e
+    #   auto-resume       every 4 seconds when auto-resume is on, checks for mid-response API/network
+    #                     drops and submits queued draft or sends "continue" after ~10s (max 3 tries)
+    #   auto-sleep        once a minute unless auto-sleep is off: a Claude split at rest for auto-sleep
+    #                     hours goes to sleep (afc-sleep tick), which frees its memory and keeps its chat
+    #   token-guard       every 30 seconds unless token-guard is off: nudges panes whose workflow or turn
+    #                     exceeds the token-guard output cap (default 250k) or 30m meterless runtime
+    set +e; slp_at=0; bdg_at=0
     mkdir -p "${LAYOUT%/*}"
     exec 9> "$LAYOUT.lock"; flock -n 9 || exit 0
     act=4; (( LAYOUT_EVERY < act )) && act=$LAYOUT_EVERY
@@ -2631,18 +2995,57 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
             if (( calm >= 3 )); then layout_save; rc=$?; fi
           fi
           # not saved (an agent still starting, a change midway, a fleet that is shrinking): look again next time
-          if (( rc == 0 )); then sig=$now; held=""; calm=0; else sig=""; fi
+          if (( rc == 0 )); then sig=$now; held=""; calm=0; drop_gone; else sig=""; fi
         fi
       fi
       n=$((n + 1))
+      res_on=0
+      if [[ "$(setting auto-resume on)" != off && -x "$HOME/.local/bin/afc-resume" ]]; then
+        res_on=1
+        AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-resume" tick >/dev/null 2>&1 || true
+      fi
+      if (( EPOCHSECONDS - slp_at >= 60 )) && [[ "$(setting auto-sleep 4)" != off && -x "$HOME/.local/bin/afc-sleep" ]]; then
+        slp_at=$EPOCHSECONDS
+        AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-sleep" tick >/dev/null 2>&1 || true
+      fi
+      if (( EPOCHSECONDS - bdg_at >= 30 )) && [[ "$(setting token-guard 250k)" != off && -x "$HOME/.local/bin/afc-budget" ]]; then
+        bdg_at=$EPOCHSECONDS
+        AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-budget" tick >/dev/null 2>&1 || true
+      fi
       if (( ${#TRK[@]} )); then
         activity "$LAYOUT.tick$((n % 2))" "$LAYOUT.tick$(((n + 1) % 2))"
+        sleep "$act" 9>&-
+      elif (( res_on )); then
         sleep "$act" 9>&-
       else
         n=0; sleep "$LAYOUT_EVERY" 9>&-
       fi
     done
     exit 0
+    ;;
+  --resume)
+    exec "$HOME/.local/bin/afc-resume" pane "${@:2}"
+    ;;
+  --sleep)
+    # agents --sleep [pane|@name|all] [--dry-run] [--force]; with no target it lists the sleeping splits
+    if [[ -z "${2:-}" || "$2" == --* ]]; then AGENTS_SOCK="$SOCK" exec "$HOME/.local/bin/afc-sleep" status; fi
+    AGENTS_SOCK="$SOCK" exec "$HOME/.local/bin/afc-sleep" sleep "${@:2}"
+    ;;
+  --wake)
+    AGENTS_SOCK="$SOCK" exec "$HOME/.local/bin/afc-sleep" wake "${@:2}"
+    ;;
+  --spec)
+    # What a split needs to start again as it is (pane_spec), on one line, tab-separated:
+    #   <tool>  <account|->  <chat id|last|->  <plan|bypass|->  <folder>
+    # Status 1 and nothing when no agent runs there or its folder is gone. afc-sleep reads it.
+    # Usage: agents --spec <pane-id>
+    pane="${2:-}"
+    [[ "$pane" =~ ^%[0-9]+$ ]] || { echo "Usage: agents --spec <pane-id>" >&2; exit 2; }
+    pid=$(t display -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
+    [[ "$pid" =~ ^[0-9]+$ ]] || exit 1
+    read -r p kind < <(pane_agent "$pid") || exit 1
+    pane_spec "$p" "$kind" "$pid" || exit 1
+    printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "${RS_ACCT:--}" "$RS_CHAT" "$RS_MODE" "$RS_CWD"
     ;;
   --dry-run)
     if fleet_up; then echo "Fleet running now: yes (agents would just reattach)"; else echo "Fleet running now: no"; fi
@@ -2660,29 +3063,61 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     fi
     ;;
   --window)
-    if [[ -n "$MAC" ]]; then   # macOS: the fleet is in a Terminal window; bring Terminal forward, or open one
-      # open, not osascript, here and in --new-window: AppleScript to Terminal from the Option+A helper
+    # One opener at a time across Linux, macOS, and WSL: two at once (e.g. duplicate login entries)
+    # wait here until the first window is visible (10 s max), then raise it instead of opening a second.
+    lock7=0
+    if command -v flock >/dev/null 2>&1; then
+      mkdir -p "${LAYOUT%/*}"
+      exec 7> "$LAYOUT.window"
+      flock -w 15 7 || { echo "Another start of the fleet window is still running after 15 s ($LAYOUT.window). Try again." >&2; exit 1; }
+      lock7=1
+    fi
+    if [[ -n "$MAC" ]]; then   # macOS: bring the window that holds the fleet forward, or open one
+      # open, not osascript, here and in --new-window: AppleScript from the Option+A helper
       # (agents-hotkey, a launchd job) would need the Automation permission; LaunchServices needs none
-      if [[ -n "$(t list-clients -t "$SESSION" 2>/dev/null || true)" ]]; then open -a Terminal >/dev/null 2>&1 || true; exit 0; fi
+      if [[ -n "$(t list-clients -t "$SESSION" 2>/dev/null || true)" ]]; then
+        open -a "$(mac_fleet_app)" >/dev/null 2>&1 || true
+        exit 0
+      fi
+      (for _ in $(seq 1 40); do
+         [[ -n "$(t list-clients -t "$SESSION" 2>/dev/null || true)" ]] && break
+         sleep 0.25
+       done) </dev/null >/dev/null 2>&1 &
+      if (( lock7 )); then exec 7>&-; fi
       exec "$0" --new-window
     fi
     if [[ -n "$WSL" ]]; then   # Windows: bring the Windows Terminal window holding the fleet forward
-      if [[ -n "$(t list-clients -t "$SESSION" 2>/dev/null || true)" ]] && [[ "$(win '
+      if [[ -n "$(t list-clients -t "$SESSION" 2>/dev/null || true)" ]]; then
+        win '
 $s = New-Object -ComObject WScript.Shell
 $p = Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($p -and $s.AppActivate($p.Id)) { "ok" }' 10)" == ok ]]; then exit 0; fi
-      exec "$0" --new-window
-    fi
-    # An Agents window is already open: raise it through a one-shot KWin script instead of opening another
-    if pgrep -f '^alacritty --title (ACF|Agents) --class Agents' >/dev/null && command -v qdbus >/dev/null; then
-      js="$HOME/.local/share/agents/kwin-focus.js"
-      k() { qdbus org.kde.KWin /Scripting "org.kde.kwin.Scripting.$1" "${@:2}" >/dev/null 2>&1; }
-      k unloadScript agents-focus || true
-      if k loadScript "$js" agents-focus && k start; then
-        k unloadScript agents-focus || true
+if ($p -and $s.AppActivate($p.Id)) { "ok" }' 10 >/dev/null 2>&1 || true
         exit 0
       fi
+      (for _ in $(seq 1 40); do
+         [[ -n "$(t list-clients -t "$SESSION" 2>/dev/null || true)" ]] && break
+         sleep 0.25
+       done) </dev/null >/dev/null 2>&1 &
+      if (( lock7 )); then exec 7>&-; fi
+      exec "$0" --new-window
     fi
+    # An Agents window is already open: raise it via KWin when available, and never open a second copy
+    if pgrep -f '^alacritty --title (ACF|Agents) --class Agents' >/dev/null; then
+      if command -v qdbus >/dev/null; then
+        js="$HOME/.local/share/agents/kwin-focus.js"
+        k() { qdbus org.kde.KWin /Scripting "org.kde.kwin.Scripting.$1" "${@:2}" >/dev/null 2>&1; }
+        k unloadScript agents-focus || true
+        if k loadScript "$js" agents-focus && k start; then
+          k unloadScript agents-focus || true
+        fi
+      fi
+      exit 0
+    fi
+    (for _ in $(seq 1 40); do
+       pgrep -f '^alacritty --title (ACF|Agents) --class Agents' && break
+       sleep 0.25
+     done) </dev/null >/dev/null 2>&1 &
+    if (( lock7 )); then exec 7>&-; fi
     exec "$0" --new-window
     ;;
   --new-window)
@@ -2696,6 +3131,20 @@ if ($p -and $s.AppActivate($p.Id)) { "ok" }' 10)" == ok ]]; then exit 0; fi
         sp=$!
         for _ in $(seq 1 60); do kill -0 "$sp" 2>/dev/null || break; sleep 0.1; done
       fi
+      # Alacritty with the shared config/alacritty/alacritty.toml is the window Linux has: the same
+      # theme, font and keys. Apple Terminal is what is left without it. Terminal runs a script inside
+      # a login shell, so a fleet started there has the PATH of ~/.zprofile and ~/.zshrc; Alacritty's
+      # -e starts a program with none of that, so it is asked for the same shell here.
+      mac_sh=("${SHELL:-/bin/zsh}" -lic 'exec "$HOME/.local/bin/agents"')
+      # First the fleet's own window app (mac_window_app in lib/afc/mac.sh): Alacritty under the
+      # fleet's name and logo, so the Dock shows the logo Linux shows. Without it, Alacritty itself.
+      if app=$(mac_window_app); then
+        exec open -na "$app" --args --title ACF -q -e "${mac_sh[@]}"
+      elif [[ -d /Applications/Alacritty.app || -d "$HOME/Applications/Alacritty.app" ]]; then
+        exec open -na Alacritty --args --title ACF -q -e "${mac_sh[@]}"
+      elif command -v alacritty >/dev/null 2>&1; then
+        exec alacritty --title ACF -q -e "${mac_sh[@]}"
+      fi
       exec open -a Terminal "$self"   # a new Terminal window that runs it
     fi
     if [[ -n "$WSL" ]]; then
@@ -2704,7 +3153,19 @@ if ($p -and $s.AppActivate($p.Id)) { "ok" }' 10)" == ok ]]; then exit 0; fi
       d="${WSL_DISTRO_NAME:-$(wslpath -w / 2>/dev/null | sed -E 's|^\\\\wsl[^\\]*\\([^\\]*).*|\1|')}"
       cd /mnt/c 2>/dev/null || cd /
       if command -v wt.exe >/dev/null; then
-        exec wt.exe -w new --title ACF wsl.exe -d "$d" --cd "~" -- "$self"
+        wt_prof=()
+        wlad=$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r' || true)
+        wdir=$(wslpath -u "$wlad" 2>/dev/null || true)
+        if [[ -n "$wdir" && -d "$wdir" ]]; then
+          for c in "Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState" \
+                   "Packages/Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe/LocalState" \
+                   "Microsoft/Windows Terminal"; do
+            if [[ -r "$wdir/$c/settings.json" ]] && grep -q '"name"[[:space:]]*:[[:space:]]*"Fleet"' "$wdir/$c/settings.json" 2>/dev/null; then
+              wt_prof=(-p Fleet); break
+            fi
+          done
+        fi
+        exec wt.exe -w new "${wt_prof[@]}" --title ACF wsl.exe -d "$d" --cd "~" -- "$self"
       fi
       exec cmd.exe /c start "ACF" wsl.exe -d "$d" --cd "~" -- "$self"
     fi

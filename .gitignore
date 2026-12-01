@@ -14,3 +14,7 @@ __pycache__/
 
 # Built packages (_tools/build-deb.sh): made from this folder, not kept in the repository
 dist/
+
+# The desktop app: files Tauri writes at each build (its own description of the permissions)
+desktop/src-tauri/gen/
+desktop/src-tauri/target/

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 
 HOME = os.path.expanduser("~")
@@ -176,6 +177,23 @@ def find_tmux_bin():
             "tmux",
         )
     )
+
+
+def env_tmux_sock():
+    """The socket of the tmux server this process runs in ($TMUX), or "" when that server is gone.
+
+    Codex's shared background server keeps the $TMUX of whoever started it, even after that tmux ends.
+    """
+    sock = (os.environ.get("TMUX") or "").split(",")[0]
+    if not sock:
+        return ""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            s.connect(sock)
+    except OSError:
+        return ""
+    return sock
 
 
 def tmux_cmd(sock="", *args, default_sock=None, tmux_bin=None):

@@ -228,7 +228,9 @@ for dims in ((84, 32), (60, 20)):
 # 8. History tab: multi-project acf.db loading, filtering, search, inspector, resume & rendering
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 
 check("History tab is registered as tab #3 in TABS",
@@ -880,6 +882,262 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
                   and col_map.get("You: plain check") == mod.FG_RED
                   and col_map.get("SITREP · D:MDMP · M:OODA · P5 ASSESS · Done: ok") == mod.FG_GREEN,
                   f"col_map={col_map}")
+
+            # The same look on macOS and Windows: no cgroup there, so Config and About show the host
+            # and the machine wall instead of agents.slice; popups name their own colours; and
+            # _tools/wt-profile.jq gives Windows Terminal the theme, the font and the keys.
+            check("detect_platform_label and detect_autonice_status handle macOS, WSL2, and Linux",
+                  mod.detect_platform_label(plat="darwin", env={}) == "macOS"
+                  and mod.detect_platform_label(plat="linux", env={"WSL_DISTRO_NAME": "Ubuntu"}) == "WSL2"
+                  and mod.detect_autonice_status(plat="darwin") == "n/a (macOS)")
+
+            check("machine_walls gives each wall's percent, and off for 0 or a value that is no number",
+                  mod.machine_walls({}) == ("90%", "90%")
+                  and mod.machine_walls({"ram-wall": "85", "cpu-wall": "0"}) == ("85%", "off")
+                  and mod.machine_walls({"ram-wall": "x", "cpu-wall": "95"}) == ("off", "95%"),
+                  f"got={mod.machine_walls({})!r}")
+
+            def screen_of(app_, key):
+                app_.handle_key(key)
+                with mock.patch.object(mod, "get_term_size", return_value=(84, 32)):
+                    buf_ = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf_):
+                        app_.render()
+                return buf_.getvalue()
+
+            non_cg_app = make_app()
+            non_cg_app.settings = {"ram-wall": "85"}
+            non_cg_app.cg = {}
+            non_cg_app.host = {"os": "macOS", "cpus": 8, "mem_used": 4 * 1024**3, "mem_total": 16 * 1024**3}
+            non_cg_app.autonice = "n/a (macOS)"
+            non_cg_app.about = dict(non_cg_app.about, cg={}, host=non_cg_app.host, autonice="n/a (macOS)")
+            cfg_txt = screen_of(non_cg_app, "4")
+            about_txt = screen_of(non_cg_app, "5")
+            check("without a cgroup (macOS) Config shows the host, its RAM and the machine wall, not agents.slice",
+                  "macOS host   CPUs: 8   RAM: 4.0GiB / 16.0GiB" in cfg_txt
+                  and "machine wall: RAM 85% · CPU 90%   autonice: n/a (macOS)" in cfg_txt
+                  and "agents.slice" not in cfg_txt,
+                  f"cfg={cfg_txt[-400:]!r}")
+            check("without a cgroup (macOS) About shows a Host line and no autonice it does not have",
+                  "macOS · 8 CPUs · RAM 4.0GiB/16.0GiB · wall RAM 85%, CPU 90%" in about_txt
+                  and "Host" in about_txt and "agents.slice" not in about_txt and "autonice" not in about_txt,
+                  f"about={about_txt[-500:]!r}")
+
+            cg_app = make_app()
+            cg_app.cg = {"cpu.max": "250000 100000", "memory.current": str(2 * 1024**3),
+                         "memory.high": str(10 * 1024**3), "memory.max": str(11 * 1024**3),
+                         "pids.current": "40", "pids.max": "4096", "io.weight": "default 100"}
+            cg_cfg_txt = screen_of(cg_app, "4")
+            check("with a cgroup (Linux, WSL with systemd) Config still shows agents.slice",
+                  "agents.slice   CPU:" in cg_cfg_txt and "Tasks: 40/4096" in cg_cfg_txt
+                  and "machine wall" not in cg_cfg_txt,
+                  f"cfg={cg_cfg_txt[-400:]!r}")
+
+            pager_cmd = mod.build_history_pager_cmd(ctx, {"id": "claude:abc", "title": "t"})
+            check("the history pager popup names its own Tokyo Night colours (not the terminal's)",
+                  "-s bg=#1a1b26,fg=#c0caf5" in pager_cmd and "-S bg=#1a1b26,fg=#7aa2f7" in pager_cmd, pager_cmd)
+
+            wt_jq = os.path.join(mod.REPO_ROOT, "_tools", "wt-profile.jq")
+            if not shutil.which("jq"):
+                print("  skip  wt-profile.jq checks (jq is not installed)")
+            else:
+                def wt_apply(settings_text, guid):
+                    return subprocess.run(
+                        ["jq", "-f", wt_jq, "--arg", "d", "Ubuntu", "--arg", "g", guid, "--arg", "i", r"C:\acf.ico"],
+                        input=settings_text, text=True, capture_output=True,
+                    )
+
+                def wt_fleet(doc):
+                    return [p for p in (doc.get("profiles") or {}).get("list") or [] if p.get("name") == "Fleet"]
+
+                # An old Fleet profile (the ⌨️ icon), another profile, a scheme and a key of the user's own
+                wt_in = json.dumps({
+                    "profiles": {"list": [{"name": "Fleet", "icon": "⌨️", "guid": "{keep-me}"},
+                                          {"name": "Ubuntu", "colorScheme": "Campbell"}]},
+                    "schemes": [{"name": "Mine", "background": "#000000"}],
+                    "actions": [{"keys": "Alt+W", "command": "noop"}],
+                })
+                r1 = wt_apply(wt_in, "00000000-0000-0000-0000-000000000001")
+                r2 = wt_apply(r1.stdout, "00000000-0000-0000-0000-000000000002")
+                wt_out = json.loads(r1.stdout) if r1.returncode == 0 else {}
+                fleet = wt_fleet(wt_out)
+                fleet_prof = fleet[0] if fleet else {}
+                keys = [str(a.get("keys")).lower() for a in (wt_out.get("actions") or [])]
+                check("wt-profile.jq gives an existing Fleet profile the theme, font and logo, and keeps its guid",
+                      r1.returncode == 0 and len(fleet) == 1
+                      and fleet_prof.get("colorScheme") == "ACF Tokyo Night"
+                      and (fleet_prof.get("font") or {}) == {"face": "JetBrains Mono", "size": 11.5}
+                      and fleet_prof.get("icon") == r"C:\acf.ico" and fleet_prof.get("guid") == "{keep-me}",
+                      f"rc={r1.returncode} err={r1.stderr[:200]} prof={fleet_prof}")
+                check("wt-profile.jq leaves the user's other profiles, schemes and keys as they are",
+                      {"name": "Ubuntu", "colorScheme": "Campbell"} in (wt_out.get("profiles") or {}).get("list", [])
+                      and {"name": "Mine", "background": "#000000"} in wt_out.get("schemes", [])
+                      and {"keys": "Alt+W", "command": "noop"} in wt_out.get("actions", [])
+                      and keys.count("alt+w") == 1,
+                      f"keys={keys} schemes={[s.get('name') for s in wt_out.get('schemes', [])]}")
+                check("wt-profile.jq adds the fleet's keys (Ctrl+Alt+Esc = menu) and takes no Alt+Shift+R/Q from tmux",
+                      "ctrl+alt+escape" in keys and "alt+shift+w" in keys
+                      and "alt+shift+r" not in keys and "alt+shift+q" not in keys, f"keys={keys}")
+                check("wt-profile.jq is idempotent: a second run changes nothing",
+                      r2.returncode == 0 and r1.stdout == r2.stdout, f"rc={r2.returncode} err={r2.stderr[:200]}")
+
+                r_new = wt_apply("{}", "00000000-0000-0000-0000-000000000003")
+                new_out = json.loads(r_new.stdout) if r_new.returncode == 0 else {}
+                new_fleet = wt_fleet(new_out)
+                check("wt-profile.jq adds a Fleet profile to settings that have none (even an empty file)",
+                      len(new_fleet) == 1 and new_fleet[0].get("guid") == "{00000000-0000-0000-0000-000000000003}"
+                      and "wsl.exe -d Ubuntu" in new_fleet[0].get("commandline", "")
+                      and new_fleet[0].get("colorScheme") == "ACF Tokyo Night"
+                      and [s.get("name") for s in new_out.get("schemes", [])] == ["ACF Tokyo Night"],
+                      f"rc={r_new.returncode} err={r_new.stderr[:200]} out={r_new.stdout[:200]}")
+                r_bad = wt_apply("// a comment makes it no JSON\n{}", "00000000-0000-0000-0000-000000000004")
+                check("wt-profile.jq fails (so windows-setup.sh keeps the file) on settings jq cannot read",
+                      r_bad.returncode != 0 and r_bad.stdout.strip() == "", f"rc={r_bad.returncode}")
+
+# Global rules MD & declarative config viewer/editor checks
+with tempfile.TemporaryDirectory(prefix="afc-menu-cfgfiles-") as cfg_home:
+    os.makedirs(os.path.join(cfg_home, ".claude"), exist_ok=True)
+    os.makedirs(os.path.join(cfg_home, ".codex"), exist_ok=True)
+    os.makedirs(os.path.join(cfg_home, ".gemini"), exist_ok=True)
+    os.makedirs(os.path.join(cfg_home, ".config", "agents"), exist_ok=True)
+    proj_dir = os.path.join(cfg_home, "myproj")
+    os.makedirs(proj_dir, exist_ok=True)
+    g_md = os.path.join(cfg_home, ".claude", "CLAUDE.md")
+    with open(g_md, "w", encoding="utf-8") as f:
+        f.write("# Global Rules\n## Server Hardening\n" + "\n".join(f"- rule line {i}" for i in range(1, 45)) + "\n")
+    os.symlink(g_md, os.path.join(cfg_home, ".codex", "AGENTS.md"))
+    os.symlink(g_md, os.path.join(cfg_home, ".gemini", "GEMINI.md"))
+    p_md = os.path.join(proj_dir, "CLAUDE.md")
+    with open(p_md, "w", encoding="utf-8") as f:
+        f.write("# Project Rules\n- local note\n")
+    s_file = os.path.join(cfg_home, ".config", "agents", "settings")
+    with open(s_file, "w", encoding="utf-8") as f:
+        f.write("# Fleet settings\ndoctrine mdmp\nsitrep on\n")
+    real_tmux = os.path.join(cfg_home, "repo-tmux.conf")
+    with open(real_tmux, "w", encoding="utf-8") as f:
+        f.write("# tmux config\nset -g mouse on\n")
+    link_tmux = os.path.join(cfg_home, ".tmux.conf")
+    os.symlink(real_tmux, link_tmux)
+    cfg_ctx = dict(ctx, cwd=proj_dir)
+    with mock.patch.object(mod, "HOME", cfg_home), \
+         mock.patch.object(mod, "SETTINGS_PATH", s_file), \
+         mock.patch.object(mod, "PROJECTS_PATH", os.path.join(cfg_home, ".config", "agents", "projects")):
+        cmd_names = {c["name"]: c for c in mod.build_commands(cfg_ctx)}
+        check("Commands tab includes Global rules (MD) and Declarative configs using afc-ide --open",
+              "Global rules (MD)" in cmd_names and "Declarative configs" in cmd_names
+              and "afc-ide" in (cmd_names["Global rules (MD)"]["cmd"] or "")
+              and g_md in (cmd_names["Global rules (MD)"]["cmd"] or "")
+              and s_file in (cmd_names["Declarative configs"]["cmd"] or ""))
+        with mock.patch.object(mod, "load_pane_context", return_value=normal_pctx), \
+             mock.patch.object(mod, "load_sessions", return_value=[]), \
+             mock.patch.object(mod, "load_settings", return_value={}), \
+             mock.patch.object(mod, "read_cgroup_summary", return_value={}), \
+             mock.patch.object(mod, "load_about", return_value={
+                 "branch": "main", "commit": "abc", "tmux_v": "tmux 3.8",
+                 "autonice": "active", "cg": {}, "providers": [], "win_cnt": 1, "pane_cnt": 1
+             }), \
+             mock.patch.object(mod, "run_out", return_value="active"):
+            fapp = mod.MenuApp(cfg_ctx)
+        fapp.handle_key("4")
+        citems = fapp._config_items()
+        fkeys = {it["key"]: (i, it) for i, it in enumerate(citems) if it["scope"] == "file"}
+        check("Config tab lists global-rules (with link count), project-rules, settings, projects, accounts & tmux-conf",
+              all(k in fkeys for k in ("global-rules", "project-rules", "fleet-settings", "fleet-projects", "fleet-accounts", "tmux-conf"))
+              and "2/5 links" in fkeys["global-rules"][1]["badge"]
+              and fkeys["fleet-projects"][1]["badge"] == "missing",
+              f"fkeys={[(k, v[1]['badge']) for k, v in fkeys.items()]}")
+
+        # Open inline preview of global-rules, render, scroll, and close with Esc
+        fapp.sel[mod.TAB_CONFIG] = fkeys["global-rules"][0]
+        fapp.handle_key("\r")
+        with mock.patch.object(mod, "get_term_size", return_value=(84, 32)):
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                fapp.render()
+            pv_out = buf.getvalue()
+        check("Enter on global-rules opens inline viewer with heading, rules, link count and Edit/Folder buttons",
+              fapp.config_file_view is not None and "# Global Rules" in pv_out
+              and "2/5 tool links" in pv_out and "e Edit" in pv_out and "o Folder" in pv_out
+              and fapp.cfg_edit_rect is not None and fapp.cfg_dir_rect is not None)
+        fapp.handle_key("j")
+        fapp.handle_key(" ")
+        scrolled = fapp.config_file_scroll > 0
+        fapp.handle_key("\x1b")
+        check("inline viewer scrolls and Esc returns to Config list",
+              scrolled and fapp.config_file_view is None and fapp.running)
+
+        # Missing file preview handles error cleanly and edit falls back to parent folder
+        fapp.sel[mod.TAB_CONFIG] = fkeys["fleet-projects"][0]
+        fapp.handle_key("\r")
+        with mock.patch.object(mod, "get_term_size", return_value=(84, 32)):
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                fapp.render()
+            miss_out = buf.getvalue()
+        miss_edit = mod.build_config_edit_cmd(cfg_ctx, fkeys["fleet-projects"][1]["path"])
+        check("missing declarative file previews error safely and edit opens parent folder",
+              "No such file" in miss_out and os.path.join(cfg_home, ".config", "agents") in miss_edit
+              and "projects" not in miss_edit)
+        fapp.handle_key("\x1b")
+
+        # Direct 'e' on symlinked tmux-conf opens real target in afc-ide (keeps symlink intact)
+        fapp.sel[mod.TAB_CONFIG] = fkeys["tmux-conf"][0]
+        fapp.handle_key("e")
+        check("pressing e on symlinked tmux-conf opens resolved target in afc-ide",
+              not fapp.running and real_tmux in (fapp.pending_cmd or "") and "afc-ide" in (fapp.pending_cmd or ""),
+              f"cmd={fapp.pending_cmd}")
+
+        # Project memory reset in Config tab: isolated env (never writes to real ~/.config/agents/log-projects),
+        # 2-step confirm, Esc cancel, reset + undo, plus FIFO non-hang & git worktree resolution checks
+        fifo_p = os.path.join(cfg_home, "pipe.conf")
+        os.mkfifo(fifo_p)
+        fl_res = mod._file_line_count(fifo_p)
+        fp_res = mod.read_config_file_preview(fifo_p)
+        check("non-regular config file (FIFO) returns immediately without hanging menu",
+              fl_res == (False, 0, False) and not fp_res["exists"] and "not a regular file" in fp_res["error"],
+              f"fl={fl_res} err={fp_res.get('error')}")
+
+        wt_main = os.path.join(cfg_home, "wt-main")
+        wt_sub = os.path.join(cfg_home, "wt-branch")
+        os.makedirs(os.path.join(wt_main, ".git", "worktrees", "b1"), exist_ok=True)
+        os.makedirs(wt_sub, exist_ok=True)
+        with open(os.path.join(wt_sub, ".git"), "w", encoding="utf-8") as f:
+            f.write(f"gitdir: {os.path.join(wt_main, '.git', 'worktrees', 'b1')}\n")
+        check("log_project_dir resolves git worktree back to main repo (matches afc-logs ingestion)",
+              mod.log_project_dir(wt_sub) == os.path.realpath(wt_main),
+              f"got={mod.log_project_dir(wt_sub)} want={os.path.realpath(wt_main)}")
+
+        iso_env = dict(os.environ, HOME=cfg_home,
+                       AFC_LOGS_LIST=os.path.join(cfg_home, "log-projects"),
+                       AFC_LOGS_CACHE=os.path.join(cfg_home, "logs-cache"))
+        with mock.patch.dict(os.environ, iso_env, clear=True), \
+             mock.patch.object(mod, "load_pane_context", return_value=normal_pctx), \
+             mock.patch.object(mod, "load_sessions", return_value=[]), \
+             mock.patch.object(mod, "load_settings", return_value={}), \
+             mock.patch.object(mod, "read_cgroup_summary", return_value={}), \
+             mock.patch.object(mod, "load_about", return_value={
+                 "branch": "main", "commit": "abc", "tmux_v": "tmux 3.8",
+                 "autonice": "active", "cg": {}, "providers": [], "win_cnt": 1, "pane_cnt": 1
+             }), \
+             mock.patch.object(mod, "run_out", return_value="active"), \
+             mock.patch.object(mod, "LOCAL_BIN", os.path.join(mod.REPO_ROOT, "bin")):
+            rapp = mod.MenuApp(cfg_ctx)
+            rapp.handle_key("4")
+            r_items = rapp._config_items()
+            r_idx = next(i for i, it in enumerate(r_items) if it.get("field") == "reset-memory")
+            rapp.sel[mod.TAB_CONFIG] = r_idx
+            rapp.handle_key("\r")  # arm confirmation
+            armed = rapp.config_reset_confirm and rapp.proj_epoch is None
+            rapp.handle_key("\x1b")  # Esc cancels without closing
+            cancelled = (not rapp.config_reset_confirm) and rapp.running and rapp.proj_epoch is None
+            rapp.handle_key("\r")  # arm again
+            rapp.handle_key("\r")  # confirm reset
+            created = rapp.proj_epoch is not None and rapp.proj_epoch.get("id") == 1
+            rapp.handle_key("u")   # undo reset
+            undone = rapp.proj_epoch is None and "Undid Epoch #1" in rapp.status_msg
+            check("Config tab reset-memory requires 2-step confirm, cancels on Esc, resets epoch & undoes on u",
+                  armed and cancelled and created and undone,
+                  f"armed={armed} cancelled={cancelled} created={created} undone={undone} msg={rapp.status_msg!r}")
 
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

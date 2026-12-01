@@ -290,6 +290,75 @@ app.key("y")
 check("…'y' closes it, focus goes back to the files", not app.docs and app.focus == "tree")
 app.key("\x11")
 check("Ctrl+Q with nothing open quits at once", app.quit)
+
+# Symlink-safe save + --open with a file path
+real_md = os.path.join(P, "real-global.md")
+link_md = os.path.join(P, "link-global.md")
+open(real_md, "w").write("# Rules\nold\n")
+os.symlink(real_md, link_md)
+sdoc, sw = m.load(link_md)
+sdoc.lines[1] = "updated"
+sdoc.modified = True
+serr = m.save(sdoc)
+check("save() on a symlink writes the target and keeps the symlink intact",
+      serr is None and os.path.islink(link_md) and os.readlink(link_md) == real_md
+      and open(real_md).read() == "# Rules\nupdated\n",
+      f"err={serr} islink={os.path.islink(link_md)}")
+
+# Symlink retargeted externally to another file with the exact same mtime triggers overwrite prompt
+other_md = os.path.join(P, "other-global.md")
+open(other_md, "w").write("# Other\nuntouched\n")
+st_r = os.stat(real_md)
+os.utime(other_md, (st_r.st_atime, st_r.st_mtime))
+sapp = m.App(P, link_md)
+sapp.doc().lines[1] = "my-edit"
+sapp.doc().modified = True
+os.unlink(link_md)
+os.symlink(other_md, link_md)
+sapp.do_save()
+retarget_asked = bool(sapp.ask) and "changed on disk" in sapp.ask[0]
+sapp.key("n")
+check("do_save() detects symlink retargeted to another file with identical mtime",
+      retarget_asked and open(other_md).read() == "# Other\nuntouched\n",
+      f"asked={sapp.ask}")
+missing_md = os.path.join(P, "missing-target.md")
+os.unlink(link_md)
+os.symlink(missing_md, link_md)
+sapp.do_save()
+dangling_asked = bool(sapp.ask) and "changed on disk" in sapp.ask[0]
+sapp.key("n")
+check("do_save() detects symlink retargeted to a nonexistent target",
+      dangling_asked and not os.path.exists(missing_md),
+      f"asked={sapp.ask}")
+third_md = os.path.join(P, "third-global.md")
+open(third_md, "w").write("# Third\nuntouched\n")
+os.utime(third_md, (st_r.st_atime, st_r.st_mtime))
+os.unlink(link_md)
+os.symlink(other_md, link_md)
+sapp.do_save()
+assert sapp.ask and "changed on disk" in sapp.ask[0]
+os.unlink(link_md)
+os.symlink(third_md, link_md)
+sapp.key("y")
+check("do_save() refuses overwrite if symlink changes again while confirmation is open",
+      open(third_md).read() == "# Third\nuntouched\n"
+      and open(other_md).read() == "# Other\nuntouched\n"
+      and "changed again" in sapp.msg,
+      f"msg={sapp.msg} third={open(third_md).read()!r}")
+captured = []
+orig_run = m.subprocess.run
+class _R: returncode = 0
+m.subprocess.run = lambda cmd, *a, **k: (captured.append(cmd), _R())[1]
+try:
+    orc = m.open_popup("/dev/pts/1", real_md)
+finally:
+    m.subprocess.run = orig_run
+pcmd = captured[0] if captured else []
+d_idx = pcmd.index("-d") if "-d" in pcmd else -1
+check("open_popup(client, file) sets -d to parent dir and passes file to afc-ide",
+      orc == 0 and d_idx >= 0 and pcmd[d_idx + 1] == P and real_md in pcmd[-1],
+      f"rc={orc} cmd={pcmd}")
+
 print(f"UNITS {ok} {bad}")
 sys.exit(1 if bad else 0)
 EOF

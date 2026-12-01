@@ -18,7 +18,8 @@
 #   2. _tools/server-setup.sh for everything that is plain Linux: apt packages, Claude Code,
 #      install.sh, agents.slice sized for this machine, the patched tmux, Claude's settings,
 #      linger and the background services.
-#   3. A "Fleet" profile in Windows Terminal, so the fleet is one click from the drop-down.
+#   3. A "Fleet" profile in Windows Terminal with the uniform Linux Tokyo Night color scheme,
+#      JetBrains Mono font, padding, ACF logo icon, and keybindings (Ctrl+Alt+Esc, Alt+W, etc.).
 #   4. Says what to put in .wslconfig when WSL has too little of the PC's memory.
 # Every step is skipped when it is already done, so running it again is safe.
 #
@@ -117,39 +118,44 @@ if [[ -z "$WTDIR" ]]; then
   echo "  Windows Terminal's settings were not found: no profile added."
   echo "  (Get Windows Terminal from the Microsoft Store; it is the one that draws the fleet properly.)"
   LEFT+=("Install Windows Terminal from the Microsoft Store, then run this script again to add the Fleet profile.")
-elif grep -q '"name": *"Fleet"' "$WTDIR/settings.json" 2>/dev/null; then
-  # A Fleet profile made before the logo still has the ⌨️ (or no icon): it gets the logo. An icon
-  # you chose yourself is left alone.
-  old=$(jq -r '[.profiles.list[]? | select(.name == "Fleet") | (.icon // "")][0] // ""' "$WTDIR/settings.json" 2>/dev/null || echo "?")
-  if [[ "$ICON" == "⌨️" || ( "$old" != "⌨️" && -n "$old" ) ]] || ! command -v jq >/dev/null; then
-    echo "  the Fleet profile is already there"
-  elif (( DRY )); then echo "  the Fleet profile is already there; would give it the logo as its icon"
-  else
-    cp -p "$WTDIR/settings.json" "$WTDIR/settings.json.bak-$(date +%Y%m%d-%H%M%S)"
-    jq --arg i "$ICON" '(.profiles.list[]? | select(.name == "Fleet") | .icon) = $i' "$WTDIR/settings.json" \
-        > "$WTDIR/settings.json.acf-new" \
-      && mv -f "$WTDIR/settings.json.acf-new" "$WTDIR/settings.json" \
-      && echo "  the Fleet profile is already there; its icon is now the logo" \
-      || { rm -f "$WTDIR/settings.json.acf-new"; echo "  the Fleet profile is already there (its icon could not be changed)"; }
-  fi
-elif (( DRY )); then echo "  would add a Fleet profile to $WTDIR/settings.json"
 elif ! command -v jq >/dev/null; then
-  echo "  !! jq is not installed yet: no profile added."
-  LEFT+=("Run this script again (jq comes with step 2) to add the Fleet profile to Windows Terminal.")
+  echo "  !! jq is not installed yet: no profile configured."
+  LEFT+=("Run this script again (jq comes with step 2) to configure the uniform Fleet profile in Windows Terminal.")
 else
-  cp -p "$WTDIR/settings.json" "$WTDIR/settings.json.bak-$(date +%Y%m%d-%H%M%S)"
-  jq --arg d "$DISTRO" --arg g "$(cat /proc/sys/kernel/random/uuid)" --arg i "$ICON" '
-    .profiles.list = ((.profiles.list // []) + [{
-      name: "Fleet",
-      guid: ("{" + $g + "}"),
-      commandline: ("wsl.exe -d " + $d + " --cd ~ -- $HOME/.local/bin/agents"),
-      icon: $i,
-      startingDirectory: null,
-      closeOnExit: "always"
-    }])' "$WTDIR/settings.json" > "$WTDIR/settings.json.acf-new" \
-    && mv -f "$WTDIR/settings.json.acf-new" "$WTDIR/settings.json" \
-    && echo "  added a Fleet profile (the old settings are kept beside it as .bak-<date>)" \
-    || { echo "  !! could not edit $WTDIR/settings.json"; LEFT+=("Add a Windows Terminal profile running: wsl.exe -d $DISTRO --cd ~ -- \$HOME/.local/bin/agents"); }
+  WT_JQ="$HERE/_tools/wt-profile.jq"
+  WT_HAD=0; grep -q '"name"[[:space:]]*:[[:space:]]*"Fleet"' "$WTDIR/settings.json" 2>/dev/null && WT_HAD=1
+  if (( DRY )); then
+    if (( WT_HAD )); then
+      echo "  would update Fleet profile + ACF Tokyo Night scheme & keybindings in $WTDIR/settings.json"
+    else
+      echo "  would add Fleet profile + ACF Tokyo Night scheme & keybindings to $WTDIR/settings.json"
+    fi
+  else
+    WT_NEW="$WTDIR/settings.json.acf-new"
+    if jq -f "$WT_JQ" --arg d "$DISTRO" --arg g "$(cat /proc/sys/kernel/random/uuid)" --arg i "$ICON" \
+        "$WTDIR/settings.json" > "$WT_NEW"; then
+      if cmp -s "$WTDIR/settings.json" "$WT_NEW"; then
+        rm -f "$WT_NEW"
+        echo "  the Fleet profile, ACF Tokyo Night scheme, and keybindings are already up to date"
+      else
+        cp -p "$WTDIR/settings.json" "$WTDIR/settings.json.bak-$(date +%Y%m%d-%H%M%S)"
+        mv -f "$WT_NEW" "$WTDIR/settings.json"
+        if (( WT_HAD )); then
+          echo "  updated Fleet profile with ACF Tokyo Night theme, JetBrains Mono & keybindings (backup kept as .bak-<date>)"
+        else
+          echo "  added Fleet profile with ACF Tokyo Night theme, JetBrains Mono & keybindings (backup kept as .bak-<date>)"
+        fi
+      fi
+    else
+      rm -f "$WT_NEW"
+      echo "  !! could not edit $WTDIR/settings.json"
+      LEFT+=("Add a Windows Terminal profile running: wsl.exe -d $DISTRO --cd ~ -- \$HOME/.local/bin/agents")
+    fi
+  fi
+  if ! compgen -G "/mnt/c/Windows/Fonts/*JetBrains*" >/dev/null 2>&1 \
+     && ! compgen -G "${ICODIR:-/nonexistent}/Microsoft/Windows/Fonts/*JetBrains*" >/dev/null 2>&1; then
+    LEFT+=("For identical fonts to Linux, install JetBrains Mono on Windows: winget install DEVCOM.JetBrainsMonoNerdFont (or https://www.jetbrains.com/lp/mono/)")
+  fi
 fi
 
 echo

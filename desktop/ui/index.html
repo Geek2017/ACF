@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ACF Desktop</title>
+  <link rel="stylesheet" href="vendor/xterm.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="drag" data-tauri-drag-region></div>
+    <header class="brand" data-tauri-drag-region>
+      <img src="acf-256.png" alt="" data-tauri-drag-region>
+      <div data-tauri-drag-region><strong data-tauri-drag-region>ACF</strong><span data-tauri-drag-region>Agentic CLI Fleet</span></div>
+    </header>
+    <div class="actions">
+      <button id="btn-new" class="primary" title="A new chat beside the one in front: same agent, account and folder">+ New chat</button>
+      <button id="btn-project" title="Add a project folder to the fleet">+ Project</button>
+    </div>
+    <div class="section">Projects</div>
+    <nav id="tree" aria-label="Projects and agents"></nav>
+    <footer>
+      <div id="counts"></div>
+      <div id="mem"></div>
+      <div class="foot-buttons">
+        <button data-report="usage" title="Plan usage of every account">Usage</button>
+        <button data-report="status" title="Tabs and fleet memory">Status</button>
+        <button id="btn-sleep-all" title="Put every idle agent to sleep: its memory is freed, its chat is kept">Sleep idle</button>
+        <button id="btn-more" title="More of the fleet's commands" aria-label="More">⋯</button>
+      </div>
+    </footer>
+  </aside>
+  <main>
+    <div id="topbar" data-tauri-drag-region><span id="crumb" data-tauri-drag-region></span><span id="toast" role="status" data-tauri-drag-region></span></div>
+    <div id="term-wrap"><div id="term"></div></div>
+    <div id="overlay" hidden>
+      <p id="overlay-text"></p>
+      <button id="btn-reconnect" class="primary">Open the fleet again</button>
+    </div>
+  </main>
+  <dialog id="report">
+    <header><strong id="report-title"></strong><button id="report-close" aria-label="Close">×</button></header>
+    <pre id="report-text"></pre>
+  </dialog>
+  <script src="vendor/xterm.js"></script>
+  <script src="vendor/addon-fit.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

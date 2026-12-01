@@ -9,6 +9,10 @@
 #   afc-move stack-right <pane>     merge: put it under the split on its right
 #   afc-move column <pane>          un-merge: give it a column of its own again, at the right edge
 #   afc-move column-left <pane>     the same, at the left edge
+#   afc-move tab <sock> <sess> <src_win> <dst_win|first|last>
+#                                   slide tab <src_win> to <dst_win> (or first / last) in <sess>
+#   afc-move blink <sock> <sess> <win> <seq>
+#                                   pulse @drag_blink while tab <win> is held / dragged (bounded)
 #
 # Runs inside tmux (bindings in ~/.tmux.conf). "Side" means what you see: the neighbour is the
 # split that touches this one on that side; at the edge of the tab there is none, and tmux's own
@@ -16,7 +20,9 @@
 # move is visible. Agents keep running through all of it; Claude panes redraw to their new width
 # by themselves (afc-reflow).
 MAC=''; [[ "$OSTYPE" != darwin* ]] || . "$HOME/.local/lib/afc/mac.sh"   # macOS: Homebrew's bash and GNU tools (lib/afc/mac.sh)
-t() { tmux "$@"; }
+TMUX_BIN="${AFC_TMUX:-$([[ -x "$HOME/.local/bin/tmux" ]] && echo "$HOME/.local/bin/tmux" || echo tmux)}"
+TMUX_SOCK=""
+t() { if [[ -n "$TMUX_SOCK" ]]; then "$TMUX_BIN" -S "$TMUX_SOCK" "$@"; else "$TMUX_BIN" "$@"; fi; }
 say() { t display-message -d 3000 "$1" 2>/dev/null; }
 
 geo() { t display-message -p -t "$1" '#{pane_left} #{pane_top} #{pane_width} #{pane_height}' 2>/dev/null; }
@@ -55,7 +61,85 @@ even_columns() {  # <a pane in the window>
 
 unzoom() { [[ "$(t display-message -p -t "$1" '#{window_zoomed_flag}')" == 1 ]] && t resize-pane -Z -t "$1"; return 0; }
 
+# Slide a window tab to another tab's slot (or first/last) using adjacent swaps.
+# Adjacent swaps preserve window IDs, all window options (@project, @unseen, @council),
+# avoid gaps even if renumber-windows is off, and never trigger window-unlinked hooks.
+move_tab() {
+  local sock=${1:-} sess=${2:-} src=${3:-} dst=${4:-}
+  [[ -n "$sock" ]] && TMUX_SOCK=$sock
+  [[ -n "$sess" ]] || { echo "afc-move tab: missing session" >&2; return 2; }
+  [[ "$src" =~ ^@[0-9]+$ ]] || return 0
+  [[ "$dst" =~ ^(@[0-9]+|first|last)$ ]] || { echo "afc-move tab: invalid target '$dst'" >&2; return 2; }
+  [[ "$src" == "$dst" ]] && return 0
+
+  local -a wids=() idxs=()
+  local wid idx
+  while read -r wid idx; do
+    [[ "$wid" =~ ^@[0-9]+$ && "$idx" =~ ^[0-9]+$ ]] || continue
+    wids+=("$wid"); idxs+=("$idx")
+  done < <(t list-windows -t "$sess" -F '#{window_id} #{window_index}' 2>/dev/null || true)
+
+  local n=${#wids[@]}
+  (( n > 1 )) || return 0
+
+  local src_pos=-1 dst_pos=-1 i
+  for (( i = 0; i < n; i++ )); do
+    [[ "${wids[$i]}" == "$src" ]] && src_pos=$i
+    [[ "${wids[$i]}" == "$dst" ]] && dst_pos=$i
+  done
+  if [[ "$dst" == first ]]; then dst_pos=0
+  elif [[ "$dst" == last ]]; then dst_pos=$((n - 1)); fi
+  (( src_pos >= 0 && dst_pos >= 0 && src_pos != dst_pos )) || return 0
+
+  local step=1 cur=$src_pos nxt steps=0 max_steps=200
+  (( dst_pos < src_pos )) && step=-1
+  while (( cur != dst_pos && steps < max_steps )); do
+    nxt=$((cur + step))
+    t swap-window -d -s "$sess:${idxs[$cur]}" -t "$sess:${idxs[$nxt]}" || return 1
+    cur=$nxt
+    steps=$((steps + 1))
+  done
+  t select-window -t "$sess:${idxs[$dst_pos]}" || return 1
+  t refresh-client -S 2>/dev/null || true
+}
+
+# Pulse @drag_blink (1 <-> 2) while the user holds or drags tab <win> for drag token <seq>.
+# Waits 0.18s first so a quick click never flashes; exits immediately once released, superseded,
+# or after max_ticks (~15s hard cap).
+blink_tab() {
+  local sock=${1:-} sess=${2:-} win=${3:-} seq=${4:-}
+  [[ -n "$sock" ]] && TMUX_SOCK=$sock
+  [[ -n "$sess" && "$win" =~ ^@[0-9]+$ && "$seq" =~ ^[0-9]+$ ]] || return 0
+  sleep 0.18
+  local state=1 ticks=0 max_ticks=60 cur_seq cur_src cur_win
+  while (( ticks < max_ticks )); do
+    IFS='|' read -r cur_seq cur_src cur_win < <(
+      t display-message -p -t "$sess" '#{@drag_seq}|#{@drag_src}|#{@drag_win}' 2>/dev/null || true
+    )
+    [[ "$cur_seq" == "$seq" && ( "$cur_src" == "$win" || "$cur_win" == "$win" ) ]] || return 0
+    t set -t "$sess" @drag_blink "$state" 2>/dev/null || return 0
+    t refresh-client -S 2>/dev/null || true
+    if (( state == 1 )); then state=2; else state=1; fi
+    ticks=$((ticks + 1))
+    sleep 0.25
+  done
+  # Hard timeout reached: clear only if still owning this drag token
+  IFS='|' read -r cur_seq _ _ < <(t display-message -p -t "$sess" '#{@drag_seq}||' 2>/dev/null || true)
+  if [[ "$cur_seq" == "$seq" ]]; then
+    t set -u -t "$sess" @drag_blink 2>/dev/null || true
+    t refresh-client -S 2>/dev/null || true
+  fi
+}
+
 cmd=${1:-}; shift || true
+if [[ "$cmd" == tab ]]; then
+  move_tab "${1:-}" "${2:-}" "${3:-}" "${4:-}"
+  exit $?
+fi
+if [[ "$cmd" == blink ]]; then
+  blink_tab "${1:-}" "${2:-}" "${3:-}" "${4:-}"
+  exit $?
+fi
 if [[ -n "${1:-}" && "$cmd" != menu ]] && [[ -n "$(t show-options -pqv -t "$1" @council_chat 2>/dev/null)" ]]; then
   say "The council chat box stays along the bottom."
   exit 0

@@ -105,6 +105,7 @@ project's is set to. Made agents are shared by every council: ~/.config/agents/c
   afc-council --general | --open-general <session>  a council about no project, in ~/Council (Alt+Shift+K)
 """
 import contextlib
+import copy
 import json
 import io
 import os
@@ -627,6 +628,8 @@ def bp_grid_columns(meeting, seated):
     if gov_col and opp_col:
         return [c for c in (gov_col, mid_col, opp_col) if c]
     return None
+JOINS_AT_ONCE = 3   # members checked at the same time before they join; the others wait their turn
+JOIN_WAIT = 600     # s: how long a member that passed its check waits for the chat box to be free
 PROBE_TIMEOUT = 90  # s: the one short question a member gets before it joins the table (check_before_seating)
 CHAT_LINES = 4      # the chat box under the grid: what you type, and the thinking line
 TMUXBIN = os.path.join(HOME, ".local/bin/tmux") if os.access(os.path.join(HOME, ".local/bin/tmux"), os.X_OK) else "tmux"
@@ -1329,8 +1332,8 @@ def _launch_settings_popup_sync(cl, target, start="settings"):
     cl = cl or tmx("display-message", "-p", "-t", target, "#{client_name}")
     pop_cmd = " ".join(shlex.quote(str(x)) for x in (ME, "--settings-popup", chair, win, start))
     tmx("display-popup", "-E", *(["-c", cl] if cl else []), "-x", "C", "-y", "C",
-        "-w", "84", "-h", "28", "-b", "rounded", "-S", "fg=#bb9af7",
-        "-T", " Council Settings ", pop_cmd)
+        "-w", "84", "-h", "28", "-b", "rounded", "-s", "bg=#1a1b26,fg=#c0caf5",
+        "-S", "bg=#1a1b26,fg=#bb9af7", "-T", " Council Settings ", pop_cmd)
     return 0
 
 
@@ -2790,7 +2793,8 @@ def council_cgroup_prefix():
 def child_env():
     env = dict(os.environ)
     for k in list(env):     # a run started from inside an agent or tmux must not trigger fleet hooks
-        if k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "TMUX", "TMUX_PANE") or \
+        if k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "TMUX", "TMUX_PANE",
+                 "GEMINI_FORCE_FILE_STORAGE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") or \
                 k.startswith("CLAUDE_CODE_SESSION"):
             env.pop(k)
     env["NO_COLOR"] = "1"
@@ -3073,6 +3077,12 @@ def check_before_seating(m, folder):
     who = m.label()
     if not m.account:
         return f"{who} was not added: {TOOLS[m.tool]} has no account in the fleet's list (agents --accounts)."
+    key = (m.tool, m.account, m.model or "", m.effort or "")
+    if key in PASSED:
+        PASSED.discard(key)
+        return ""
+    if JOIN["line"]:
+        return check_in_background(m, key, folder, JOIN["line"])
     full = room()
     if full:
         return f"{who} was not added: {full}."
@@ -3094,6 +3104,11 @@ def check_before_seating(m, folder):
     if STOP.is_set() and not answer:
         STOP.clear()
         return f"{who} was not added: check cancelled."
+    return check_result(m, who, answer, problem)
+
+
+def check_result(m, who, answer, problem):
+    """'' when that answer to the check means the member can join, else what the chat says instead."""
     if not problem:
         head = answer[:400]
         if re.search(r"\bok(ay)?\b", head, re.I) or diagnose(head)[0] not in PROBE_FAILS:
@@ -3103,6 +3118,95 @@ def check_before_seating(m, folder):
     why = PROBE_SAYS.get(kind, "it failed").format(tool=m.tool, acct=m.account or "<account>", t=PROBE_TIMEOUT)
     said = re.sub(r"\s+", " ", problem).strip()[:180]
     return f"{who} was not added: {why}. {TOOLS[m.tool]} said: {said}"
+
+
+# While the chat box waited for a check, it read no keys: what was picked in + add meanwhile showed as
+# #!#C#… in the box, and Ctrl+C made the terminal drop it (seen 2026-11-30, adding Copilot and OpenCode
+# models). So from the chat box each check runs in a thread. When it passes, the same command is typed
+# into the box again, and this time finds its check done: only the chat box's thread seats anyone.
+JOIN = {"line": ""}         # the command the chat box is running, when its check may run in a thread
+JOINING = {}                # what is being checked -> {"handle": its run, "off": cancelled}
+PASSED = set()              # checked and fine, its command typed again but not run yet
+JOIN_SLOTS = threading.BoundedSemaphore(JOINS_AT_ONCE)
+JOIN_TURN = threading.Lock()      # one command typed into the box at a time
+
+
+def wait_until(test, seconds):
+    end = time.monotonic() + seconds
+    while not test():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def cancel_joins():
+    """Cancel every check in the background; True when there was one. No lock: Ctrl+C's handler runs it."""
+    jobs = list(JOINING.values())
+    for job in jobs:
+        job["off"] = True
+        stop_member(job["handle"])
+    return bool(jobs)
+
+
+def check_in_background(m, key, folder, line):
+    """Start the check of m in a thread; returns what the chat says meanwhile."""
+    who = m.label()
+    if key in JOINING:
+        return f"{who} is being checked already."
+    if len(JOINING) >= MAX_SEATS:
+        return f"{who} was not added: {MAX_SEATS} checks are running. Add it when one is done."
+    probe = copy.copy(m)          # the caller may put m's model back while this runs
+    probe.handle = f"join-{time.monotonic_ns()}"      # its own name: cancelling it stops no seated member
+    job = JOINING[key] = {"handle": probe.handle, "off": False}
+
+    def go():
+        try:
+            why = background_check(probe, who, folder, job) or type_again(key, who, line, job)
+        except Exception as e:  # noqa: BLE001  (said and logged: a check never ends in silence)
+            errlog("check before joining")
+            why = f"{who} was not added: its check failed ({fit(str(e), 60)}). Logged to errors.log."
+        finally:
+            JOINING.pop(key, None)
+        if why:
+            (say_now if BOX["on"] else note)(why)
+
+    threading.Thread(target=go, daemon=True).start()
+    n = len(JOINING)
+    return (f"Checking {who} before it joins (up to {PROBE_TIMEOUT} s)" + (f", {n} checks in all" if n > 1 else "") +
+            ". You can add more now; Ctrl+C cancels.")
+
+
+def background_check(probe, who, folder, job):
+    cancelled = f"{who} was not added: check cancelled."
+    with JOIN_SLOTS:
+        if job["off"]:
+            return cancelled
+        full = room()
+        if full:
+            return f"{who} was not added: {full}."
+        if job["off"]:
+            return cancelled
+        answer, problem = ask(probe, PROBE, folder, PROBE_TIMEOUT)
+    return cancelled if job["off"] else check_result(probe, who, answer, problem)
+
+
+def type_again(key, who, line, job):
+    """The check passed: type its command into the chat box again, once the box is free. '' when done."""
+    pane = os.environ.get("TMUX_PANE", "")
+    with JOIN_TURN:
+        free = wait_until(lambda: INPUT.get("rl") or job["off"], JOIN_WAIT)
+        if job["off"]:
+            return f"{who} was not added: check cancelled."
+        if not free:
+            return f"{who} can answer, but the chat box was busy: add it again."
+        PASSED.add(key)
+        JOINING.pop(key, None)
+        tmx("copy-mode", "-q", "-t", pane)      # a scrolled-back box would take the typing as its own keys
+        send_cmd_now(pane, line)
+        wait_until(lambda: key not in PASSED, 10)
+        PASSED.discard(key)          # refused for another reason (the table filled up): checked anew next time
+    return ""
 
 
 # ---- the meeting ---------------------------------------------------------------------------------------
@@ -7403,10 +7507,11 @@ def chat(meeting, members, conf, accts, folder):
     def on_int(sig, frame):
         if SEL.get("copy") and SEL["copy"]():   # Ctrl+C with text selected in the box copies it
             return
+        checking = cancel_joins()
         if BUSY.is_set():          # rounds are on: stop them (and the runs at work); the council stays
             STOP.set()
             stop_all()
-        else:
+        elif not checking:
             raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, on_int)
@@ -7647,6 +7752,9 @@ def chat(meeting, members, conf, accts, folder):
                 seats = [m.handle for m in (GRID[0].active_roster(meeting) if GRID[0] else meeting.active_members())]
                 before_fmt = meeting.format()
                 had_grid = FEED["grid"]
+                # (a command of several lines cannot be typed again: its check is waited for, as without tmux)
+                if work and TTY and os.environ.get("TMUX_PANE") and "\n" not in line:
+                    JOIN["line"] = line
                 try:
                     keep_going = (boxed(command_line, line, meeting, conf, accts) if BOX["on"] else
                                   command_line(line, meeting, conf, accts))
@@ -7656,6 +7764,8 @@ def chat(meeting, members, conf, accts, folder):
                     errlog(f"command {line[:40]}")
                     note(f"⚠ Command failed ({fit(str(e), 70)}); logged to errors.log.")
                     keep_going = True
+                finally:
+                    JOIN["line"] = ""
                 if not keep_going:
                     if work:
                         work.stop()
@@ -7874,6 +7984,7 @@ class Worker:
 
     def stop(self):
         """Stop every round at work (a new meeting, /quit); escalate to SIGKILL if a child ignores SIGTERM."""
+        cancel_joins()
         if BUSY.is_set():
             STOP.set()
             stop_all()

@@ -41,7 +41,18 @@ if [[ -r "$MAP" ]]; then
 fi
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
-keep() { [[ -e "$1" || -L "$1" ]] && cp -pP "$1" "$1.bak-$STAMP"; return 0; }
+keep() {
+  [[ -e "$1" || -L "$1" ]] || return 0
+  case "$1" in
+    */autostart/*)
+      # Never leave a .bak file inside autostart/: systemd-xdg-autostart-generator runs it too.
+      local bdir="${XDG_STATE_HOME:-$HOME/.local/state}/afc/backups"
+      mkdir -p "$bdir"
+      cp -pP "$1" "$bdir/$(basename "$1").bak-$STAMP" ;;
+    *) cp -pP "$1" "$1.bak-$STAMP" ;;
+  esac
+  return 0
+}
 
 copy() {  # <path inside the project> <target file> [mode]
   local src="$HERE/$1" dst=$2 mode=${3:-}
@@ -122,8 +133,8 @@ kwin_logo() {
   echo "  KWin rule: the Agents window shows the logo (from the next window it opens)"
 }
 
-# A Mac gets the fleet's programs and lists only: the resource guard, the systemd units, the KDE
-# launcher files and the Alacritty config are for Linux (_tools/mac-setup.sh is what a Mac runs).
+# A Mac gets the fleet's programs, lists, and shared Alacritty config (for uniform UI with Linux);
+# the resource guard, systemd units, and KDE launcher files are Linux only (_tools/mac-setup.sh).
 # Windows runs it in WSL, which IS Linux and keeps the guard and the units; what it skips is the
 # desktop around them, since the window is Windows Terminal's (_tools/windows-setup.sh).
 MAC=0; [[ "$(uname -s)" == Darwin ]] && MAC=1
@@ -149,6 +160,18 @@ if (( DESKTOP )); then
   for f in "$HERE"/share/icons/hicolor/*/apps/acf.png; do [[ -f "$f" ]] && copy "${f#"$HERE"/}" "$HOME/.local/${f#"$HERE"/}"; done
   for f in "$HERE"/share/acf/*; do [[ -f "$f" ]] && copy "share/acf/${f##*/}" "$HOME/.local/share/acf/${f##*/}"; done
   kwin_logo
+  # Warn if ~/.config/autostart has more than one fleet launcher (including .bak copies: systemd starts them too).
+  _auto_n=0; _auto_list=""
+  for f in "${XDG_CONFIG_HOME:-$HOME/.config}"/autostart/*; do
+    [[ -f "$f" ]] || continue
+    if grep -qsE '^Exec="?(.*/)?(agents|afc)"?([[:space:]]|$)' "$f" &&
+       ! grep -qsiE '^Hidden[[:space:]]*=[[:space:]]*true([[:space:]]|$)' "$f"; then
+      _auto_n=$((_auto_n + 1)); _auto_list+="${_auto_list:+ }${f##*/}"
+    fi
+  done
+  if (( _auto_n > 1 )); then
+    echo "  WARNING: $_auto_n login entries in autostart start the fleet ($_auto_list) — keep one and remove backups" >&2
+  fi
 fi
 for f in "$HERE"/share/llm-usage/nobrowser/*; do link "share/llm-usage/nobrowser/$(basename "$f")" "$HOME/.local/share/llm-usage/nobrowser/$(basename "$f")" 755; done
 
@@ -163,6 +186,8 @@ fi
 for f in "$HERE"/config/agents/*; do copy "config/agents/$(basename "$f")" "$HOME/.config/agents/$(basename "$f")"; done
 if (( DESKTOP )); then
   copy config/autonice/rules "$HOME/.config/autonice/rules"
+fi
+if (( DESKTOP || MAC )); then
   copy config/alacritty/alacritty.toml "$HOME/.config/alacritty/alacritty.toml"
 fi
 

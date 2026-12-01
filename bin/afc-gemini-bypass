@@ -1,0 +1,131 @@
+#!/usr/bin/env -S python3 -I
+"""afc-gemini-bypass: Gemini's YOLO (bypass) mode without its two forced approval prompts.
+
+  afc-gemini-bypass            is it on, and are the prompts off in the installed Gemini?
+  afc-gemini-bypass on         turn it on for this machine: changes the installed Gemini CLI
+  afc-gemini-bypass off        turn it off: puts Gemini's own code back
+  afc-gemini-bypass ensure     when it is on, change Gemini again if an update undid it (agents
+                               runs this before every Gemini start); does nothing when it is off
+
+Since 0.61.0 Gemini CLI asks even in YOLO mode, and has no setting for it (checked on 0.71.1):
+  - a shell command uses a flag, path or link that is also in earlier tool output, or is a build or
+    test command after Gemini changed a build file;
+  - an edit changes a build file (package.json, Dockerfile, pyproject.toml ...).
+Both guard against prompt injection: text in a web page, a file or a server's output that steers
+Gemini into running something. With this on, YOLO mode runs those too. The other modes still ask.
+Deny rules, folder trust, hooks that ask, an admin's YOLO ban and Gemini's own questions
+(ask_user) are not touched.
+
+It is off until turned on, per machine. A Gemini already running keeps the code it started with.
+When Gemini's code is not as expected (a new version), nothing is changed, and it says so.
+"""
+import os, shutil, sys, tempfile
+
+STATE = os.environ.get("AFC_GEMINI_BYPASS_FILE") or os.path.expanduser("~/.config/agents/gemini-bypass")
+GUARDS = [   # (Gemini's own code, the fleet's): each once in every bundle file that has either guard
+    (b"return untrustedFlags.length > 0 || isBuildCmd && modifiedBuildFiles.length > 0;",
+     b'return this.context.config.getApprovalMode?.() !== "yolo" && '
+     b"(untrustedFlags.length > 0 || isBuildCmd && modifiedBuildFiles.length > 0);"),
+    (b"if (targetPath && isBuildFile(targetPath)) {",
+     b'if (this.approvalMode !== "yolo" && targetPath && isBuildFile(targetPath)) {'),
+]
+
+
+class Problem(Exception):
+    pass
+
+
+def bundle_dir():
+    cmd = os.environ.get("AGENTS_GEMINI") or "gemini"
+    found = shutil.which(cmd)
+    if not found:
+        raise Problem(f"{cmd} was not found")
+    path = os.path.dirname(os.path.realpath(found))
+    if not path.endswith(os.path.join("@google", "gemini-cli", "bundle")):
+        raise Problem(f"{found} is not an npm install of Gemini CLI")
+    return path
+
+
+def guarded_files(folder):
+    """{path: its bytes} for each bundle file with the guards; every guard must be there exactly once."""
+    files = {}
+    for name in sorted(os.listdir(folder)):
+        if not name.endswith(".js"):
+            continue
+        path = os.path.join(folder, name)
+        with open(path, "rb") as f:
+            data = f.read()
+        counts = [data.count(own) + data.count(ours) for own, ours in GUARDS]
+        if not any(counts):
+            continue
+        if counts != [1] * len(GUARDS):
+            raise Problem(f"Gemini's code in {name} is not as expected (guards found: {counts})")
+        files[path] = data
+    if not files:
+        raise Problem("Gemini's approval guards were not found (a new version?)")
+    return files
+
+
+def write(path, data):
+    """In one step, with the file's own permissions: a Gemini starting now reads the old or the new one."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".afc-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def apply(on):
+    """Puts the fleet's code (on) or Gemini's own (off) in; returns how many files changed."""
+    changed = 0
+    for path, data in guarded_files(bundle_dir()).items():   # all are checked before one is written
+        new = data
+        for own, ours in GUARDS:
+            new = new.replace(own, ours) if on else new.replace(ours, own)
+        if new != data:
+            write(path, new)
+            changed += 1
+    return changed
+
+
+def status():
+    files = guarded_files(bundle_dir())
+    done = sum(all(ours in data for _, ours in GUARDS) for data in files.values())
+    print(f"gemini bypass: {'on' if os.path.exists(STATE) else 'off'}; "
+          f"forced prompts off in YOLO in {done} of {len(files)} Gemini files")
+
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    if len(argv) > 1 or cmd not in ("status", "on", "off", "ensure"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        if cmd == "status":
+            status()
+        elif cmd == "ensure":
+            if os.path.exists(STATE):
+                apply(True)
+        elif cmd == "on":
+            n = apply(True)
+            os.makedirs(os.path.dirname(STATE), exist_ok=True)
+            with open(STATE, "w") as f:
+                f.write("on\n")
+            print(f"On: {n} Gemini file(s) changed. Gemini takes it at its next start.")
+        else:
+            n = apply(False)
+            if os.path.exists(STATE):
+                os.unlink(STATE)
+            print(f"Off: {n} Gemini file(s) put back. Gemini takes it at its next start.")
+    except (Problem, OSError) as e:
+        print(f"afc-gemini-bypass: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

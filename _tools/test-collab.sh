@@ -284,6 +284,55 @@ out=$(cd "$T/projA" && CODEX_MANAGED_BY_NPM=1 TMUX="$SP,1,0" TMUX_PANE="%9999" c
 [[ "$out" == "sent to @$na" && "$(cat "$T/in-A" 2>/dev/null)" == "[collab from @$nb] from codex shell" ]] \
   && ok "afc-collab send inside Codex shell with stale TMUX_PANE resolves live Codex pane via cwd" || bad "codex shell send" "$out | $(cat "$T/in-A" 2>/dev/null)"
 
+# Codex's shared server can keep the $TMUX of a tmux server that has ended: both ways go to the fleet's server
+rm -f "$T/in-A"
+out=$(cd "$T/projA" && CODEX_MANAGED_BY_NPM=1 TMUX="$T/gone,1,0" TMUX_PANE="%0" collab send "@$na" "dead tmux send" 2>&1); sleep 0.6
+[[ "$out" == "sent to @$na" && "$(cat "$T/in-A" 2>/dev/null)" == "[collab from @$nb] dead tmux send" ]] \
+  && ok "afc-collab send works when \$TMUX names a tmux server that has ended" || bad "dead tmux send" "$out"
+out=$(python3 -I -c 'import json,sys; print(json.dumps({"prompt": "collab status", "cwd": sys.argv[1], "session_id": "cx-dead"}))' "$T/projA" \
+  | TMUX="$T/gone,1,0" TMUX_PANE="%0" python3 -I "$HERE/bin/afc-rules" hook codex prompt 2>"$T/err")
+[[ "$(j '["decision"]' "$out")" == block && "$(j '["reason"]' "$out")" == *"Collab is on"* ]] \
+  && ok "the Codex hook works when \$TMUX names a tmux server that has ended" || bad "dead tmux hook" "$out $(cat "$T/err")"
+
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "Enter in Codex: /collab gets a space in front, anything else only Enter" || bad "press_enter"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+keys = []
+collab.list_panes = lambda: []
+collab.find_pane = lambda panes, pane: {"pane": pane, "pid": "1"}
+collab.tmx = lambda *a, **k: keys.append(a[3:]) or ""
+collab._pane_tail = lambda pane: box
+def press(tool, text):
+    global box
+    box = f"• Done.\n\n› {text}\n\n  GPT-6.2 default · ~/x\n"
+    keys.clear()
+    collab.agent_tool = lambda pid: tool
+    collab.press_enter("%1")
+    return list(keys)
+space = [("-N", "2", "C-a"), ("-l", " "), ("Enter",)]
+assert press("Codex", "/collab") == space and press("Codex", "/COLLAB status") == space and press("Codex", "/collab takeover @owl note") == space
+for tool, text in (("Codex", "/model"), ("Codex", "collab on"), ("Codex", "/collaborate"), ("Codex", "Ask Codex to do anything"), ("Claude", "/collab")):
+    assert press(tool, text) == [("Enter",)], (tool, text, keys)
+# Modal, busy output, or sent /collab history above output must send plain Enter only (never C-a / Space)
+for raw in (
+    "› /collab on\n\n  Do you want to proceed?\n  1. Yes\n  2. No\n  Enter to confirm\n",
+    "› /collab on\n\n  Working... (esc to interrupt)\n",
+    "› /collab on\n\n  Blocked by hook: Collab mode is on.\n",
+    "› /collab on\n\n• Done.\n",
+):
+    box = raw
+    keys.clear()
+    collab.agent_tool = lambda pid: "Codex"
+    collab.press_enter("%1")
+    assert keys == [("Enter",)], (raw, keys)
+def broken(pane): raise OSError("no screen")
+collab._pane_tail, keys[:] = broken, []
+collab.agent_tool = lambda pid: "Codex"
+collab.press_enter("%1")
+assert keys == [("Enter",)], keys
+PY
+
 echo "Project isolation (validation layers)"
 inpane "$A" collab stop >/dev/null; rm -f "$T/in-A" "$T/in-B" "$T/in-C" "$T/in-E" "$T/in-W"
 # a pane in tab ProjA whose folder is another project, and a git worktree of projA in the same tab
@@ -402,7 +451,565 @@ sout3=$(printf '{"session_id":"s-exp","cwd":"%s","stop_hook_active":false}' "$T/
 [[ -z "$sout3" && "$(inpane "$B" collab inbox)" == *"inbox empty"* ]] \
   && ok "/collab stop expires pending unread inbox messages immediately" || bad "stop expire" "$sout3 | $(inpane "$B" collab inbox)"
 
-# 4. Cross-project inbox isolation: $A cannot inspect $C's inbox
+# 4. Live prompt delivery while busy + multi-line draft clear + abort-on-stuck + no-doubling + modal safety
+python3 -I - "$HERE/lib/afc" <<'PY' && ok "prompt inspector detects single/multi-line drafts, placeholders, bounce guard, and modals" || bad "prompt inspector"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+
+claude_bg = (
+    "✻ Waiting for 5 background agents to finish\n"
+    "──────────────────────── ◉ xhigh · /effort ─\n"
+    "❯\u00a0is it live?\n"
+    "────────────────────────────────────────────\n"
+    "  ⏵⏵ bypass permissions on · ↓ to manage\n"
+)
+hp, hm, dr, bl = collab._inspect_prompt_box(claude_bg)
+assert (hp, hm, dr, bl) == (True, False, "is it live?", 1), (hp, hm, dr, bl)
+assert collab._inspect_prompt(claude_bg) == (True, False, "is it live?")
+assert collab._should_restore_draft(dr, claude_bg) is True
+assert collab._can_deliver_now({"busy": "1", "state": "busy"}, claude_bg) is True
+assert collab._can_deliver_now({"busy": "1", "state": "wait"}, claude_bg) is False
+
+claude_wrapped = (
+    "● UserPromptSubmit operation blocked by hook:\n"
+    "  Sent to @cat (collab on in tab 1Storefront; /collab stop ends it).\n\n"
+    "  Original prompt: @cat maay run ok tokens stay with it and be ablke to take over its job\n"
+    "────────────────────────────────────────────\n"
+    "❯ @cat maay run ok tokens stay with it and be ablke to ta\n"
+    "  over its job\n"
+    "────────────────────────────────────────────\n"
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+)
+hp, hm, dr, bl = collab._inspect_prompt_box(claude_wrapped)
+assert hp is True and hm is False and bl == 2, (hp, hm, dr, bl)
+assert "over its job" in dr and "\n" in dr, dr
+assert collab._should_restore_draft(dr, claude_wrapped) is False
+
+# Single-line hook-bounced draft is also NOT restored; unrelated single-line draft IS restored
+claude_bounced_1 = (
+    "● UserPromptSubmit operation blocked by hook:\n"
+    "  Original prompt: @cat check tests\n"
+    "────────────────────\n"
+    "❯ @cat check tests\n"
+    "────────────────────\n"
+)
+assert collab._should_restore_draft("@cat check tests", claude_bounced_1) is False
+assert collab._should_restore_draft("is it live?", claude_bounced_1) is True
+assert collab._should_restore_draft("[collab #53 from @deer] hi", "") is False
+
+# Narrow-pane truncated Claude placeholder counts as empty
+claude_narrow_ph = '────────────────────\n❯ Try "refactor src/compo\n────────────────────\n'
+assert collab._inspect_prompt_box(claude_narrow_ph) == (True, False, "", 1)
+
+codex_screen = "────────────────────\n› Ask Codex to do anything\n  GPT-6.2\n"
+hp, hm, dr, bl = collab._inspect_prompt_box(codex_screen)
+assert (hp, hm, dr, bl) == (True, False, "", 1), (hp, hm, dr, bl)
+assert collab._can_deliver_now({"busy": "1", "state": "busy"}, codex_screen) is True
+
+codex_multi = "────────────────────\n› fix login bug and check\n  all auth tests\n  GPT-6.2\n"
+hp, hm, dr, bl = collab._inspect_prompt_box(codex_multi)
+assert (hp, hm, dr, bl) == (True, False, "fix login bug and check\nall auth tests", 2), (hp, hm, dr, bl)
+
+agy_screen = "──────────────────────────\n>\n──────────────────────────\n? for shortcuts  Gemini\n"
+hp, hm, dr, bl = collab._inspect_prompt_box(agy_screen)
+assert (hp, hm, dr, bl) == (True, False, "", 1), (hp, hm, dr, bl)
+assert collab._can_deliver_now({"busy": "1", "state": "busy"}, agy_screen) is True
+
+agy_multi = "──────────────────────────\n> first line\n  second line\n──────────────────────────\n? for shortcuts  Gemini\n"
+hp, hm, dr, bl = collab._inspect_prompt_box(agy_multi)
+assert (hp, hm, dr, bl) == (True, False, "first line\nsecond line", 2), (hp, hm, dr, bl)
+
+modal_screen = "Do you want to proceed?\n1. Yes\n2. No\n❯ Allow once\n"
+assert collab._can_deliver_now({"busy": "0", "state": "idle"}, modal_screen) is False
+
+stub_screen = "SCREEN-B\n> markdown blockquote not a TUI box\n"
+assert collab._can_deliver_now({"busy": "1", "state": "busy"}, stub_screen) is False
+assert collab._can_deliver_now({"busy": "0", "state": "idle"}, stub_screen) is True
+
+# Post-Enter non-empty box (e.g. hook bounce) NEVER restores/doubles draft
+orig_tmx, orig_tail = collab.tmx, collab._pane_tail
+try:
+    sent_calls = []
+    tail_seq = iter([
+        "────────────────────\n❯\n────────────────────\n",
+        "────────────────────\n❯ [collab from @fox] bounced back\n────────────────────\n",
+    ])
+    collab.tmx = lambda *a, **kw: (sent_calls.append(a), "")[1]
+    collab._pane_tail = lambda *a, **kw: next(tail_seq)
+    collab._type_into({"pane": "%9", "agent": "gnu", "in_mode": "0"}, "[collab from @fox] hi", draft="is it live?", box_lines=1)
+    literal_sends = [c[-1] for c in sent_calls if "-l" in c]
+    assert literal_sends == ["[collab from @fox] hi"], literal_sends
+
+    # Codex PasteBurst swallowed Enter: payload stuck in open box retries Enter and submits
+    codex_pay = "[collab #20 from @emu] Awesome, thanks for the independent verification of all 14 original fixes + all 3 follow-ups. I added permanent regressi…"
+    codex_stuck = (
+        "• Waiting for background terminal (5m 13s • esc to interrupt…\n"
+        "› [collab #20 from @emu] Awesome, thanks for the independent\n"
+        "  verification of all 14 original fixes + all 3 follow-ups.\n"
+        "  I added permanent regressi…\n"
+        "\n"
+        "  GPT-6.2-Sol high fast · /tmp/proj\n"
+        "  tab to queue message\n"
+    )
+    codex_sent = (
+        "› [collab #20 from @emu] Awesome, thanks for the independent\n"
+        "  verification of all 14 original fixes + all 3 follow-ups.\n"
+        "  I added permanent regressi…\n\n"
+        "• Waiting for background terminal (5m 14s • esc to interrupt…\n"
+        "› Ask Codex to do anything\n"
+        "  GPT-6.2-Sol high fast · /tmp/proj\n"
+        "  ← for agents · ? for shortcuts\n"
+    )
+    sent_calls.clear()
+    tail_seq = iter([codex_stuck, codex_sent])
+    collab._type_into({"pane": "%81", "agent": "crab", "in_mode": "0"}, codex_pay)
+    submit_keys = [c[-1] for c in sent_calls if c[-1] in ("Enter", "Tab")]
+    assert submit_keys == ["Enter", "Enter"], submit_keys
+
+    # Codex queue mode ('tab to queue message') falls back to Tab if 2nd Enter still leaves payload in box
+    sent_calls.clear()
+    tail_seq = iter([codex_stuck, codex_stuck, codex_sent])
+    collab._type_into({"pane": "%81", "agent": "crab", "in_mode": "0"}, codex_pay)
+    submit_keys = [c[-1] for c in sent_calls if c[-1] in ("Enter", "Tab")]
+    assert submit_keys == ["Enter", "Enter", "Tab"], submit_keys
+
+    # Payload still stuck after all retries raises CollabError so inline send is NOT falsely marked delivered
+    sent_calls.clear()
+    tail_seq = iter([codex_stuck, codex_stuck, codex_stuck])
+    raised = False
+    try:
+        collab._type_into({"pane": "%81", "agent": "crab", "in_mode": "0"}, codex_pay)
+    except collab.CollabError as e:
+        raised = "unsent" in str(e)
+    assert raised, "expected CollabError when payload stays unsent after retries"
+
+    # Already-submitted payload in scrollback (with output below it and no open box yet) triggers zero retries
+    codex_sent_mid_redraw = (
+        "› [collab #20 from @emu] Awesome, thanks for the independent\n"
+        "  verification of all 14 original fixes + all 3 follow-ups.\n"
+        "  I added permanent regressi…\n\n"
+        "• Waiting for background terminal (5m 14s • esc to interrupt…\n"
+    )
+    sent_calls.clear()
+    tail_seq = iter([codex_sent_mid_redraw])
+    collab._type_into({"pane": "%81", "agent": "crab", "in_mode": "0"}, codex_pay)
+    submit_keys = [c[-1] for c in sent_calls if c[-1] in ("Enter", "Tab")]
+    assert submit_keys == ["Enter"], submit_keys
+finally:
+    collab.tmx, collab._pane_tail = orig_tmx, orig_tail
+PY
+
+# Realistic mini-TUI mimicking Ink's per-visual-line C-u clearing (tests real PTY redraw + verification)
+cat > "$T/fake/claude-tui" <<'EOF'
+#!/usr/bin/env python3
+import os, sys, termios, tty
+
+out_path, mode = sys.argv[1], sys.argv[2]
+banner = ""
+if mode == "single":
+    lines = ["is it live?"]
+    header = "✻ Waiting for 5 background agents to finish\n"
+elif mode == "multi":
+    lines = ["@cat maay run ok tokens stay with it and be ablke to take", "over its job"]
+    header = (
+        "● UserPromptSubmit operation blocked by hook:\n"
+        "  Sent to @cat (collab on in tab ProjA; /collab stop ends it).\n"
+        "  Original prompt: @cat maay run ok tokens stay with it and be ablke to take over its job\n"
+    )
+else:
+    lines = ["stuck line one", "stuck line two"]
+    header = "✻ Waiting for 2 background agents to finish\n"
+
+row = len(lines) - 1
+col = len(lines[row])
+
+def render():
+    buf = (
+        "\x1b[2J\x1b[H"
+        + header
+        + "────────────────────\n"
+        + "".join(("❯\u00a0" if idx == 0 else "  ") + ln + "\n" for idx, ln in enumerate(lines))
+        + "────────────────────\n"
+        + "  ⏵⏵ bypass permissions on\n"
+    )
+    sys.stdout.write(buf.replace("\n", "\r\n"))
+    sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    render()
+    while True:
+        b = os.read(fd, 1)
+        if not b:
+            break
+        ch = b.decode("utf-8", "ignore")
+        if ch == "\x03":
+            break
+        if mode == "stuck":
+            if ch in ("\r", "\n"):
+                with open(out_path, "a") as f:
+                    f.write(" ".join(lines) + "\n")
+            continue
+        if ch == "\x05":          # C-e: end of current visual line
+            col = len(lines[row])
+        elif ch == "\x15":        # C-u: clear ONLY current visual line (matches Ink)
+            lines[row] = lines[row][col:]
+            col = 0
+            if not lines[row] and len(lines) > 1 and row == len(lines) - 1:
+                lines.pop(row)
+                row -= 1
+                col = len(lines[row])
+        elif ch == "\x0b":        # C-k: kill to end of line, or join next line
+            if col < len(lines[row]):
+                lines[row] = lines[row][:col]
+            elif row + 1 < len(lines):
+                lines[row] += lines.pop(row + 1)
+        elif ch in ("\x7f", "\x08"):  # BSpace
+            if col > 0:
+                lines[row] = lines[row][:col - 1] + lines[row][col:]
+                col -= 1
+            elif row > 0:
+                prev_len = len(lines[row - 1])
+                lines[row - 1] += lines.pop(row)
+                row -= 1
+                col = prev_len
+        elif ch in ("\r", "\n"):
+            with open(out_path, "a") as f:
+                f.write(" ".join(ln for ln in lines if ln).strip() + "\n")
+            lines = [""]
+            row = 0
+            col = 0
+        elif ch == "\x1b":
+            # Consume CSI sequence (e.g. DC = \x1b[3~)
+            seq = os.read(fd, 3).decode("utf-8", "ignore")
+            if seq == "[3~":
+                if col < len(lines[row]):
+                    lines[row] = lines[row][:col] + lines[row][col + 1:]
+                elif row + 1 < len(lines):
+                    lines[row] += lines.pop(row + 1)
+        elif ch >= " ":
+            lines[row] = lines[row][:col] + ch + lines[row][col:]
+            col += 1
+        render()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+EOF
+chmod +x "$T/fake/claude-tui"
+
+F=$(tm split-window -P -F '#{pane_id}' -t "$A" -c "$T/projA" "python3 -I $T/fake/claude-tui $T/in-F single")
+tm select-layout -t agents:A tiled
+M=$(tm split-window -P -F '#{pane_id}' -t "$A" -c "$T/projA" "python3 -I $T/fake/claude-tui $T/in-M multi")
+tm select-layout -t agents:A tiled
+S=$(tm split-window -P -F '#{pane_id}' -t "$A" -c "$T/projA" "python3 -I $T/fake/claude-tui $T/in-S stuck")
+tm select-layout -t agents:A tiled
+inpane "$A" collab name --all >/dev/null
+nf=$(name_of "$F"); nm=$(name_of "$M"); ns=$(name_of "$S"); sleep 0.5
+hook claude "$A" "/collab on" >/dev/null
+
+# 4a. Busy pane with single-line plain draft: clears cleanly, submits unmashed payload, restores draft
+tm set -p -t "$F" @busy 1 \; set -p -t "$F" @state busy
+rm -f "$T/in-F"
+out=$(inpane "$A" collab send "@$nf" "URGENT STOP API LANES"); sleep 0.5
+f_line=$(cat "$T/in-F" 2>/dev/null)
+f_scr=$(tm capture-pane -p -t "$F")
+[[ "$out" == "sent to @$nf" && "$f_line" == "[collab from @$na] URGENT STOP API LANES" && "$f_scr" == *"is it live?"* ]] \
+  && ok "busy pane clears single-line draft, delivers unmashed payload, and restores draft" || bad "busy live prompt" "$out | inF=$f_line | scr=$f_scr"
+
+# 4b. Multi-line wrapped hook-bounced draft (exact @gnu bug): clears BOTH lines, submits clean payload, zero restore/doubling
+tm set -p -t "$M" @busy 1 \; set -p -t "$M" @state busy
+rm -f "$T/in-M"
+out=$(inpane "$A" collab send "@$nm" "HANDOFF CLEAN"); sleep 0.5
+m_line=$(cat "$T/in-M" 2>/dev/null)
+m_scr=$(tm capture-pane -p -t "$M")
+[[ "$out" == "sent to @$nm" && "$m_line" == "[collab from @$na] HANDOFF CLEAN" && "$m_scr" != *"❯"*"@cat maay"* ]] \
+  && ok "multi-line wrapped bounced draft clears all lines, delivers clean payload, never doubles/restores" || bad "multi-line bounced draft" "$out | inM=$m_line | scr=$m_scr"
+
+# 4c. Stuck/uncleared input box: aborts typing with ZERO mashing, keeps message safely unread in collab.db
+tm set -p -t "$S" @busy 1 \; set -p -t "$S" @state busy
+rm -f "$T/in-S"
+out=$(inpane "$A" collab send "@$ns" "MUST NOT MASH ONTO STUCK DRAFT"); sleep 0.4
+s_inbox=$(inpane "$S" collab inbox)
+[[ "$out" == "sent to @$ns" && ! -s "$T/in-S" && "$s_inbox" == *"MUST NOT MASH ONTO STUCK DRAFT"* ]] \
+  && ok "uncleared input box aborts typing (zero mashing) and keeps message unread in collab.db" || bad "stuck box abort" "$out | inS=$(cat "$T/in-S" 2>/dev/null) | inbox=$s_inbox"
+
+# 4d. _direct_send recursion guard: mashed prompt containing [collab #N from @peer] NEVER re-sends to @peer
+rm -f "$T/in-B"
+dout=$(hook claude "$A" "@$nb stale text [collab #53 from @deer] HANDOFF FROM @cat"); sleep 0.3
+[[ "$(j '["decision"]' "$dout")" != block && ! -s "$T/in-B" ]] \
+  && ok "_direct_send ignores prompts containing [collab ... from @peer] (prevents recursive hook loop)" || bad "direct_send loop guard" "$dout | inB=$(cat "$T/in-B" 2>/dev/null)"
+
+# 4e. Permission modal (@state=wait): zero send-keys
+tm set -p -t "$F" @state wait
+rm -f "$T/in-F"
+out=$(inpane "$A" collab send "@$nf" "hold during permission modal"); sleep 0.3
+[[ "$out" == "sent to @$nf" && ! -s "$T/in-F" ]] \
+  && ok "pane on permission modal (@state=wait) receives zero send-keys (queued in collab.db)" || bad "modal wait" "$out | inF=$(cat "$T/in-F" 2>/dev/null)"
+inpane "$A" collab stop >/dev/null
+tm kill-pane -t "$F" 2>/dev/null || true
+tm kill-pane -t "$M" 2>/dev/null || true
+tm kill-pane -t "$S" 2>/dev/null || true
+tm select-layout -t agents:A tiled
+cat > "$T/fake/claude-limited" <<EOF
+#!/usr/bin/env bash
+printf 'SITREP: 3 lanes done, 2 pending\n'
+printf "You've hit your 5-hour limit · resets 5:30pm (Asia/Manila)\n"
+printf 'Usage limit reached · Continuing automatically at 5:30pm\n'
+while IFS= read -r ln; do printf '%s\n' "\$ln" >> "$T/in-\$1"; done
+EOF
+chmod +x "$T/fake/claude-limited"
+L=$(tm split-window -P -F '#{pane_id}' -t "$A" -c "$T/projA" "$T/fake/claude-limited L")
+inpane "$A" collab name --all >/dev/null; nl=$(name_of "$L"); sleep 0.3
+hook claude "$A" "/collab on" >/dev/null
+rm -f "$T/in-L"
+out=$(inpane "$A" collab send "@$nl" "are you alive?" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"out of credits"* && "$out" == *"/collab takeover @$nl"* && ! -s "$T/in-L" ]] \
+  && ok "sending to rate-limited peer is refused with /collab takeover hint (zero wasted keys)" || bad "rate-limit send" "rc=$rc $out"
+
+# Queue an unread order for @$nl directly in collab.db, then take over from $A via /collab takeover @$nl
+python3 -I - "$HERE/lib/afc" "$A" "$na" "$L" "$nl" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+collab.enqueue("p:ProjA", sys.argv[3], sys.argv[2], sys.argv[5], sys.argv[4], "URGENT STOP PHP LANES #50")
+PY
+tout=$(hook claude "$A" "/collab takeover @$nl finish only React tasks")
+tctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$tout")
+[[ "$(j '["decision"]' "$tout")" != block && "$tctx" == *"[ACF collab handoff]"* && "$tctx" == *"URGENT STOP PHP LANES #50"* && "$tctx" == *"finish only React tasks"* && "$tctx" == *"3 lanes done, 2 pending"* && "$(inpane "$L" collab inbox)" == *"inbox empty"* ]] \
+  && ok "/collab takeover @limited transfers unread orders, screen, git state, and clears old inbox" || bad "collab takeover" "$tout"
+
+# Push handoff from $A: /collab handoff @$nl @$nb transfers dossier into peer $B
+rm -f "$T/in-B"
+hout=$(hook claude "$A" "/collab handoff @$nl @$nb take over React lane"); sleep 0.5
+[[ "$(j '["decision"]' "$hout")" == block && "$(j '["reason"]' "$hout")" == *"Handed off @$nl -> @$nb"* && "$(cat "$T/in-B" 2>/dev/null)" == *"TAKEOVER @$nl"* ]] \
+  && ok "/collab handoff @from @to wakes live peer with takeover brief" || bad "collab handoff push" "$hout | inB=$(cat "$T/in-B" 2>/dev/null)"
+
+# Handoff to a target that is ALSO rate-limited is refused; cross-project takeover is refused
+hout2=$(hook claude "$A" "/collab handoff @$nb @$nl")
+[[ "$(j '["decision"]' "$hout2")" == block && "$(j '["reason"]' "$hout2")" == *"also out of credits"* ]] \
+  && ok "handoff refuses a target that is also out of credits" || bad "handoff to limited" "$hout2"
+hout3=$(hook claude "$A" "/collab takeover @$nc")
+[[ "$(j '["decision"]' "$hout3")" == block && "$(j '["reason"]' "$hout3")" == *"another project"* ]] \
+  && ok "takeover refuses cross-project agent" || bad "takeover foreign" "$hout3"
+pplain=$(hook claude "$A" "collab on the login page")
+[[ "$(j '["decision"]' "$pplain")" != block ]] \
+  && ok "ordinary text 'collab on the login page' does not trigger /collab on" || bad "collab prose false match" "$pplain"
+inpane "$A" collab stop >/dev/null
+
+# 5b. Cloud review of 2026-11-30: eight faults in delivery, limits and handoff
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "only a tool's own, current notice means out of credits" || bad "limit notice"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R = "─" * 30
+box = f"\n{R}\n❯ \n{R}\n  ⏵⏵ bypass permissions on\n"
+rl = collab._rate_limit_reason
+for notice in ("You've hit your 5-hour limit · resets 5:30pm", "  ⎿  You’ve hit your 5-hour limit", "⚠ Individual quota reached. Resets in 2h.",
+               "Claude usage limit reached. Your limit will reset at 5pm", "● You're out of extra usage · /usage-credits to continue",
+               "✕ [API Error: Quota exceeded for quota metric 'x']", "⚠️ Rate limit exceeded",
+               'API Error: 429 {"error":{"message":"Resource has been exhausted"}}', "■ You have reached your weekly usage limit"):
+    assert rl(notice + box), notice
+    assert rl("❯ go on\n" + notice), notice                     # no input box on screen
+for text in ("FAIL: GitHub said API rate limit exceeded", "  ⎿  Error: API rate limit exceeded for user 12", "Quota exceeded handling added",
+             "● I added a test for 'rate limit exceeded'.", "- Usage limit reached is now handled", "insufficient_quota is the code for it"):
+    assert not rl(text + box), text
+assert not rl("You've hit your 5-hour limit\n❯ carry on\n● Back at work" + box)          # a later prompt
+assert not rl("You've hit your 5-hour limit\n" + "\n".join(f"line {i}" for i in range(12)) + box)   # newer output
+assert rl("all fine" + box + "  Usage limit reached · Continuing automatically at 5:30pm\n")        # the tool's footer
+PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "an old 'wait' no longer blocks an idle agent; a real question still does" || bad "stale wait"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R = "─" * 30
+idle = {"busy": "0", "state": "wait"}
+can = collab._can_deliver_now
+assert can(idle, f"● Interrupted\n{R}\n❯ \n{R}\n  ⏵⏵ bypass permissions on\n")
+assert can(idle, f'{R} ◉ xhigh ─\n❯ Try "fix lint errors"\n{R}\n')
+assert not can(dict(idle, busy="1"), f"{R}\n❯ \n{R}\n")
+for q in (f"{R}\n Do you want to make this edit to a.ts?\n ❯ 1. Yes\n   2. Yes, allow all edits\n   3. No\n\n Esc to cancel · Tab to amend\n",
+          f"{R}\nWhich one?\n❯ 1. Red\n  2. Blue\n{R}\n  Chat about this\n", f"{R}\n❯ Accept\n{R}\n  Decline\n",
+          f"{R}\n❯ half a draft\n{R}\n", "a question with no mark at all\n", f"{R}\n❯ \n  Yes\n{R}\n", ""):
+    assert not can(idle, q), q
+PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "a draft that cannot be put back is never cleared; one that can still is" || bad "draft kept"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R = "─" * 30
+typed = []
+collab._type_into = lambda p, wake, **kw: typed.append((wake, kw["draft"]))
+p = {"pane": "%9", "agent": "gnu", "in_mode": "0", "busy": "0", "state": "", "pid": "0"}
+def go(draft):
+    typed.clear()
+    return collab._deliver(p, "hi", f"{R}\n❯ {draft}\n{R}\n", pointer=False), len(typed)
+assert go("x" * 161) == (False, 0)
+assert go("line one\n  line two") == (False, 0)
+assert go("x" * 160) == (True, 1)
+assert go("") == (True, 1)
+assert go("[collab from @fox] stale\n  text") == (True, 1)
+PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "in the middle of a turn a long message is left to the Stop hook, so it arrives once" || bad "pointer mid-turn"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R = "─" * 30
+typed = []
+collab._type_into = lambda p, wake, **kw: typed.append(wake)
+tool = ["Claude"]
+collab.agent_tool = lambda pid: tool[0]
+box = f"{R}\n❯ \n{R}\n"
+busy = {"pane": "%9", "agent": "gnu", "in_mode": "0", "busy": "1", "state": "busy", "bgshell": "", "pid": "1"}
+d = collab._deliver
+assert d(busy, "#12", box, pointer=True) is False and not typed
+assert d(busy, "short", box, pointer=False) is True
+assert d(dict(busy, busy="0"), "#12", box, pointer=True) is True
+assert d(dict(busy, bgshell="4242"), "#12", box, pointer=True) is True      # turn over, a shell still runs
+assert d(busy, "#12", "✻ Waiting for 2 background agents to finish\n" + box, pointer=True) is True
+tool[0] = "Copilot"
+assert d(busy, "#12", box, pointer=True) is True                            # no Stop hook to bring it
+PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "prose that starts with 'collab takeover' or 'collab handoff' is not a command" || bad "collab prose"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+def hit(s):
+    m = collab.CMD_RE.match(s)
+    return m and (m["mode"] or m["pass"] or "on", m["rest"])
+for s in ("Collab handoff isn't delivering, can you check lib/afc/collab.py?", "collab takeover @cat looks wrong, why?",
+          "collab handoff @cat @dog failed", "collab on the login page", "collab takeoverx"):
+    assert not hit(s), s
+assert hit("/collab takeover @cat finish the tests") == ("takeover", "@cat finish the tests")
+assert hit("/collab handoff @cat @dog go on") == ("handoff", "@cat @dog go on")
+assert hit("collab takeover @cat") == ("takeover", "@cat")
+assert hit("Collab handoff @cat @dog ") == ("handoff", "@cat @dog")
+assert hit("collab") == ("on", None) and hit("/collab stop") == ("stop", None) and hit("collab handoff") == ("handoff", None)
+PY
+queue_for() { python3 -I -B - "$HERE/lib/afc" "$na" "$A" "$1" "$2" "$3" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+collab.enqueue("p:ProjA", sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6])
+PY
+}
+unread() { inpane "$1" collab inbox 2>&1; }
+hook claude "$A" "/collab on" >/dev/null; rm -f "$T/in-B" "$T/in-L"
+out=$(inpane "$A" collab send @all "to whoever can work"); rc=$?; sleep 0.5
+got=$(head -1 <<< "$out")
+(( rc == 0 )) && [[ "$got" == "sent to "*"@$nb"* && "$got" != *"@$nl"* && "$out" == *"not sent: @$nl is out of credits"* && "$(cat "$T/in-B" 2>/dev/null)" == *"to whoever can work"* \
+   && ! -s "$T/in-L" && "$(unread "$L")" != *"to whoever can work"* && "$(tm display -p -t "$A" '#{@collab_n}')" == "$(grep -o @ <<< "$got" | wc -l)" ]] \
+  && ok "@all skips an agent out of credits, says so, and reaches (and counts) the rest" || bad "@all with a limited peer" "rc=$rc $out | $(cat "$T/in-B" 2>/dev/null)"
+rm -f "$T/in-B"; out=$(hook claude "$A" "@$nl @$nb both of you look"); sleep 0.5
+[[ "$(j '["reason"]' "$out")" == *"Sent to @$nb"*"Not sent: @$nl is out of credits"* && "$(cat "$T/in-B" 2>/dev/null)" == *"both of you look"* ]] \
+  && ok "and so does '@one @two message'" || bad "direct send with a limited peer" "$out"
+
+queue_for "$nb" "$B" "ORDER FOR B ONE"
+out=$(inpane "$A" collab handoff "@$nb" 2>&1); rc=$?
+(( rc == 0 )) && [[ "$out" == *"handed off @$nb -> @$na (1 unread"*"[ACF collab handoff]"*"ORDER FOR B ONE"* ]] \
+  && ok "afc-collab handoff @from prints the work for the agent that takes over" || bad "handoff to self (cli)" "rc=$rc ${out:0:400}"
+queue_for "$nb" "$B" "ORDER FOR B TWO"
+out=$(hook claude "$A" "/collab handoff @$nb @$na"); ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$(j '["decision"]' "$out")" != block && "$ctx" == *"[ACF collab handoff]"*"ORDER FOR B TWO"* ]] \
+  && ok "/collab handoff @from @yourself puts it in your context" || bad "handoff to self (hook)" "$out"
+
+tm set -w -t agents:A @collab_n 39; rm -f "$T/in-B"
+out=$(inpane "$A" collab handoff "@$na" "@$nb" "go on" 2>&1); rc=$?; sleep 0.5
+(( rc == 0 )) && [[ "$(tm display -p -t "$A" '#{@collab_n}')" == 40 && "$(cat "$T/in-B" 2>/dev/null)" == *TAKEOVER* ]] \
+  && ok "a handoff to another agent counts as a message" || bad "handoff count" "rc=$rc $out"
+queue_for "$na" "$A" "MUST STAY UNREAD"; rm -f "$T/in-B"
+out=$(inpane "$A" collab handoff "@$na" "@$nb" "again" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"message limit"* && ! -s "$T/in-B" && "$(unread "$A")" == *"MUST STAY UNREAD"* ]] \
+  && ok "past the limit it is refused, before the inbox is emptied" || bad "handoff limit" "rc=$rc $out"
+hook claude "$A" "/collab stop" >/dev/null
+queue_for "$na" "$A" "STILL UNREAD WITH COLLAB OFF"
+out=$(inpane "$A" collab handoff "@$na" "@$nb" "x" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"collab mode is off"* && ! -s "$T/in-B" && "$(unread "$A")" == *"STILL UNREAD WITH COLLAB OFF"* ]] \
+  && ok "with collab off an agent cannot hand off to another" || bad "handoff while off" "rc=$rc $out"
+out=$(hook claude "$A" "/collab handoff @$na @$nb the user says so"); sleep 0.5
+[[ "$(j '["reason"]' "$out")" == *"Handed off @$na -> @$nb"* && "$(cat "$T/in-B" 2>/dev/null)" == *TAKEOVER* && -z "$(tm display -p -t "$A" '#{@collab}')" ]] \
+  && ok "but the user's own /collab handoff still works, and leaves collab off" || bad "user handoff while off" "$out"
+Z=$(tm split-window -P -F '#{pane_id}' -t "$A" -c "$T/projA" "exec python3 -I -c 'import time; time.sleep(60)' --pane asleep 0 claude main chat-1 -")
+inpane "$A" collab name --all >/dev/null; nz=$(name_of "$Z"); sleep 0.3
+queue_for "$na" "$A" "KEPT FOR LATER"
+out=$(hook claude "$A" "/collab handoff @$na @$nz")
+[[ "$(j '["reason"]' "$out")" == *"@$nz is asleep"* && "$(unread "$A")" == *"KEPT FOR LATER"* ]] \
+  && ok "a handoff to a sleeping agent is refused, and nothing is lost" || bad "handoff asleep" "$out"
+tm kill-pane -t "$Z" 2>/dev/null || true
+
+# 5c. QA of 2026-11-30: Codex's and Gemini's input boxes, limit notices, late messages, notes of several lines
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "Codex's and Gemini's input boxes are read: empty, with a draft, or a question instead" || bad "Codex and Gemini boxes"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+TOP, END = "▄" * 60, "▀" * 60
+codex = "• Done.\n\n› {}\n\n  GPT-6.2-Sol default · ~/a/long/path/that-wraps-\n  onto-a-second-row\n  ← for agents · ? for shortcuts      ⚠ 1 warning\n\n\n"
+gemini = " YOLO Ctrl+Y\n  1 GEMINI.md file\n" + TOP + "\n {}\n" + END + "\n workspace (/directory)   branch   sandbox\n /media/x   main   no sandbox\n"
+hint = "Type your message or @path/to/file"
+idle = {"busy": "0", "state": "wait"}
+for s in (codex.format(""), codex.format("Ask Codex to do anything"), "›\n\n  o5 high · ~/x\n", "› \n  GPT-6.2\n",
+          gemini.format("*   " + hint), gemini.format(">   " + hint), gemini.format("*"), gemini.format(">")):
+    assert collab._empty_input_box(s) and collab._can_deliver_now(idle, s), s
+    assert collab._inspect_prompt_box(s)[:3] == (True, False, ""), s
+    assert collab._can_deliver_now({"busy": "1", "state": "busy"}, s), s
+for s, draft in ((codex.format("fix the login"), "fix the login"), (gemini.format("*   fix the login"), "fix the login"),
+                 (gemini.format(">   one\n     two"), "one\ntwo")):
+    assert collab._inspect_prompt_box(s)[:3] == (True, False, draft), s
+    assert not collab._empty_input_box(s) and not collab._can_deliver_now(idle, s), s
+for s in ("› 1. Yes, proceed (y)\n  2. Yes, and don't ask again (p)\n  3. No (esc)\n\n  Press enter to confirm or esc to cancel\n",
+          "›\n  Yes\n  No\n", "›\n\n  Yes\n  No\n", "›\n", "›\n\n" + "  a · b\n" * 7, "❯\n\n  GPT-6.2 · ~/x\n", gemini.format("● 1. Allow")):
+    assert not collab._empty_input_box(s) and not collab._can_deliver_now(idle, s), s
+# a bullet is no prompt, unless it stands in Gemini's frame
+for s in ("* one\n* two\n", "─" * 30 + "\n* one\n" + "─" * 30 + "\n", "* one\n" + TOP + "\n", TOP + "\n* one\n"):
+    assert collab._inspect_prompt_box(s)[0] is False, s
+PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "every limit notice of Claude and Codex counts, and an old one does not, box or no box" || bad "limit wording and age"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R, TOP, END = "─" * 30, "▄" * 60, "▀" * 60
+rl = collab._rate_limit_reason
+claude = f"\n{R}\n❯ \n{R}\n  ⏵⏵ bypass permissions on\n"
+codex = "\n\n› \n\n  GPT-6.2-Sol default · ~/x\n  ? for shortcuts\n"
+gemini = f"\n{TOP}\n *   Type your message or @path/to/file\n{END}\n workspace   branch\n ~/x   main\n"
+agy = f"\n{R}\n>\n{R}\n? for shortcuts   Gemini\n"
+notices = ("You've hit your limit · resets 5pm", "  ⎿  You’ve hit your weekly limit", "You've hit your session limit", "You've hit your Opus limit",
+           "You've hit your channel's monthly spend limit.", "You've hit your 5-hour limit", "■ You’ve hit your usage limit. Upgrade to Pro")
+for n in notices:
+    for box in (claude, codex, gemini, agy):
+        assert rl(n + box), n + box
+        assert not rl(n + "\n❯ carry on\n● Back at work" + box), n + box
+    assert rl("❯ go on\n" + n) and rl("› go on\n\n" + n) and rl(n), n                      # no box on screen
+    assert rl(f"{R}\n> go on\n" + n) and rl(f"{TOP}\n > go on\n{END}\n" + n + "\n  more" * 7), n
+    for sent in ("❯ carry on\n● Back at work", "› carry on\n\n• Back at work", f"{R}\n> carry on\n\n● Ran 2 commands",
+                 f"{TOP}\n > carry on\n{END}\n✦ Back at work" + "\n  more" * 7,
+                 "❯ carry on\n● Edit\n Do you want to proceed?\n ❯ 1. Yes\n   2. No"):
+        assert not rl(n + "\n" + sent), n + "\n" + sent                                    # old, and no box on screen
+    assert not rl(n + "\n● Back at work\n  and going on"), n                               # the prompt has scrolled away
+    assert rl(n + "\n" + R + "\n❯ a draft\n  of two rows\n" + R + "\n"), n
+    assert rl(n + "\n\n› a draft\n  of two rows\n\n  GPT-6.2 · ~/x\n"), n
+for text in ("You've hit your fast limit · trying again in 5m", "We handle 'You've hit your limit' now", "You've hit your stride", "● The test hit your usage limit"):
+    assert not rl(text + claude) and not rl(text), text
+PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "a note after /collab handoff or takeover may have several lines" || bad "notes of several lines"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+def rest(s):
+    m = collab.CMD_RE.match(s)
+    return m and m["rest"]
+assert rest("/collab takeover @cat finish this:\n1. tests\n\n2. docs\n") == "@cat finish this:\n1. tests\n\n2. docs"
+assert rest("/collab handoff @cat @dog\ngo on") == "@cat @dog\ngo on"
+for s in ("collab takeover @cat\nwhat does this do?", "collab handoff @cat @dog\nfailed", "/collab on\nplease", "/collab stop\nnow"):
+    assert collab.CMD_RE.match(s) is None, s
+PY
+queue_for "$na" "$A" "HELD BACK BY A DRAFT"
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$(hook claude "$A" "my draft, sent now")")
+[[ "$ctx" == *"HELD BACK BY A DRAFT"* && "$ctx" != *"Collab mode is on"* && -z "$(hook claude "$A" "the next prompt")" ]] \
+  && ok "with collab off, the next prompt brings a waiting message, once" || bad "late message with collab off" "$ctx"
+
+# 6. Cross-project inbox isolation: $A cannot inspect $C's inbox
 out=$(inpane "$A" collab inbox "@$nc" 2>&1); rc=$?
 (( rc == 1 )) && [[ "$out" == *"another project"* ]] \
   && ok "afc-collab inbox refuses cross-project access" || bad "cross-project inbox" "rc=$rc $out"

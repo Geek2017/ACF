@@ -5,13 +5,15 @@
   afc-collab list                      every agent: @name, tool, tab, pane, collab on/off
   afc-collab on | stop | status [PANE] collab mode for the pane's tab (default: this pane)
   afc-collab send @name|@all TEXT...   message a peer of this project (collab must be on)
+  afc-collab handoff @from [@to] [MSG] transfer unfinished work & unread inbox (e.g. when credits run dry)
   afc-collab inbox [@name|PANE]        show queued unread messages from collab.db (same project)
   afc-collab log [N]                   show last N collab messages for this project (default 20)
   afc-collab peek @name [LINES]        a peer's recent screen (same project only)
+  afc-collab enter PANE                press Enter there; tmux.conf uses it so Codex takes /collab
   afc-collab install [--dry-run]       the /collab command for each Claude account and Gemini home
 
-In a chat: /collab, /collab stop, /collab status (Codex: type collab, collab stop; it allows no
-custom slash commands). Mention @owl in a prompt to hand that agent's screen to this one.
+In a chat: /collab, /collab stop, /collab status. Codex has no custom slash commands: in the fleet
+/collab still works there (see enter), elsewhere type collab, collab stop. Mention @owl in a prompt to hand that agent's screen to this one.
 Agents reach only the agents of their own project: same project tab and same project folder
 (a git worktree counts as its repository). Anything else is refused with the reason.
 """
@@ -117,8 +119,29 @@ def cmd_send(args):
         from_pane, rest = sender["pane"], rest[2:]
     if len(rest) < 2 or not rest[0].startswith("@"):
         return usage()
-    reached = collab.send(from_pane or here(), rest[0], " ".join(rest[1:]))
+    skipped = []
+    reached = collab.send(from_pane or here(), rest[0], " ".join(rest[1:]), skipped=skipped)
     print("sent to " + ", ".join("@" + n for n in reached))
+    for why in skipped:
+        print(f"not sent: {why}")
+    return 0
+
+
+def cmd_handoff(args):
+    if not args or not args[0].startswith("@"):
+        return usage()
+    src = args[0]
+    dst = None
+    note_args = args[1:]
+    if len(args) >= 2 and args[1].startswith("@"):
+        dst = args[1]
+        note_args = args[2:]
+    res = collab.handoff(here(), src, dst, note=" ".join(note_args), deliver=True)
+    extra = f" ({res['transferred']} unread msg(s) transferred)" if res["transferred"] else ""
+    bnote = f" | brief: {res['brief_path']}" if res["brief_path"] else ""
+    print(f"handed off @{res['from_agent']} -> @{res['to_agent']}{extra}{bnote}")
+    if res["to_me"]:
+        print(res["context"])       # this agent takes over: nothing else brings it the work and the messages
     return 0
 
 
@@ -206,12 +229,17 @@ def main(argv):
         return 0
     if cmd == "send":
         return cmd_send(args)
+    if cmd == "handoff":
+        return cmd_handoff(args)
     if cmd == "inbox":
         return cmd_inbox(args)
     if cmd == "log":
         return cmd_log(args)
     if cmd == "peek":
         return cmd_peek(args)
+    if cmd == "enter" and len(args) == 1:
+        collab.press_enter(args[0])
+        return 0
     if cmd == "install":
         for line in collab.install(dry="--dry-run" in args):
             print(line)

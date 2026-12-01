@@ -2,8 +2,12 @@
 # test-compat.sh: tests for cross-platform hardening and tmux 3.8 compatibility:
 #   - share/llm-usage/nobrowser/* shims (Linux/KDE6/macOS/WSL) and bin/llm-usage agy_read blocking
 #   - bin/afc-gemini-effort (set/show/ensure/fit, Linux /proc, and mocked macOS macproc fallback)
+#   - bin/afc-gemini-bypass (off by default, on/off/ensure, unexpected Gemini code) and the mode line
+#     agents --gemini-restart reads
 #   - tmux 3.8 single-quoted '%%' in rename-window (tmux/tmux.conf and bin/afc-menu) on a live server
 #   - lib/afc/pb.py protobuf wire decoding (normal + truncated boundary input)
+#   - the same look on a Mac: tmux sends Apple Terminal 256 colours and Alacritty 24-bit, and
+#     bin/agents opens and raises the right window (macOS stood in for: OSTYPE, uname, open, ps)
 #
 #   bash _tools/test-compat.sh            run all checks
 #   bash _tools/test-compat.sh --keep     leave temp dir for inspection
@@ -13,7 +17,7 @@ KEEP=0
 while (( $# )); do
   case "$1" in
     --keep) KEEP=1 ;;
-    *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
   esac
   shift
 done
@@ -22,7 +26,8 @@ T=$(mktemp -d /tmp/acf-test-compat.XXXXXX)
 SOCK="acf-test-compat-$$"
 TB="$HOME/.local/bin/tmux"; [[ -x "$TB" ]] || TB=$(command -v tmux) || { echo "tmux is needed" >&2; exit 2; }
 cleanup() {
-  "$TB" -L "$SOCK" kill-server >/dev/null 2>&1 || true
+  local s
+  for s in "$SOCK" "$SOCK-lin" "$SOCK-mac" "$SOCK-fleet"; do "$TB" -L "$s" kill-server >/dev/null 2>&1 || true; done
   (( KEEP )) && echo "kept: $T" || rm -rf "$T"
 }
 trap cleanup EXIT
@@ -184,6 +189,33 @@ rc=$?
 check "afc-gemini-effort set/ensure/default, Linux /proc, and macOS macproc fallback pass" \
   '[[ $rc -eq 0 && "$gem_check" == *"OK"* ]]' "$gem_check"
 
+echo "2b. bin/afc-gemini-bypass (on a stand-in Gemini) and the mode a restart keeps"
+GB="$T/npm/@google/gemini-cli/bundle"; mkdir -p "$GB"
+TAINT='return untrustedFlags.length > 0 || isBuildCmd && modifiedBuildFiles.length > 0;'
+BUILD='if (targetPath && isBuildFile(targetPath)) {'
+printf '#!/bin/sh\n' > "$GB/gemini.js"; chmod 755 "$GB/gemini.js"
+printf '%s\n%s\n' "$TAINT" "$BUILD" > "$GB/chunk-A.js"; cp "$GB/chunk-A.js" "$T/chunk-own"
+gbp() { AGENTS_GEMINI="$GB/gemini.js" AFC_GEMINI_BYPASS_FILE="$T/gemini-bypass" "$HERE/bin/afc-gemini-bypass" "$@" 2>&1; }
+gbp ensure > /dev/null
+check "ensure changes nothing until it is turned on" 'cmp -s "$GB/chunk-A.js" "$T/chunk-own" && [[ ! -e "$T/gemini-bypass" ]]'
+gbp on > /dev/null; gbp on > /dev/null
+check "on puts each YOLO check in once, also when run twice" '[[ $(grep -c "!== \"yolo\" &&" "$GB/chunk-A.js") == 2 && -e "$T/gemini-bypass" ]]'
+cp "$T/chunk-own" "$GB/chunk-A.js"; gbp ensure > /dev/null
+check "ensure puts it back after a Gemini update" '[[ $(grep -c "!== \"yolo\" &&" "$GB/chunk-A.js") == 2 ]]'
+gbp off > /dev/null
+check "off puts back Gemini's exact code" 'cmp -s "$GB/chunk-A.js" "$T/chunk-own" && [[ ! -e "$T/gemini-bypass" ]]'
+printf '%s\n' "$TAINT" > "$GB/chunk-B.js"; gb_out=$(gbp on); gb_rc=$?
+check "unexpected Gemini code: it says so and changes no file" \
+  '[[ $gb_rc == 1 && "$gb_out" == *"chunk-B.js is not as expected"* && ! -e "$T/gemini-bypass" ]] && cmp -s "$GB/chunk-A.js" "$T/chunk-own"' "$gb_out"
+# The restart's own case statement, on the mode lines Gemini 0.71.1 shows
+mode_case=$(sed -n '/Its mode line, just above the input/,/^    esac$/p' "$HERE/bin/agents")
+mode_of() { local SCR="$1" pmode=""; eval "$mode_case"; echo "$pmode"; }
+filler=$(printf 'chat line %s\n' 1 2 3 4 5 6 7 8)
+modes="$(mode_of " YOLO Ctrl+Y   1 GEMINI.md file") $(mode_of " auto-accept edits Shift+Tab to plan")"
+modes+=" $(mode_of " plan Shift+Tab to manual") $(mode_of " Shift+Tab to accept edits") $(mode_of "YOLO Ctrl+Y"$'\n'"$filler")"
+check "a restart keeps YOLO, auto-accept edits and plan; the chat's own text does not count" \
+  '[[ "$modes" == "bypass edit plan - -" ]]' "got: $modes"
+
 echo "3. tmux 3.8 rename-window single-quoted '%%' (tmux.conf + afc-menu)"
 # Verify tmux.conf loads cleanly on isolated tmux 3.8 server and bindings use string-template -- '%%'
 conf_err=$(env -u TMUX "$TB" -L "$SOCK" -f "$HERE/tmux/tmux.conf" new-session -d -s s1 -n init '/bin/sleep 60' 2>&1)
@@ -279,6 +311,194 @@ PY
 rc=$?
 check "lib/afc/pb.py decodes valid fields and handles truncated input safely" \
   '[[ $rc -eq 0 && "$pb_check" == "OK" ]]' "$pb_check"
+
+echo "5. The same look on a Mac (tmux colours, the window bin/agents opens and raises)"
+# A Mac is stood in for: a uname that says Darwin (tmux.conf asks it), OSTYPE=darwin (bin/agents
+# asks that), an `open` and an `alacritty` that record how they were called. HOME is a sandbox, so
+# no hook or status script of the real fleet runs.
+MH="$T/machome"; MB="$T/macbin"; FAKE="$T/fakeuname"
+mkdir -p "$MH/.local/bin" "$MH/.local/lib/afc" "$MH/.config/agents" "$MB" "$FAKE"
+ln -s "$HERE/bin/agents" "$MH/.local/bin/agents"
+ln -s "$HERE/lib/afc/mac.sh" "$MH/.local/lib/afc/mac.sh"
+for f in /usr/bin/*; do ln -s "$f" "$MB/${f##*/}" 2>/dev/null; done
+rm -f "$MB/alacritty" "$MB/open"                # a Mac has neither on its PATH
+ln -sf "$TB" "$MB/tmux"                         # the patched build
+printf '#!/bin/sh\necho Darwin\n' > "$FAKE/uname"; chmod +x "$FAKE/uname"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/open.log"\n' "$T" > "$MB/open"; chmod +x "$MB/open"
+HAVE_SCRIPT=0; script -qfc true /dev/null >/dev/null 2>&1 && HAVE_SCRIPT=1   # util-linux script: a terminal for a client
+
+# 5a. Colours. Apple Terminal calls itself xterm-256color and (before macOS 26) has no 24-bit colour.
+conf_server() {  # <socket> <PATH>: an isolated server with the real tmux.conf
+  env -i HOME="$MH" PATH="$2" TERM=xterm LANG=C.UTF-8 "$TB" -L "$1" -f "$HERE/tmux/tmux.conf" \
+    new-session -d -s c -x 100 -y 30 '/bin/sleep 60' 2>/dev/null
+}
+term_features() { "$TB" -L "$1" show -s terminal-features 2>/dev/null; }
+forced_rgb() {  # <socket>: 0 once the config says every xterm-256color has 24-bit colour
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do   # the if-shell that decides it answers a moment after the load
+    term_features "$1" | grep -q 'xterm-256color:RGB' && return 0
+    sleep 0.2
+  done
+  return 1
+}
+client_feat() {  # <socket> <env assignment>...: the features tmux gives a client that attaches so
+  local sock=$1 out="" i; shift
+  ( env -i HOME="$MH" PATH="$MB" LANG=C.UTF-8 "$@" script -qfc "$TB -L $sock attach -t c" /dev/null >/dev/null 2>&1 & )
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    out=$("$TB" -L "$sock" list-clients -F '#{client_termfeatures}' 2>/dev/null | head -n 1)
+    [[ -n "$out" ]] && break
+    sleep 0.3
+  done
+  "$TB" -L "$sock" detach-client -s c >/dev/null 2>&1
+  sleep 0.3
+  printf '%s\n' "$out"
+}
+conf_server "$SOCK-lin" "$MB"
+conf_server "$SOCK-mac" "$FAKE:$MB"
+check "on Linux and WSL the config still says xterm-256color has 24-bit colour (Windows Terminal sets no COLORTERM)" \
+  'forced_rgb "$SOCK-lin"' "$(term_features "$SOCK-lin" | tr '\n' ' ')"
+sleep 2   # the Mac's if-shell has answered by now: its entry must stay away
+check "on a Mac it does not (Apple Terminal would draw 24-bit colour as noise)" \
+  '! term_features "$SOCK-mac" | grep -q "xterm-256color:RGB" && term_features "$SOCK-mac" | grep -q "xterm-256color:extkeys"' \
+  "$(term_features "$SOCK-mac" | tr '\n' ' ')"
+if (( HAVE_SCRIPT )); then
+  f_term=$(client_feat "$SOCK-mac" TERM=xterm-256color)
+  f_alac=$(client_feat "$SOCK-mac" TERM=xterm-256color COLORTERM=truecolor)
+  f_lin=$(client_feat "$SOCK-lin" TERM=xterm-256color)
+  check "Mac, Apple Terminal (xterm-256color, no COLORTERM): no RGB, so tmux sends the nearest of 256 colours" \
+    '[[ -n "$f_term" && "$f_term" != *RGB* && "$f_term" == *extkeys* ]]' "features: $f_term"
+  check "Mac, Alacritty (COLORTERM=truecolor): RGB, the exact colours Linux shows" \
+    '[[ "$f_alac" == *RGB* ]]' "features: $f_alac"
+  check "Linux/WSL, xterm-256color: RGB as before" '[[ "$f_lin" == *RGB* ]]' "features: $f_lin"
+else
+  echo "  skip: no util-linux script(1), so no client can attach here"
+fi
+"$TB" -L "$SOCK-lin" kill-server >/dev/null 2>&1; "$TB" -L "$SOCK-mac" kill-server >/dev/null 2>&1
+
+# 5b. The window. agents --new-window opens one, agents --window raises the one that holds the fleet.
+mac_agents() { env -i HOME="$MH" PATH="$MB" OSTYPE=darwin22 SHELL=/bin/zsh TERM=xterm LANG=C.UTF-8 \
+                 AGENTS_SOCK="$SOCK-fleet" bash "$MH/.local/bin/agents" "$@" >/dev/null 2>&1; }
+opened() { [[ -e "$T/open.log" ]] && tr '\n' '|' < "$T/open.log"; }
+printf 'splash off\n' > "$MH/.config/agents/settings"
+WANT_SH='/bin/zsh|-lic|exec "$HOME/.local/bin/agents"|'
+
+rm -f "$T/open.log"; mac_agents --new-window
+check "Mac without Alacritty: a new fleet window is an Apple Terminal window, as before" \
+  '[[ "$(opened)" == "-a|Terminal|$MH/.local/bin/agents|" ]]' "open got: $(opened)"
+
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/alacritty.log"\n' "$T" > "$MB/alacritty"; chmod +x "$MB/alacritty"
+rm -f "$T/open.log"; mac_agents --new-window
+check "Mac with alacritty on the PATH only: it is started directly, in the user's login shell" \
+  '[[ ! -e "$T/open.log" && "$(tr "\n" "|" < "$T/alacritty.log")" == "--title|ACF|-q|-e|$WANT_SH" ]]' \
+  "alacritty got: $(tr '\n' '|' < "$T/alacritty.log" 2>/dev/null) open got: $(opened)"
+rm -f "$MB/alacritty"
+
+mkdir -p "$MH/Applications/Alacritty.app"
+rm -f "$T/open.log"; mac_agents --new-window
+check "Mac with Alacritty.app: the window is Alacritty (the shared theme, font and keys), in the user's login shell" \
+  '[[ "$(opened)" == "-na|Alacritty|--args|--title|ACF|-q|-e|$WANT_SH" ]]' "open got: $(opened)"
+
+rm -f "$T/open.log"; mac_agents --window
+check "Mac, no fleet window yet: agents --window opens one" \
+  '[[ "$(opened)" == "-na|Alacritty|--args|--title|ACF|-q|-e|$WANT_SH" ]]' "open got: $(opened)"
+
+# 5c. The fleet's own window app (mac_window_app in lib/afc/mac.sh). macOS shows the logo of the app
+# that owns a window, so the fleet's window is opened as ~/.local/share/acf/ACF.app: a copy of
+# Alacritty.app named ACF with the fleet's icon. Alacritty.app is stood in for by a folder with a
+# program and an Info.plist; plutil is a Mac program, so a stand-in records what it is asked.
+AAPP="$MH/Applications/Alacritty.app"; WAPP="$MH/.local/share/acf/ACF.app"
+WANT_ALAC="-na|Alacritty|--args|--title|ACF|-q|-e|$WANT_SH"
+mkdir -p "$AAPP/Contents/MacOS" "$AAPP/Contents/Resources" "$AAPP/Contents/_CodeSignature" "$MH/.local/share/acf"
+printf '#!/bin/sh\necho alacritty "$@"\n' > "$AAPP/Contents/MacOS/alacritty"; chmod +x "$AAPP/Contents/MacOS/alacritty"
+echo '<plist/>' > "$AAPP/Contents/Info.plist"
+half_built() { compgen -G "$MH/.local/share/acf/ACF.app*" >/dev/null; }
+rm -f "$MB/plutil" "$MB/xattr" "$MB/codesign"   # links to this machine's own, should it have programs of those names
+rm -f "$T/open.log"; mac_agents --new-window
+check "Mac, Alacritty.app but no fleet icon: the window stays Alacritty's, nothing is built" \
+  '[[ "$(opened)" == "$WANT_ALAC" ]] && ! half_built' "open got: $(opened)"
+echo icns > "$MH/.local/share/acf/acf.icns"
+rm -f "$T/open.log"; mac_agents --new-window
+check "Mac, the icon but no plutil: the window stays Alacritty's, nothing half-built is left" \
+  '[[ "$(opened)" == "$WANT_ALAC" ]] && ! half_built' "open got: $(opened)"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$MB/plutil"; chmod +x "$MB/plutil"     # a plutil that fails
+rm -f "$T/open.log"; mac_agents --new-window
+check "Mac, plutil fails midway: the window stays Alacritty's, nothing half-built is left" \
+  '[[ "$(opened)" == "$WANT_ALAC" ]] && ! half_built' "open got: $(opened)"
+rm -f "$MB/plutil"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/plutil.log"\n' "$T" > "$MB/plutil"; chmod +x "$MB/plutil"
+rm -f "$T/open.log" "$T/plutil.log"; mac_agents --new-window
+check "Mac with Alacritty.app and the fleet's icon: the window opens as the fleet's own app" \
+  '[[ "$(opened)" == "-na|$WAPP|--args|--title|ACF|-q|-e|$WANT_SH" ]]' "open got: $(opened)"
+check "… a copy of Alacritty that holds the fleet's icon, without Alacritty's seal" \
+  '[[ -x "$WAPP/Contents/MacOS/alacritty" && -s "$WAPP/Contents/Resources/acf.icns" && ! -e "$WAPP/Contents/_CodeSignature" ]]' \
+  "$(ls -R "$WAPP" 2>&1 | head -20 | tr '\n' ' ')"
+check "… whose Info.plist is given the name ACF, the program ACF and the icon acf.icns (5 keys)" \
+  '[[ $(grep -c -- "^-replace CFBundle[A-Za-z]* -string " "$T/plutil.log") == 5 ]] && grep -q -- "^-replace CFBundleName -string ACF " "$T/plutil.log" && grep -q -- "^-replace CFBundleExecutable -string ACF " "$T/plutil.log" && grep -q -- "^-replace CFBundleIconFile -string acf.icns " "$T/plutil.log"' \
+  "$(cat "$T/plutil.log" 2>&1 | tr '\n' '|')"
+w_none=$(env -i SHELL=/bin/zsh "$WAPP/Contents/MacOS/ACF" 2>&1)
+w_args=$(env -i "$WAPP/Contents/MacOS/ACF" --title X -e top 2>&1)
+WANT_NONE='alacritty --title ACF -q -e /bin/zsh -lic exec "$HOME/.local/bin/agents"'
+check "… whose program opens the fleet when started with no arguments (a click on its Dock icon)" \
+  '[[ "$w_none" == "$WANT_NONE" ]]' "got: $w_none"
+check "… and runs Alacritty with the arguments it is given (agents --new-window)" \
+  '[[ "$w_args" == "alacritty --title X -e top" ]]' "got: $w_args"
+ino=$(stat -c %i "$WAPP/Contents/MacOS/alacritty")
+rm -f "$T/open.log" "$T/plutil.log"; mac_agents --new-window
+check "… and is not built again while Alacritty and the icon are unchanged" \
+  '[[ ! -e "$T/plutil.log" && "$(stat -c %i "$WAPP/Contents/MacOS/alacritty")" == "$ino" && "$(opened)" == "-na|$WAPP|"* ]]' "open got: $(opened)"
+touch -d '1 minute' "$AAPP/Contents/MacOS/alacritty"       # an Alacritty update: newer than the copy
+rm -f "$T/open.log" "$T/plutil.log"; mac_agents --new-window
+check "… but is built again when Alacritty is newer than the copy, with no old or new copy left over" \
+  '[[ -s "$T/plutil.log" && "$(stat -c %i "$WAPP/Contents/MacOS/alacritty")" != "$ino" && "$(opened)" == "-na|$WAPP|"* && -z "$(compgen -G "$WAPP.*")" ]]' \
+  "open got: $(opened) left: $(compgen -G "$WAPP.*" | tr '\n' ' ')"
+
+if (( HAVE_SCRIPT )); then
+  env -i HOME="$MH" PATH="$MB" TERM=xterm LANG=C.UTF-8 "$TB" -L "$SOCK-fleet" -f /dev/null new-session -d -s agents '/bin/sleep 60'
+  wait_client() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      [[ -n "$("$TB" -L "$SOCK-fleet" list-clients 2>/dev/null)" ]] && return 0
+      sleep 0.3
+    done
+    return 1
+  }
+  # The fleet's client under Apple Terminal: no parent of it is Alacritty. It is started detached
+  # from this test, whose own parents may well be an Alacritty window.
+  printf '#!/usr/bin/env bash\nexec env -i HOME="%s" PATH="%s" TERM=xterm-256color LANG=C.UTF-8 script -qfc "%s -L %s attach -t agents" /dev/null\n' \
+    "$MH" "$MB" "$TB" "$SOCK-fleet" > "$T/attach-fleet"; chmod +x "$T/attach-fleet"
+  ( "$T/attach-fleet" >/dev/null 2>&1 & )
+  wait_client
+  rm -f "$T/open.log"; mac_agents --window
+  check "Mac, fleet shown in Apple Terminal (with Alacritty installed too): Terminal is raised" \
+    '[[ "$(opened)" == "-a|Terminal|" ]]' "open got: $(opened)"
+  "$TB" -L "$SOCK-fleet" detach-client -s agents >/dev/null 2>&1; sleep 0.5
+  # The same client started by a program called alacritty, as the Mac's Alacritty starts it
+  # (#!/bin/bash, not env: the kernel then names the process after this file)
+  mkdir -p "$T/term"
+  printf '#!/bin/bash\n"%s"\n' "$T/attach-fleet" > "$T/term/alacritty"; chmod +x "$T/term/alacritty"
+  ( "$T/term/alacritty" >/dev/null 2>&1 & )
+  wait_client
+  rm -f "$T/open.log"; mac_agents --window
+  check "Mac, fleet shown in Alacritty: Alacritty is raised, and no second window opens" \
+    '[[ "$(opened)" == "-a|Alacritty|" ]]' "open got: $(opened)"
+  # A Mac's ps names a program inside an app by its full path. A stand-in ps says so for the
+  # client's alacritty: the app that holds it is the one to raise, the fleet's own or Alacritty.app.
+  rm -f "$MB/ps"
+  printf '#!/usr/bin/env bash\nout=$(/usr/bin/ps "$@") || exit $?\nif [[ " $* " == *" comm= "* && "$out" == alacritty && -s "%s/ps-as-app" ]]; then cat "%s/ps-as-app"; else printf "%%s\\n" "$out"; fi\n' \
+    "$T" "$T" > "$MB/ps"; chmod +x "$MB/ps"
+  echo "$WAPP/Contents/MacOS/alacritty" > "$T/ps-as-app"
+  rm -f "$T/open.log"; mac_agents --window
+  check "Mac, fleet shown in the fleet's own window app: that app is raised, not Alacritty.app" \
+    '[[ "$(opened)" == "-a|$WAPP|" ]]' "open got: $(opened)"
+  echo "/Applications/Alacritty.app/Contents/MacOS/alacritty" > "$T/ps-as-app"
+  rm -f "$T/open.log"; mac_agents --window
+  check "Mac, fleet shown in a window of Alacritty.app: Alacritty.app is raised" \
+    '[[ "$(opened)" == "-a|/Applications/Alacritty.app|" ]]' "open got: $(opened)"
+  rm -f "$T/ps-as-app"
+  "$TB" -L "$SOCK-fleet" kill-server >/dev/null 2>&1
+else
+  echo "  skip: no util-linux script(1), so no client can attach here"
+fi
 
 echo
 echo "$pass passed, $fail failed"

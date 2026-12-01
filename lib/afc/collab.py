@@ -33,10 +33,32 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9]{1,11}$")
 MENTION_RE = re.compile(r"(?<![\w.@/])@([A-Za-z][A-Za-z0-9]{1,11})\b")
 DIRECT_RE = re.compile(r"^\s*((?:@[A-Za-z][A-Za-z0-9]{1,11}\b[,:]?\s+)+)(.+)$", re.S)
 FROM_RE = re.compile(r"^\s*\[collab(?:\s+#\d+)?\s+from\s+@([a-z][a-z0-9]{1,11})\]", re.I)
-CMD_RE = re.compile(r"^\s*/?collab(?:\s+(on|start|stop|off|end|status))?\s*$", re.I)
+FROM_ANY_RE = re.compile(r"\[collab(?:\s+#\d+)?\s+from\s+@[a-z][a-z0-9]{1,11}\]", re.I)
+# Without the slash, takeover and handoff take agent names only: "collab handoff isn't working" is a
+# prompt for the model, not a command. A note after the names needs /collab.
+CMD_RE = re.compile(
+    r"^\s*(?P<slash>/)?collab(?:\s+(?:(?P<mode>on|start|stop|off|end|status)|"
+    r"(?P<pass>takeover|handoff)(?:\s+(?P<rest>(?(slash)[\s\S]+?|@[a-z][a-z0-9]{1,11}(?:\s+@[a-z][a-z0-9]{1,11})?)))?))?\s*$",
+    re.I,
+)
 # Copilot runs /collab as a skill: the hook sees the skill text, with the typed words on an ARGUMENTS line
-SKILL_RE = re.compile(r'\AThe user explicitly invoked the "/collab" skill\b.*?^ARGUMENTS:[ \t]*(\S*)[ \t]*$', re.S | re.M)
-ACTIONS = ("on", "start", "stop", "off", "end", "status")
+SKILL_RE = re.compile(r'\AThe user explicitly invoked the "/collab" skill\b.*?^ARGUMENTS:[ \t]*(.*?)[ \t]*$', re.S | re.M)
+ACTIONS = ("on", "start", "stop", "off", "end", "status", "takeover", "handoff")
+# A tool's own "out of credits" notice. Agents also write about limits, so a notice counts only at the
+# start of a line, and wording that programs print too only behind a tool's error sign or "API Error".
+_LIMIT_NOTICE = (r"You['’]ve hit your (?!fast )(?:[\w'’.-]+ ){0,3}limit\b|(?:Claude (?:AI )?)?Usage limit reached|"
+                 r"(?:You['’]re )?out of extra usage|/usage-credits to continue|External quota exhaustion|"
+                 r"Individual quota reached|You have reached your [^\n]{0,40} limit")
+_LIMIT_ERROR = r"Quota exceeded|quota reached|rate limit exceeded|Resource has been exhausted|insufficient_quota"
+RATE_LIMIT_RE = re.compile(
+    rf"^[\s│⎿●■⚠✕✖✗ℹ\ufe0f]*(?:Error:\s*)?(?P<notice>{_LIMIT_NOTICE})|"
+    rf"^[\s│⎿●]*(?:[■⚠✕✖✗]\ufe0f?\s*|(?=\[?API Error\b))(?:\[?(?:API )?Error\b[^\n]{{0,80}}?)?(?P<error>{_LIMIT_ERROR})",
+    re.I | re.M,
+)
+LIMIT_FOOTER_RE = re.compile(_LIMIT_NOTICE, re.I)   # below the input box only the tool itself writes
+LIMIT_ROWS = 10         # a limit notice is among the last rows above the input box; higher up it is old
+BOX_ROWS = 15           # an input box closes within this many rows
+STATUS_ROWS = 6         # at most this many rows stand below Codex's and Gemini's input box
 MAX_SENDS = 40          # messages per collab session in one tab
 MSG_MAX = 1500          # characters per message
 WAKE_INLINE_MAX = 160   # <= this: inline text on idle wake; > this: compact #id pointer + full body from SQLite
@@ -48,21 +70,25 @@ TOOL_WORDS = (("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini"), ("
               ("antigravity", "Antigravity"), ("copilot", "Copilot"), ("opencode", "OpenCode"))
 SEP = "\t"
 FIELDS = ("pane", "agent", "window", "project", "collab", "count", "pid", "path", "busy", "session", "index",
-          "in_mode", "active", "pane_active", "doctrine", "mental_model")
+          "in_mode", "active", "pane_active", "doctrine", "mental_model", "state", "bgshell")
 FMT = SEP.join(("#{pane_id}", "#{@agent}", "#{window_id}", "#{@project}", "#{@collab}", "#{@collab_n}",
                 "#{pane_pid}", "#{pane_current_path}", "#{@busy}", "#{session_name}", "#{window_index}",
                 "#{pane_in_mode}", "#{&&:#{pane_active},#{window_active}}", "#{pane_active}",
-                "#{@doctrine}", "#{@mental_model}"))
+                "#{@doctrine}", "#{@mental_model}", "#{@state}", "#{@bgshell}"))
 
 
 class CollabError(Exception):
     """A refusal or failure with a message meant for the user or the agent."""
 
 
+class OutOfCredits(CollabError):
+    """Every agent a message was for is out of credits."""
+
+
 # ---- tmux ---------------------------------------------------------------------------------------
 def tmux_base():
-    """The fleet's tmux server: the one this process runs in ($TMUX), else the agents socket."""
-    sock = (os.environ.get("TMUX") or "").split(",")[0]
+    """The fleet's tmux server: the one this process runs in ($TMUX) while it lives, else the agents socket."""
+    sock = afc_state.env_tmux_sock()
     if sock:
         return [afc_state.find_tmux_bin(), "-S", sock]
     return afc_state.tmux_cmd()
@@ -161,6 +187,31 @@ def agent_tool(pane_pid):
         if depth < 4:
             todo += [(k, depth + 1) for k in _children(pid)]
     return "agent"
+
+
+def pane_argv(pane_pid):
+    """The command line of a pane's own process as a list of words ([] when it cannot be read)."""
+    try:
+        if _MAC:
+            argv, _ = _macproc().argv_env(int(pane_pid))
+            return [str(a) for a in argv][:64]
+        with open(f"/proc/{int(pane_pid)}/cmdline", "rb") as f:
+            return [a.decode("utf-8", "replace") for a in f.read(8192).split(b"\0") if a][:64]
+    except (OSError, ValueError, ImportError):
+        return []
+
+
+def asleep_spec(pane_pid):
+    """(tool, account, chat, mode) when the pane's own process is the fleet's sleeper, else None.
+
+    `agents --sleep` respawns an idle pane as `agents --pane asleep 0 <tool> <account> <chat> <mode>`.
+    That command line is the proof that a pane is asleep: a pane option alone could be stale.
+    """
+    argv = pane_argv(pane_pid)
+    for i in range(len(argv) - 6):
+        if argv[i] == "--pane" and argv[i + 1] == "asleep":
+            return tuple(argv[i + 3:i + 7])
+    return None
 
 
 # ---- names ---------------------------------------------------------------------------------------
@@ -285,13 +336,14 @@ def check_peer(me, hit, name):
 
 
 def recheck(me, p):
-    """Read the target pane again right before delivering: still alive, same name, same project, current busy state."""
+    """Read the target pane again right before delivering: still alive, same name, same project, current busy/state."""
     out = tmx("display-message", "-p", "-t", p["pane"], SEP.join(("#{pane_id}", "#{@agent}", "#{window_id}",
-              "#{@project}", "#{pane_current_path}", "#{pane_in_mode}", "#{@busy}")))
+              "#{@project}", "#{pane_current_path}", "#{pane_in_mode}", "#{@busy}", "#{@state}", "#{@bgshell}")))
     parts = (out or "").rstrip("\n").split(SEP)
-    if len(parts) != 7 or parts[0] != p["pane"]:
+    if len(parts) != 9 or parts[0] != p["pane"]:
         raise CollabError(f"@{p['agent']} has closed (pane {p['pane']})")
-    now = dict(p, agent=parts[1], window=parts[2], project=parts[3], path=parts[4], in_mode=parts[5], busy=parts[6])
+    now = dict(p, agent=parts[1], window=parts[2], project=parts[3], path=parts[4],
+               in_mode=parts[5], busy=parts[6], state=parts[7], bgshell=parts[8])
     if now["agent"] != p["agent"]:
         raise CollabError(f"pane {p['pane']} is now @{now['agent'] or '?'}, not @{p['agent']}; nothing sent")
     if not same_project(me, now):
@@ -706,15 +758,415 @@ def _flat(text):
     return text
 
 
-def _type_into(pane, payload):
+PROMPT_LINE_RE = re.compile(r"^\s*([❯›])[ \t\u00a0]*(.*)$")
+BOX_PROMPT_RE = re.compile(r"^\s*>[ \t\u00a0]*(.*)$")
+RULE_LINE_RE = re.compile(r"^\s*(?:[─━═-]{10,}|▄{10,}|▀{10,})")
+# Gemini's box stands between ▄▄▄ and ▀▀▀. Its mark is > or, in YOLO mode, *, which is also a bullet.
+GEMINI_PROMPT_RE = re.compile(r"^\s*[>*][ \t\u00a0]*(.*)$")
+GEMINI_TOP_RE = re.compile(r"^\s*▄{10,}")
+GEMINI_END_RE = re.compile(r"^\s*▀{10,}")
+OUTPUT_ROW_RE = re.compile(r"^\s*[●•⏺○▸⎿✦✻✓✔✕✖✗■⚠ℹ]")     # an agent's output, never a draft or a status line
+NEWS_RE = re.compile(r"^\s*[●•⏺✦]", re.M)                    # the agent speaks or works again
+MODAL_RE = re.compile(
+    r"(?:Do you want to proceed\?|Allow once|Allow always|Press Enter to confirm|"
+    r"Enter to confirm|Enter to select|↑/↓ to select|Esc to cancel\b.*\bEnter to)",
+    re.I,
+)
+PLACEHOLDER_RE = re.compile(
+    r"^(?:Ask Codex\b.*|Type your message.*|Send a message.*|"
+    r'Try ".*|What can I help.*|/help.*|Press up to edit queued.*)$',
+    re.I,
+)
+FOOTER_RE = re.compile(
+    r"^\s*(?:⏵⏵|bypass permissions|\?\s+for\s+shortcuts|esc\s+to\s+interrupt|"
+    r"tab\s+to\s+queue|←\s+for\s+agents|"
+    r"GPT-|Claude\b|Gemini\b|Usage\s+limit|Continuing\s+automatically|"
+    r"\d+%\s+(?:context|left)|Ctrl\+|Shift\+)",
+    re.I,
+)
+WAITING_BG_RE = re.compile(r"Waiting for \d+ background agent", re.I)
+CLEAR_PASSES_MAX = 2
+CLEAR_ROUNDS_MAX = 14
+SUBMIT_RETRIES_MAX = 2
+DRAFT_RESTORE_MAX = 160
+
+
+# One escape sequence of a `capture-pane -e` screen: a colour/attribute change (group 1 holds its
+# parameters), any other CSI sequence, or an OSC string such as a hyperlink.
+_TOKEN_RE = re.compile(r"\x1b\[([0-9;:]*)m|\x1b\[[0-9;:?]*[@-ln-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+def _dim_after(params, dim):
+    """The dim flag after one attribute change (ESC [ params m). Colour arguments are not flags."""
+    codes = params.split(";") if params else ["0"]
+    i = 0
+    while i < len(codes):
+        c = codes[i]
+        if c in ("", "0", "22"):
+            dim = False
+        elif c == "2":
+            dim = True
+        elif c in ("38", "48", "58"):     # 38;5;n or 38;2;r;g;b: skip the colour's own numbers
+            i += 4 if codes[i + 1:i + 2] == ["2"] else 2
+        i += 1
+    return dim
+
+
+def split_dim(raw):
+    """(plain, nodim) of a `capture-pane -e` screen: all its text, and its text that is not dim.
+
+    Both have the same lines. Claude draws its prompt suggestion dim in the input box; typed text
+    is never dim. Text that is in `plain` but not in `nodim` was therefore not typed by anyone.
+    """
+    plain, nodim, dim, pos = [], [], False, 0
+    for m in _TOKEN_RE.finditer(raw):
+        text = raw[pos:m.start()]
+        plain.append(text)
+        nodim.append(re.sub(r"[^\n]", "", text) if dim else text)
+        pos = m.end()
+        if m.group(1) is not None:
+            dim = _dim_after(m.group(1), dim)
+    text = raw[pos:]
+    plain.append(text)
+    nodim.append(re.sub(r"[^\n]", "", text) if dim else text)
+    return "".join(plain), "".join(nodim)
+
+
+def typed_screen(raw):
+    """A `capture-pane -e` screen as plain text, with what nobody typed taken out of the input line.
+
+    The line with the prompt mark keeps only its text that is not dim: Claude's prompt suggestion
+    (dim) is no draft, and must not be cleared, restored or submitted as one. Every other line is
+    kept whole, dim or not, so banners, footers and confirmation prompts read as before.
+    """
+    plain, nodim = split_dim(raw)
+    lines = []
+    for whole, typed in zip(plain.split("\n"), nodim.split("\n")):
+        is_input = PROMPT_LINE_RE.match(whole) or BOX_PROMPT_RE.match(whole)
+        lines.append(typed if is_input else whole)
+    return "\n".join(lines)
+
+
+def _pane_tail(pane_id, lines=30):
+    """Read the bottom `lines` of a pane for prompt/modal/draft detection (see typed_screen)."""
+    out = tmx("capture-pane", "-p", "-e", "-J", "-t", pane_id, "-S", f"-{lines}")
+    return typed_screen(out or "")
+
+
+def _gemini_prompt(rows, i):
+    """The match when rows[i] is the first row in one of Gemini's ▄▄▄ ... ▀▀▀ frames, else None."""
+    if i < 1 or not GEMINI_TOP_RE.match(rows[i - 1]):
+        return None
+    return GEMINI_PROMPT_RE.match(rows[i]) if any(GEMINI_END_RE.match(r) for r in rows[i + 1:i + BOX_ROWS]) else None
+
+
+def _prompt_match(rows, i):
+    """The match (its last group is the text) when rows[i] is a prompt line, else None."""
+    m = PROMPT_LINE_RE.match(rows[i]) or _gemini_prompt(rows, i)
+    if m:
+        return m
+    # Match '>' only when framed by TUI box rules (Antigravity / Gemini), never markdown quotes.
+    m = BOX_PROMPT_RE.match(rows[i])
+    near = rows[max(0, i - 2):i] + rows[i + 1:i + BOX_ROWS]
+    return m if m and any(RULE_LINE_RE.match(r) for r in near) else None
+
+
+def _inspect_prompt_box(screen):
+    """Return (has_live_prompt, has_modal, unsent_draft, box_lines) from a pane's bottom screen."""
+    raw = [r.rstrip() for r in (screen or "").splitlines()]
+    while raw and not raw[-1].strip():
+        raw.pop()
+    tail = raw[-28:]
+    nonempty = [r for r in tail if r.strip()]
+    tail_text = "\n".join(nonempty[-18:])
+    has_modal = bool(MODAL_RE.search(tail_text))
+    has_prompt = bool(WAITING_BG_RE.search(tail_text))
+    draft = ""
+    box_lines = 0
+    for i in range(len(tail) - 1, -1, -1):
+        line = tail[i]
+        if not line.strip():
+            continue
+        m = _prompt_match(tail, i)
+        if not m:
+            continue
+        has_prompt = True
+        first = m.group(m.lastindex or 1).replace("\u00a0", " ").strip()
+        close_j = None
+        for j in range(i + 1, min(len(tail), i + 16)):
+            if RULE_LINE_RE.match(tail[j]):
+                close_j = j
+                break
+        if close_j is not None:
+            inner = [ln.replace("\u00a0", " ").strip() for ln in tail[i + 1 : close_j] if ln.strip()]
+            box_lines = max(1, close_j - i)
+        else:
+            inner = []
+            if first and not PLACEHOLDER_RE.match(first):
+                for j in range(i + 1, min(len(tail), i + 12)):
+                    nxt = tail[j]
+                    if not nxt.strip() or RULE_LINE_RE.match(nxt) or FOOTER_RE.match(nxt):
+                        break
+                    inner.append(nxt.replace("\u00a0", " ").strip())
+            box_lines = 1 + len(inner)
+        if first and PLACEHOLDER_RE.match(first) and not inner:
+            draft = ""
+        else:
+            parts = ([first] if first and not PLACEHOLDER_RE.match(first) else []) + inner
+            draft = "\n".join(parts)
+        break
+    return has_prompt, has_modal, draft, box_lines
+
+
+def _inspect_prompt(screen):
+    """Return (has_live_prompt, has_modal, unsent_draft) from the bottom of a pane's screen."""
+    has_prompt, has_modal, draft, _ = _inspect_prompt_box(screen)
+    return has_prompt, has_modal, draft
+
+
+def _is_prompt_row(rows, i):
+    """The text after the prompt mark when rows[i] is a prompt line (sent or being typed), else None."""
+    m = PROMPT_LINE_RE.match(rows[i]) or _gemini_prompt(rows, i)
+    if m:
+        return m.group(m.lastindex).replace("\u00a0", " ").strip()
+    m = BOX_PROMPT_RE.match(rows[i])
+    near = rows[max(0, i - 1):i] + rows[i + 1:i + 2]
+    return m.group(1).strip() if m and any(RULE_LINE_RE.match(r) for r in near) else None
+
+
+def _is_open_box(rows, i):
+    """True when the prompt line rows[i] is the open input box. A sent prompt has output below it.
+
+    rows has no blank rows.
+    """
+    below = rows[i + 1:]
+    end = next((j for j, r in enumerate(below[:BOX_ROWS]) if RULE_LINE_RE.match(r)), None)
+    if end is not None and i and RULE_LINE_RE.match(rows[i - 1]):
+        if _gemini_prompt(rows, i) and len(below) - end - 1 > STATUS_ROWS:
+            return False                            # Gemini frames a sent prompt too
+        return not any(OUTPUT_ROW_RE.match(r) for r in below[:end])
+    # Codex draws no rules: below its box stand only the rest of a draft and the status, all indented
+    return bool(PROMPT_LINE_RE.match(rows[i])) and len(below) < BOX_ROWS + STATUS_ROWS and \
+        all(r.startswith("  ") and not OUTPUT_ROW_RE.match(r) for r in below)
+
+
+def _rate_limit_reason(screen):
+    """The tool's own out-of-credits notice, when it is the latest news on a pane's screen, else ''.
+
+    A notice above a prompt that was sent after it, or above newer output, is old. With no open input
+    box on screen, the last prompt line is a sent prompt and the news stands below it.
+    """
+    rows = [r.rstrip() for r in (screen or "").splitlines() if r.strip()]
+    marks = [i for i in range(len(rows)) if _is_prompt_row(rows, i) is not None]
+    last = marks[-1] if marks else -1
+    is_open = bool(marks) and _is_open_box(rows, last)
+    if is_open:
+        sent = marks[-2] + 1 if len(marks) > 1 else 0
+        news = "\n".join(rows[max(sent, last - LIMIT_ROWS):last])
+    else:
+        news = "\n".join(rows[last + 1:][-LIMIT_ROWS:])
+    hits = list(RATE_LIMIT_RE.finditer(news))
+    if hits and (is_open or not NEWS_RE.search(news[hits[-1].end():])):
+        return (hits[-1].group("notice") or hits[-1].group("error")).strip()
+    if not is_open:
+        return ""
+    m = LIMIT_FOOTER_RE.search("\n".join(r for r in rows[last + 1:] if FOOTER_RE.match(r)))
+    return m.group(0).strip() if m else ""
+
+
+def _no_draft(text):
+    return not text or bool(PLACEHOLDER_RE.match(text))
+
+
+def _empty_codex_box(rows):
+    """True for Codex's empty box: a bare › and, below it, only the status (after a blank row).
+
+    rows keeps its blank rows. A dialog's › stands before a choice, so it is never bare.
+    """
+    marks = [i for i, r in enumerate(rows) if PROMPT_LINE_RE.match(r)]
+    if not marks:
+        return False
+    mark, text = PROMPT_LINE_RE.match(rows[marks[-1]]).groups()
+    below = rows[marks[-1] + 1:]
+    status = [r for r in below if r.strip()]
+    if mark != "›" or not _no_draft(text.replace("\u00a0", " ").strip()) or not 0 < len(status) <= STATUS_ROWS:
+        return False
+    return bool(FOOTER_RE.match(status[0])) or (not below[0].strip() and " · " in status[0])
+
+
+def _empty_input_box(screen):
+    """True when the bottom of the screen is an empty input box: between its two rules, or Codex's.
+
+    No permission dialog looks like that: its mark stands before one of the choices.
+    """
+    raw = [r.rstrip() for r in (screen or "").rstrip().splitlines()]
+    rows = [r for r in raw if r.strip()][-8:]
+    for i in range(len(rows) - 2, 0, -1):
+        text = _is_prompt_row(rows, i)
+        if text is not None:
+            if RULE_LINE_RE.match(rows[i - 1]) and RULE_LINE_RE.match(rows[i + 1]):
+                return _no_draft(text)
+            break
+    return _empty_codex_box(raw)
+
+
+def _can_deliver_now(pane, screen):
+    """True when the pane can safely receive a typed collab prompt right now.
+
+    - Never types onto rate-limited panes (out of credits) or permission modals.
+    - @state "wait" alone can be old: no hook clears it when Esc refuses a permission. An idle pane
+      that shows an empty input box is past its question.
+    - Idle panes (@busy != 1) always deliver immediately.
+    - Busy panes (@busy == 1) STILL deliver immediately when a live agent input prompt is open
+      (e.g. waiting for background agents or mid-turn steering in Claude/Codex/Agy).
+    """
+    if pane.get("state") == "wait" and (pane.get("busy") == "1" or not _empty_input_box(screen)):
+        return False
+    if _rate_limit_reason(screen):
+        return False
+    has_prompt, has_modal, _ = _inspect_prompt(screen)
+    if has_modal:
+        return False
+    if pane.get("busy") != "1":
+        return True
+    return has_prompt
+
+
+def _was_hook_bounced(draft, screen):
+    """True when `draft` matches the last `blocked by hook: ... Original prompt:` banner on screen."""
+    if not draft or not screen or "blocked by hook:" not in screen.lower():
+        return False
+    flat = " ".join(screen[-3000:].split())
+    parts = re.split(r"Original prompt:\s*", flat, flags=re.I)
+    if len(parts) < 2:
+        return False
+    probe = " ".join(draft.split())[:24].lower()
+    return bool(probe) and probe in parts[-1].lower()
+
+
+def _should_restore_draft(draft, screen=""):
+    """Only restore short, single-line plain user drafts (never multi-line, collab, or hook-bounced text)."""
+    if not draft or "\n" in draft or len(draft) > DRAFT_RESTORE_MAX:
+        return False
+    if CONTROL_RE.search(draft) or "[collab" in draft.lower() or FROM_ANY_RE.search(draft):
+        return False
+    if _was_hook_bounced(draft, screen):
+        return False
+    return True
+
+
+def _draft_would_be_lost(draft, screen=""):
+    """True for text of the user's own that _type_into would clear but not put back."""
+    if not draft or _should_restore_draft(draft, screen):
+        return False
+    return not ("[collab" in draft.lower() or _was_hook_bounced(draft, screen))
+
+
+def _stop_hook_will_deliver(pane, screen):
+    """True in the middle of a turn whose end brings the queued messages (the Stop hook).
+
+    Not for an agent that only waits for background work (its Stop hook has already run), nor for
+    Copilot and OpenCode, which have no Stop hook of ours.
+    """
+    if pane.get("busy") != "1" or pane.get("bgshell") or WAITING_BG_RE.search(screen or ""):
+        return False
+    return agent_tool(pane.get("pid", "")) not in ("Copilot", "OpenCode")
+
+
+def _deliver(pane, wake, screen, pointer):
+    """Type `wake` into the pane if that is safe now. False: it stays queued in collab.db.
+
+    pointer: the full text is still unread in collab.db, so typing it in the middle of a turn would
+    hand it over twice (the Stop hook brings it as well).
+    """
+    if not _can_deliver_now(pane, screen) or (pointer and _stop_hook_will_deliver(pane, screen)):
+        return False
+    _, _, draft, box_lines = _inspect_prompt_box(screen)
+    if _draft_would_be_lost(draft, screen):
+        return False                                # sending that draft brings the message (prompt hook)
+    try:
+        _type_into(pane, wake, draft=draft, box_lines=box_lines, screen=screen)
+    except CollabError:
+        return False                                # still queued: the next prompt or Stop hook delivers it
+    return True
+
+
+def _clear_input_box(pane, draft="", box_lines=1):
+    """Clear single- or multi-line TUI drafts without C-c/Escape/Up/Down, then verify the box is empty."""
+    est_lines = max(int(box_lines or 1), (len(draft) + 59) // 60)
+    rounds = max(2, min(est_lines + 2, CLEAR_ROUNDS_MAX))
+    key_sets = (("C-e", "C-u", "C-k", "BSpace"), ("C-k", "DC", "C-e", "C-u", "BSpace"))
+    for attempt in range(CLEAR_PASSES_MAX):
+        keys = key_sets[min(attempt, len(key_sets) - 1)]
+        for _ in range(rounds):
+            if tmx("send-keys", "-t", pane["pane"], *keys) is None:
+                raise CollabError(f"could not clear input in @{pane['agent']} (pane {pane['pane']})")
+            time.sleep(0.02)
+        time.sleep(0.08)
+        _, has_modal, remaining, rem_lines = _inspect_prompt_box(_pane_tail(pane["pane"]))
+        if has_modal:
+            raise CollabError(f"@{pane['agent']} opened a confirmation prompt while clearing draft")
+        if not remaining:
+            return
+        rounds = max(2, min(max(rem_lines, (len(remaining) + 59) // 60) + 2, CLEAR_ROUNDS_MAX))
+    raise CollabError(
+        f"could not clear unsent draft in @{pane['agent']} (pane {pane['pane']}); kept queued in collab.db"
+    )
+
+
+def _payload_still_in_box(payload, draft, screen):
+    """True when `payload` itself is still sitting unsent in an open input box (not sent history or hook bounce)."""
+    if not payload or not draft or _was_hook_bounced(draft, screen):
+        return False
+    rows = [r.rstrip() for r in (screen or "").splitlines() if r.strip()]
+    marks = [i for i in range(len(rows)) if _is_prompt_row(rows, i) is not None]
+    if not marks or not _is_open_box(rows, marks[-1]):
+        return False
+    flat_p = " ".join(payload.split())
+    flat_d = " ".join(draft.split())
+    if not flat_p or not flat_d:
+        return False
+    probe = flat_p[:48]
+    if flat_d.startswith(probe) and (len(flat_p) <= 48 or flat_p[-16:] in flat_d):
+        return True
+    # Codex PasteBurst can still be flushing a prefix of `payload` into the composer.
+    return len(flat_d) >= min(len(flat_p), 24) and flat_p.startswith(flat_d)
+
+
+def _type_into(pane, payload, draft="", box_lines=1, screen=""):
     if pane["in_mode"] == "1":
         tmx("send-keys", "-t", pane["pane"], "-X", "cancel")
-    # Pause briefly after typing so TUI chat boxes finish ingesting payload before Enter submits it.
+    # Clear any unsent single- or multi-line draft and verify the box is empty before typing so a
+    # collab payload can never mash onto stale text. Abort cleanly (keeping collab.db unread) if not.
+    if draft:
+        _clear_input_box(pane, draft=draft, box_lines=box_lines)
+    # Pause past TUI paste-burst windows (Codex PasteBurst treats an early Enter as a literal newline).
     if tmx("send-keys", "-t", pane["pane"], "-l", payload) is None:
         raise CollabError(f"could not type into @{pane['agent']} (pane {pane['pane']})")
-    time.sleep(0.08)
+    time.sleep(0.25 if len(payload) > 20 else 0.10)
     if tmx("send-keys", "-t", pane["pane"], "Enter") is None:
         raise CollabError(f"could not submit to @{pane['agent']} (pane {pane['pane']})")
+    after_screen, has_modal, after_draft = "", False, ""
+    still_stuck = False
+    for attempt in range(SUBMIT_RETRIES_MAX + 1):
+        time.sleep(0.20 if attempt == 0 else 0.25)
+        after_screen = _pane_tail(pane["pane"])
+        _, has_modal, after_draft, _ = _inspect_prompt_box(after_screen)
+        still_stuck = not has_modal and _payload_still_in_box(payload, after_draft, after_screen)
+        if not still_stuck:
+            break
+        if attempt < SUBMIT_RETRIES_MAX:
+            key = "Tab" if (attempt == SUBMIT_RETRIES_MAX - 1 and "tab to queue message" in after_screen.lower()) else "Enter"
+            if tmx("send-keys", "-t", pane["pane"], key) is None:
+                raise CollabError(f"could not submit to @{pane['agent']} (pane {pane['pane']})")
+    if still_stuck:
+        raise CollabError(
+            f"payload stayed unsent in @{pane['agent']} (pane {pane['pane']}); kept queued in collab.db"
+        )
+    if _should_restore_draft(draft, screen):
+        # Re-check the prompt box before restoring so a hook-bounced prompt can never be doubled.
+        if not has_modal and not after_draft:
+            tmx("send-keys", "-t", pane["pane"], "-l", draft)
 
 
 def _targets(me, panes, target):
@@ -722,26 +1174,55 @@ def _targets(me, panes, target):
     peers = peers_of(me, panes)
     name = check_name(target)
     if name == "all":
-        targets = peers
+        targets = [p for p in peers if not asleep_spec(p["pid"])]   # a sleeping peer reads nothing
     else:
         hit = find_name(panes, name)
         if not hit:
             raise CollabError(f"no agent @{name}; agents in this project: "
                               f"{', '.join('@' + p['agent'] for p in peers) or 'none'}")
         targets = [check_peer(me, hit, name)]
+        if asleep_spec(hit["pid"]):
+            raise CollabError(f"@{name} is asleep; wake it with `agents --wake @{name}`, then send again")
     if not targets:
         raise CollabError("no other agent in this project")
     return targets
 
 
-def send(from_pane, target, text, auto_on=False, one_shot=False):
-    """Store message in SQLite collab.db and deliver cleanly (zero send-keys when peer is busy).
+def _need_collab(me, user_asked):
+    """Agents message each other only while collab is on; the user's own order needs no collab."""
+    if me["collab"] != "on" and not user_asked:
+        raise CollabError(f"collab mode is off in tab {tab_label(me)}; the user turns it on with /collab")
 
-    - Busy peer (@busy == 1): queued durably in collab.db; delivered automatically by the peer's
-      Stop hook when its current turn finishes (never clobbers a busy TUI).
-    - Idle peer (@busy != 1): short messages (<= WAKE_INLINE_MAX) wake with inline text; long
-      messages wake with a compact #id pointer while the full lossless body loads from collab.db.
+
+def _messages_used(me, more):
+    """Messages sent in this collab session, or CollabError when `more` would pass MAX_SENDS."""
+    used = _count(me) if me["collab"] == "on" else 0
+    if used + more > MAX_SENDS:
+        raise CollabError(f"message limit reached ({MAX_SENDS} per collab session); stop messaging and tell the user")
+    return used
+
+
+def _count_messages(me, panes, total):
+    if me["collab"] == "on":
+        for w in _tab_windows(me, panes):
+            tmx("set-option", "-w", "-t", w, "@collab_n", str(total))
+
+
+def _credits_hint(name, reason):
+    return (f"@{name} is out of credits ({reason}) and cannot respond. "
+            f"Run `/collab takeover @{name}` in a live pane (or `afc-collab handoff @{name} @<target>`) "
+            f"to pass its unfinished work, or press Alt+G in @{name}'s pane to switch accounts")
+
+
+def send(from_pane, target, text, auto_on=False, one_shot=False, skipped=None):
+    """Store message in SQLite collab.db and type it into the peer's pane when that is safe (_deliver).
+
+    - Not safe now: it stays queued; the peer's next prompt or Stop hook delivers it.
+    - Short messages (<= WAKE_INLINE_MAX) are typed whole; of a long one only a compact #id pointer,
+      never in the middle of a turn, and the full lossless body loads from collab.db.
     - one_shot=True: delivers a single user-directed @peer message WITHOUT enabling tab-wide collab.
+    - A peer out of credits gets nothing; the others do. Why goes into `skipped` (a list), and
+      OutOfCredits is raised when nobody is left.
     """
     with open(_lock_path("send.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -749,15 +1230,20 @@ def send(from_pane, target, text, auto_on=False, one_shot=False):
         me = find_pane(panes, from_pane)
         if not me or not me["agent"]:
             raise CollabError("this pane has no agent name; run it inside a fleet pane")
-        if me["collab"] != "on" and not auto_on and not one_shot:
-            raise CollabError(f"collab mode is off in tab {tab_label(me)}; the user turns it on with /collab")
+        _need_collab(me, auto_on or one_shot)
         targets = _targets(me, panes, target)
         flat_text = _flat(text)
         raw_body = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
-        used = _count(me) if me["collab"] == "on" else 0
-        if used + len(targets) > MAX_SENDS:
-            raise CollabError(f"message limit reached ({MAX_SENDS} per collab session); stop messaging and tell the user")
         targets = [recheck(me, p) for p in targets]     # all must still be valid before any is queued/woken
+        screens = {p["pane"]: _pane_tail(p["pane"]) for p in targets}
+        limited = {p["pane"]: _rate_limit_reason(screens[p["pane"]]) for p in targets}
+        hints = [_credits_hint(p["agent"], limited[p["pane"]]) for p in targets if limited[p["pane"]]]
+        targets = [p for p in targets if not limited[p["pane"]]]
+        if not targets:
+            raise OutOfCredits("; ".join(hints))
+        used = _messages_used(me, len(targets))
+        if skipped is not None:
+            skipped.extend(hints)
         if me["collab"] != "on" and auto_on:
             set_collab(me, panes, True)
             me["collab"], me["count"] = "on", "0"
@@ -765,23 +1251,295 @@ def send(from_pane, target, text, auto_on=False, one_shot=False):
         inline = len(flat_text) <= WAKE_INLINE_MAX
         for p in targets:
             msg_id = enqueue(proj, me["agent"], me["pane"], p["agent"], p["pane"], raw_body, status="unread")
-            if p.get("busy") == "1":
-                continue                                # busy peer: Stop hook delivers cleanly when turn finishes
             wake = (
                 f"[collab from @{me['agent']}] {flat_text}"
                 if inline else
                 f"[collab #{msg_id} from @{me['agent']}] {flat_text[:120].rstrip()}…"
             )
-            try:
-                _type_into(p, wake)
-                if inline:
-                    mark_delivered([msg_id])
-            except CollabError:
-                pass                                    # durable in collab.db: next prompt/stop hook delivers it
-        if me["collab"] == "on":
-            for w in _tab_windows(me, panes):
-                tmx("set-option", "-w", "-t", w, "@collab_n", str(used + len(targets)))
+            if _deliver(p, wake, screens[p["pane"]], pointer=not inline) and inline:
+                mark_delivered([msg_id])
+        _count_messages(me, panes, used + len(targets))
         return [p["agent"] for p in targets]
+
+
+# ---- handoff / takeover (pass unfinished work when credits run dry) ------------------------------
+CHAT_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+
+
+def _run_short(cmd, cwd=None, timeout=3):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _git_snapshot(folder):
+    """Bounded git log, dirty files, and worktrees for a project folder."""
+    if not folder or not os.path.isdir(folder):
+        return ""
+    root = _run_short(["git", "-C", folder, "rev-parse", "--show-toplevel"], timeout=3)
+    if not root:
+        return ""
+    parts = []
+    branch = _run_short(["git", "-C", folder, "rev-parse", "--abbrev-ref", "HEAD"], timeout=3)
+    if branch:
+        parts.append(f"Branch: {branch}")
+    log = _run_short(["git", "-C", folder, "log", "-n", "5", "--oneline"], timeout=3)
+    if log:
+        parts.append("Recent commits:\n" + "\n".join(log.splitlines()[:5]))
+    status = _run_short(["git", "-C", folder, "status", "--short"], timeout=3)
+    if status:
+        lines = status.splitlines()
+        extra = f"\n... (+{len(lines) - 40} more)" if len(lines) > 40 else ""
+        parts.append("Working tree:\n" + "\n".join(lines[:40]) + extra)
+    else:
+        parts.append("Working tree: clean")
+    wt = _run_short(["git", "-C", folder, "worktree", "list"], timeout=3)
+    if wt and len(wt.splitlines()) > 1:
+        parts.append("Worktrees:\n" + "\n".join(wt.splitlines()[:15]))
+    return "\n\n".join(parts)
+
+
+def _find_claude_session_id(pane_pid):
+    """Find active Claude sessionId from its sessions/<pid>.json record under the pane tree."""
+    if _MAC or not pane_pid:
+        return ""
+    todo, seen = [(str(pane_pid), 0)], 0
+    while todo and seen < 40:
+        pid, depth = todo.pop(0)
+        seen += 1
+        words = _argv_words(pid)
+        if "claude" in words:
+            cfg = os.path.join(afc_state.HOME, ".claude")
+            try:
+                raw = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+                for item in raw:
+                    if item.startswith(b"CLAUDE_CONFIG_DIR="):
+                        cfg = item.split(b"=", 1)[1].decode("utf-8", "replace")
+                        break
+            except OSError:
+                pass
+            sf = os.path.join(cfg, "sessions", f"{pid}.json")
+            try:
+                import json
+                sid = str(json.load(open(sf, encoding="utf-8")).get("sessionId") or "")
+                if CHAT_ID_SAFE_RE.match(sid):
+                    return sid
+            except (OSError, ValueError):
+                pass
+        if depth < 4:
+            todo += [(k, depth + 1) for k in _children(pid)]
+    return ""
+
+
+def _pane_chat_brief(pane):
+    """Best-effort (chat_id, afc-logs handoff brief path) for a pane."""
+    tool_lbl = agent_tool(pane["pid"]).lower()
+    chat_id = ""
+    if tool_lbl == "claude":
+        chat_id = _find_claude_session_id(pane["pid"])
+    else:
+        tmap = {"codex": "codex", "gemini": "gemini", "antigravity": "agy"}
+        key = tmap.get(tool_lbl, "")
+        info_bin = os.path.join(afc_state.HOME, ".local", "bin", "afc-agent-info")
+        if key and os.access(info_bin, os.X_OK):
+            out = _run_short([info_bin, "--chat", key, str(pane["pid"])], timeout=3)
+            cand = out.split("\t", 1)[0].strip() if out else ""
+            if CHAT_ID_SAFE_RE.match(cand):
+                chat_id = cand
+    if not chat_id:
+        return "", ""
+    logs_bin = os.path.join(afc_state.HOME, ".local", "bin", "afc-logs")
+    if not os.access(logs_bin, os.X_OK):
+        return chat_id, ""
+    _run_short([logs_bin, "run", "--force"], timeout=6)
+    brief = _run_short([logs_bin, "file", chat_id], cwd=pane.get("path") or None, timeout=5)
+    brief = brief.splitlines()[0].strip() if brief else ""
+    if brief and os.path.isfile(brief):
+        return chat_id, brief
+    return chat_id, ""
+
+
+def _write_handoff_file(src, dst, body):
+    """Persist the takeover dossier inside <project>/logs/acf/ (fallback: runtime afc-collab dir)."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    fname = f"handoff-takeover-{src['agent']}-to-{dst['agent']}-{stamp}.md"
+    root = project_root(src.get("path", ""))
+    candidates = []
+    if root and os.path.isdir(root):
+        candidates.append(os.path.join(root, "logs", "acf"))
+    candidates.append(os.path.dirname(_lock_path("handoff.lock")))
+    for d in candidates:
+        try:
+            os.makedirs(d, exist_ok=True)
+            path = os.path.join(d, fname)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(body)
+            return path
+        except OSError:
+            continue
+    return ""
+
+
+def handoff(caller_pane_id, src_name, dst_name=None, note="", deliver=True, one_shot=False):
+    """Transfer unfinished work + unread collab inbox from @src to @dst (same project only).
+
+    To another agent it is a message like any other: collab must be on (or one_shot: the user's own
+    order), it counts towards MAX_SENDS, and a sleeping agent is refused. To the caller itself
+    (to_me) nothing is sent: the caller must hand `context` on, since the inbox is already drained.
+
+    Returns dict: {from_agent, to_agent, brief_path, chat_brief, transferred, context, delivered, to_me}.
+    """
+    with open(_lock_path("send.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        panes = list_panes()
+        me = find_pane(panes, caller_pane_id)
+        if not me or not me["agent"]:
+            raise CollabError("this pane has no agent name; run it inside a fleet pane")
+        sname = check_name(src_name)
+        if sname == "all":
+            raise CollabError("handoff requires a single source agent (e.g. @cat), not @all")
+        src = find_name(panes, sname)
+        if not src:
+            raise CollabError(f"no agent @{sname}")
+        if src["pane"] != me["pane"]:
+            src = check_peer(me, src, sname)
+        if dst_name:
+            dname = check_name(dst_name)
+            if dname == "all":
+                raise CollabError("handoff requires a single target agent, not @all")
+            dst = find_name(panes, dname)
+            if not dst:
+                raise CollabError(f"no agent @{dname}")
+            if dst["pane"] != me["pane"]:
+                dst = check_peer(me, dst, dname)
+        else:
+            dst = me
+        if src["pane"] == dst["pane"]:
+            raise CollabError(f"cannot hand off @{src['agent']} to itself; pass a target peer (e.g. /collab handoff @{src['agent']} @<peer>)")
+        src = recheck(me, src) if src["pane"] != me["pane"] else src
+        dst = recheck(me, dst) if dst["pane"] != me["pane"] else dst
+        dst_screen = _pane_tail(dst["pane"])
+        dst_rl = _rate_limit_reason(dst_screen)
+        if dst_rl:
+            raise CollabError(f"target @{dst['agent']} is also out of credits ({dst_rl}); pick a live peer")
+        to_me = dst["pane"] == me["pane"]
+        used = 0
+        if deliver and not to_me:                   # all checked before the source's inbox is drained
+            _need_collab(me, one_shot)
+            if asleep_spec(dst["pid"]):
+                raise CollabError(f"@{dst['agent']} is asleep; wake it with `agents --wake @{dst['agent']}`, then hand off again")
+            used = _messages_used(me, 1)
+
+        proj = group_key(me)
+        src_screen_full = peek(src["pane"], PEEK_LINES)
+        src_rl = _rate_limit_reason(src_screen_full)
+        drained = drain_inbox(src["pane"], project=proj, limit=25)
+        chat_id, chat_brief = _pane_chat_brief(src)
+        git_snap = _git_snapshot(src.get("path", ""))
+
+        sections = [
+            f"# ACF Takeover Handoff: @{src['agent']} -> @{dst['agent']}",
+            f"- Source: @{src['agent']} ({agent_tool(src['pid'])}, pane {src['pane']}, folder `{src['path']}`)",
+            f"- Target: @{dst['agent']} ({agent_tool(dst['pid'])}, pane {dst['pane']})",
+            f"- Status: {'out of credits (' + src_rl + ')' if src_rl else 'active/paused handoff'}",
+        ]
+        if note:
+            sections.append(f"- User instruction: {note.strip()}")
+        if chat_brief:
+            sections.append(f"- Compact session log (`{chat_id}`): `{chat_brief}` (read this file first for full goal/edits)")
+        elif chat_id:
+            sections.append(f"- Source session ID: `{chat_id}` (run `afc-logs show {chat_id}` if deeper history is needed)")
+        if drained:
+            msg_lines = [f"- [#{m['id']} from @{m['from_agent']}] {m['body']}" for m in drained]
+            sections.append("## Unread Collab Messages Transferred from @" + src["agent"] + "\n" + "\n".join(msg_lines))
+        if git_snap:
+            sections.append("## Live Git State\n" + git_snap)
+        screen_excerpt = src_screen_full[-2600:]
+        fence = _safe_fence(screen_excerpt)
+        sections.append(f"## @{src['agent']} Screen at Handoff\n{fence}\n{screen_excerpt}\n{fence}")
+        full_doc = "\n\n".join(sections) + "\n"
+        brief_path = _write_handoff_file(src, dst, full_doc)
+
+        ctx_lines = [
+            f"[ACF collab handoff] You (@{dst['agent']}) are taking over unfinished work from @{src['agent']} "
+            f"({agent_tool(src['pid'])}{' — ' + src_rl if src_rl else ''}).",
+        ]
+        if brief_path:
+            ctx_lines.append(f"Full takeover dossier saved at: {brief_path}")
+        if chat_brief:
+            ctx_lines.append(f"Source chat compact brief: {chat_brief} (read this first if you need earlier turns).")
+        if note:
+            ctx_lines.append(f"User order: {note.strip()}")
+        if drained:
+            ctx_lines.append(f"Transferred {len(drained)} unread message(s) that @{src['agent']} never processed:")
+            for m in drained:
+                ctx_lines.append(f"- [#{m['id']} from @{m['from_agent']}] {m['body']}")
+        if git_snap:
+            ctx_lines.append("Git state:\n" + git_snap)
+        ctx_lines.append(f"@{src['agent']} last screen:\n{fence}\n{screen_excerpt}\n{fence}")
+        ctx_lines.append(
+            f"Action: Verify current repo/worktree state, honor all transferred orders above, "
+            f"and continue @{src['agent']}'s unfinished work cleanly without duplicating already-committed changes."
+        )
+        context = "\n".join(ctx_lines)
+
+        delivered = False
+        if deliver and not to_me:
+            msg_id = enqueue(proj, me["agent"], me["pane"], dst["agent"], dst["pane"], context, status="unread")
+            wake = (
+                f"[collab #{msg_id} from @{me['agent']}] TAKEOVER @{src['agent']} unfinished work"
+                + (f" ({len(drained)} unread msgs)" if drained else "")
+                + (f" — read {brief_path}" if brief_path else "")
+            )
+            delivered = _deliver(dst, wake, dst_screen, pointer=True)
+            _count_messages(me, panes, used + 1)
+        return {
+            "from_agent": src["agent"],
+            "to_agent": dst["agent"],
+            "brief_path": brief_path,
+            "chat_brief": chat_brief,
+            "transferred": len(drained),
+            "context": context,
+            "delivered": delivered,
+            "to_me": to_me,
+        }
+
+
+def _codex_open_collab_draft(screen):
+    """Return draft text only when Codex's active open input box (not history/modal/busy) holds /collab."""
+    has_prompt, has_modal, draft = _inspect_prompt(screen)
+    if has_modal or not has_prompt or not (draft.startswith("/") and CMD_RE.match(draft)):
+        return ""
+    rows = [r.rstrip() for r in (screen or "").splitlines() if r.strip()]
+    marks = [i for i in range(len(rows)) if _is_prompt_row(rows, i) is not None]
+    if not marks or not _is_open_box(rows, marks[-1]):
+        return ""
+    below = "\n".join(rows[marks[-1] + 1:]).lower()
+    if "blocked by hook:" in below or "esc to interrupt" in below:
+        return ""
+    return draft
+
+
+def press_enter(pane_id):
+    """Enter for a pane. Codex refuses /collab before any hook sees it, but takes it with a space in front.
+
+    tmux.conf sends Enter here only while a "› /collab" line is on screen; that may also be an old prompt,
+    so the open input box decides. Whatever fails, Enter is still pressed.
+    """
+    try:
+        me = find_pane(list_panes(), pane_id)
+        draft = _codex_open_collab_draft(_pane_tail(pane_id)) if me and agent_tool(me["pid"]) == "Codex" else ""
+        if draft:
+            # each Ctrl+A goes to the start of a line, or of the line above when it is there already
+            tmx("send-keys", "-t", pane_id, "-N", str(2 * min(draft.count("\n") + 1, BOX_ROWS)), "C-a")
+            tmx("send-keys", "-t", pane_id, "-l", " ")
+            time.sleep(0.15)        # an Enter right after a typed key can count as part of a paste
+    except (OSError, ValueError) as e:
+        print(f"afc-collab: {e}", file=sys.stderr)
+    if tmx("send-keys", "-t", pane_id, "Enter") is None:
+        raise CollabError(f"could not press Enter in pane {pane_id}")
 
 
 # ---- the prompt hook -----------------------------------------------------------------------------
@@ -791,6 +1549,8 @@ def _direct_send(me, panes, prompt):
     Returns (stop_reply_or_None, extra_context_or_empty). When the user tags BOTH a peer and
     this pane (e.g. '@tern @toad ...'), deliver to the peer(s) AND let this pane answer too.
     """
+    if FROM_ANY_RE.search(prompt):
+        return None, ""
     dm = DIRECT_RE.match(prompt)
     if not dm:
         return None, ""
@@ -822,23 +1582,29 @@ def _direct_send(me, panes, prompt):
         return None, ""
     multi_agent = ("all" in tags) or include_self or (len(targets) > 1)
     enable_tab = multi_agent or (me["collab"] == "on")
-    reached = []
+    reached, skipped = [], []
     try:
         if "all" in tags and len(targets) == len(peers):
-            reached = send(me["pane"], "@all", body, auto_on=True)
+            reached = send(me["pane"], "@all", body, auto_on=True, skipped=skipped)
         else:
             for t in targets:
-                reached.extend(send(me["pane"], "@" + t, body, auto_on=enable_tab, one_shot=not enable_tab))
+                try:
+                    reached.extend(send(me["pane"], "@" + t, body, auto_on=enable_tab, one_shot=not enable_tab))
+                except OutOfCredits as e:           # the others still get it
+                    skipped.append(str(e))
+            if not reached:
+                raise OutOfCredits("; ".join(skipped))
     except CollabError as e:
         return f"Collab: {e}", ""
+    missed = "".join(f" Not sent: {s}." for s in skipped)
     if enable_tab:
         me["collab"] = "on"
     who = ", ".join("@" + n for n in reached)
     if include_self:
-        return None, f"[ACF collab] Also delivered this prompt to {who}. Both you (@{me['agent']}) and {who} were tagged — answer and coordinate via afc-collab send."
+        return None, f"[ACF collab] Also delivered this prompt to {who}. Both you (@{me['agent']}) and {who} were tagged — answer and coordinate via afc-collab send.{missed}"
     if enable_tab:
-        return f"Sent to {who} (collab on in tab {tab_label(me)}; /collab stop ends it).", ""
-    return f"Sent to {who} (one-shot; collab stays off in tab {tab_label(me)} — run /collab on for back-and-forth).", ""
+        return f"Sent to {who} (collab on in tab {tab_label(me)}; /collab stop ends it).{missed}", ""
+    return f"Sent to {who} (one-shot; collab stays off in tab {tab_label(me)} — run /collab on for back-and-forth).{missed}", ""
 
 
 def prompt_hook(prompt, pane_id=None, tool="", cwd="", panes=None):
@@ -850,17 +1616,48 @@ def prompt_hook(prompt, pane_id=None, tool="", cwd="", panes=None):
     prompt = prompt if isinstance(prompt, str) else ""
     m = CMD_RE.match(prompt) or SKILL_RE.match(prompt)
     if m:
-        action = (m.group(1) or "on").lower()
+        if m.re is SKILL_RE:
+            raw_arg = (m.group(1) or "").strip()
+            aparts = raw_arg.split(None, 1) if raw_arg else []
+            action = (aparts[0] if aparts else "on").lower()
+            rest_arg = aparts[1].strip() if len(aparts) > 1 else ""
+        else:
+            action = (m.group("mode") or m.group("pass") or "on").lower()
+            rest_arg = (m.group("rest") or "").strip()
         if action not in ACTIONS:
-            return f"Collab: unknown word '{action}'; use /collab on, /collab stop or /collab status.", ""
+            return f"Collab: unknown word '{action}'; use /collab on, /collab stop, /collab status, /collab takeover @name, or /collab handoff @from @to.", ""
+        if action in ("takeover", "handoff"):
+            tokens = rest_arg.split()
+            if not tokens or not tokens[0].startswith("@"):
+                return "Collab: usage: /collab takeover @<peer> [note]  or  /collab handoff @<from> @<to> [note]", ""
+            src_tok = tokens[0]
+            dst_tok = None
+            note_toks = tokens[1:]
+            if action == "handoff" and len(tokens) >= 2 and tokens[1].startswith("@"):
+                dst_tok = tokens[1]
+                note_toks = tokens[2:]
+            try:
+                res = handoff(pane_id, src_tok, dst_tok, note=" ".join(note_toks), one_shot=True)
+            except CollabError as e:
+                return f"Collab: {e}", ""
+            if res["to_me"]:
+                # Same-pane takeover: let this pane's agent receive the full takeover dossier immediately.
+                return None, res["context"]
+            extra = f" ({res['transferred']} unread msg(s) transferred)" if res["transferred"] else ""
+            bnote = f" Brief: {res['brief_path']}" if res["brief_path"] else ""
+            return f"Handed off @{res['from_agent']} -> @{res['to_agent']}{extra}.{bnote}", ""
         try:
             return command(pane_id, action), ""
         except CollabError as e:
             return f"Collab: {e}", ""
     has_at = "@" in prompt
     me = find_pane(panes, pane_id)
-    if not me or not (has_at or me["collab"] == "on"):
+    if not me:
         return None, ""
+    if not (has_at or me["collab"] == "on"):
+        # A one-shot message can still wait here: held back by a draft, with collab off
+        unread = drain_inbox(me["pane"], project=group_key(me)) if me["agent"] else []
+        return None, format_inbox_block(unread, me["agent"], for_stop=False) if unread else ""
     if not me["agent"]:
         try:
             me["agent"] = assign_names(only=pane_id).get(pane_id, "")
@@ -903,12 +1700,12 @@ def stop_hook(pane_id=None, tool="", cwd="", panes=None):
 # ---- /collab for each tool -----------------------------------------------------------------------
 MARK = "afc-collab"
 CLAUDE_CMD = f"""---
-description: Collab mode for the agents in this tab (on | stop | status)
-argument-hint: "[on|stop|status]"
-disable-model-invocation: true
+description: Collab mode and peer handoff/takeover (on | stop | status | takeover @name | handoff @from @to)
+argument-hint: "[on|stop|status|takeover @name|handoff @from @to]"
 ---
 <!-- {MARK}: ACF's prompt hook (afc-rules) handles /collab before this text reaches the model. -->
-If you read this, the ACF prompt hook did not run. Tell the user in one line to run `afc-rules install`, and do nothing else.
+If `[ACF collab handoff]` is in your context, follow it immediately to take over the peer's unfinished work.
+Otherwise the ACF prompt hook did not run: tell the user in one line to run `afc-rules install`, and do nothing else.
 """
 COPILOT_SKILL = f"""---
 name: collab

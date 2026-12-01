@@ -5,12 +5,16 @@ No model is asked anything: it reads files, so it costs no tokens.
 
   afc-logs run [--dry-run] [--force] [--no-redact]   collect what is new (the timer runs this)
   afc-logs status [--all]                            threads, entries and size per project
-  afc-logs threads [--all] [--today] [--tool T]      list threads (this project, or every project)
+  afc-logs threads [DIR] [--all] [--today] [--tool T] [--epoch ID]
+                                                     list threads (optionally filtered to one epoch chunk)
   afc-logs search WORDS [--all] [--tool T] [--since YYYY-MM-DD] [--limit N]
   afc-logs show THREAD                               print one thread (id, or the start of one)
   afc-logs file THREAD                               write one thread to a readable file, print its path
   afc-logs handoff THREAD [--stdout]                 write a compact pickup brief for another LLM, print its path
   afc-logs summary [DIR] [--stdout] [--max-lines N]  refresh hard-capped (<=50 lines) logs/acf/SUMMARY.md from acf.db
+  afc-logs reset [DIR] [--label T] [--note T] [--keep-claude-mem] [--restore ID [--merge]|--undo|--clear] [--dry-run]
+                                                     start, undo, or restore an isolated memory epoch (0 audit rows lost)
+  afc-logs epochs [DIR]                              list project memory epochs, log chunks, and memory snapshots
   afc-logs time [THREAD] [--top N]                   where a thread's time went: the model, each tool, waiting
                                                      for you, and its slowest steps (no THREAD: this project's latest)
   afc-logs prune-md [--all] [--dry-run]              remove the readable .md files of earlier runs
@@ -37,7 +41,7 @@ Outside the projects it keeps only: ~/.config/agents/log-projects (the folders t
 and ~/.cache/acf-logs/ (which source files were read how far; no chat text). A run skips itself
 when the machine's CPU or RAM is at 85% or more, unless --force.
 """
-import datetime, fcntl, glob, hashlib, json, os, re, sqlite3, subprocess, sys, time
+import datetime, fcntl, glob, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, time, urllib.parse
 
 HOME = os.path.expanduser("~")
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -316,6 +320,10 @@ CREATE TABLE IF NOT EXISTS usage (
   thread TEXT, msg TEXT, model TEXT, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
   PRIMARY KEY (thread, msg));
 CREATE TABLE IF NOT EXISTS sources (path TEXT PRIMARY KEY, thread TEXT, offset INTEGER, size INTEGER, mtime REAL);
+CREATE TABLE IF NOT EXISTS epochs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, label TEXT, note TEXT, archive_dir TEXT,
+  active INTEGER NOT NULL DEFAULT 1, ranges TEXT DEFAULT '', restored_from INTEGER,
+  end_archive_dir TEXT DEFAULT '');
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(text, content='entries', content_rowid='id');
 """
 
@@ -329,16 +337,23 @@ class Store:
         self.md_handles = {}
         self.added = 0
 
-    def open(self):
+    def open(self, timeout=30):
         if self.db is not None or self.dry:
             return self
         os.makedirs(self.dir, exist_ok=True)
         path = os.path.join(self.dir, "acf.db")
         new = not os.path.exists(path)
-        self.db = sqlite3.connect(path, timeout=30)
+        self.db = sqlite3.connect(path, timeout=timeout)
         self.db.execute("PRAGMA journal_mode=DELETE")   # not WAL: unreliable on the NTFS drive
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(epochs)").fetchall()}
+        if "ranges" not in cols:
+            self.db.execute("ALTER TABLE epochs ADD COLUMN ranges TEXT DEFAULT ''")
+        if "restored_from" not in cols:
+            self.db.execute("ALTER TABLE epochs ADD COLUMN restored_from INTEGER")
+        if "end_archive_dir" not in cols:
+            self.db.execute("ALTER TABLE epochs ADD COLUMN end_archive_dir TEXT DEFAULT ''")
         if new:
             try:
                 os.chmod(path, 0o600)
@@ -1226,7 +1241,8 @@ def open_db(project):
     path = os.path.join(project, SUB, "acf.db")
     if not os.path.exists(path):
         return None
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    uri = "file:" + urllib.parse.quote(os.path.abspath(path), safe="/") + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, timeout=10)
     return db
 
 
@@ -1270,8 +1286,65 @@ def cmd_status(args):
 
 
 def cmd_threads(args):
-    tool = opt(args, "--tool")
-    for p in targets(args):
+    tool = None
+    ep_arg = None
+    pos_dir = None
+    want_all = False
+    want_today = False
+    want_sub = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print("Usage: afc-logs threads [DIR] [--all] [--today] [--tool T] [--epoch ID] [--subagents]")
+            return 0
+        if a == "--all":
+            want_all = True; i += 1; continue
+        if a == "--today":
+            want_today = True; i += 1; continue
+        if a == "--subagents":
+            want_sub = True; i += 1; continue
+        if a.startswith("--tool="):
+            tool = a.split("=", 1)[1]; i += 1; continue
+        if a.startswith("--epoch="):
+            ep_arg = a.split("=", 1)[1]; i += 1; continue
+        if a in ("--tool", "--epoch"):
+            if i + 1 >= len(args) or args[i + 1].startswith("-"):
+                print(f"afc-logs threads: missing value for {a}", file=sys.stderr)
+                return 2
+            if a == "--tool":
+                tool = args[i + 1]
+            else:
+                ep_arg = args[i + 1]
+            i += 2; continue
+        if a.startswith("-"):
+            print(f"afc-logs threads: unknown option: {a}", file=sys.stderr)
+            return 2
+        if pos_dir is not None:
+            print(f"afc-logs threads: unexpected extra argument: {a}", file=sys.stderr)
+            return 2
+        pos_dir = a
+        i += 1
+    ep_id = None
+    if ep_arg is not None:
+        try:
+            ep_id = int(ep_arg)
+            if ep_id < 0:
+                raise ValueError
+        except ValueError:
+            print(f"afc-logs threads: invalid --epoch id: {ep_arg}", file=sys.stderr)
+            return 2
+    if want_all:
+        projects = all_projects()
+    elif pos_dir is not None:
+        proj = _resolve_project_arg([pos_dir])
+        if not os.path.isdir(proj):
+            print(f"no such project folder: {proj}", file=sys.stderr)
+            return 1
+        projects = [proj]
+    else:
+        projects = [project_here()]
+    for p in projects:
         db = open_db(p)
         if not db:
             continue
@@ -1283,13 +1356,24 @@ def cmd_threads(args):
         par = []
         if tool:
             q += " AND t.tool=?"; par.append(tool)
-        if "--today" in args:
+        if ep_id is not None:
+            info, err = _epoch_slice_info(db, ep_id)
+            if err:
+                db.close()
+                if want_all:
+                    continue
+                print(f"{p}: {err}", file=sys.stderr)
+                return 1
+            cond, wpar = _slice_sql_window(info["ranges"], info["open_from"], "t.last_ts")
+            q += f" AND {cond}"; par.extend(wpar)
+        if want_today:
             q += " AND t.last_ts>=?"; par.append(datetime.datetime.now().astimezone().replace(hour=0, minute=0, second=0).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        if "--subagents" not in args:
+        if not want_sub:
             q += " AND t.parent IS NULL"
         q += " ORDER BY t.last_ts DESC"
         rows = db.execute(q, par).fetchall()
         if not rows:
+            db.close()
             continue
         print(f"== {p}")
         for r in rows:
@@ -1550,6 +1634,499 @@ def cmd_handoff(args):
     return 0
 
 
+def _epoch_columns(db):
+    try:
+        return {r[1] for r in db.execute("PRAGMA table_info(epochs)").fetchall()}
+    except sqlite3.OperationalError:
+        return set()
+
+
+def _parse_epoch_ranges(raw):
+    """Parse bounded JSON list of [start_ts, end_ts] historical intervals from epochs.ranges."""
+    if not raw:
+        return []
+    try:
+        arr = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(arr, list):
+        return []
+    out = []
+    for item in arr[:16]:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            s, e = item[0], item[1]
+            if isinstance(s, str) and isinstance(e, str) and e:
+                out.append((s, e))
+    return out
+
+
+def _slice_sql_window(ranges, open_from, col):
+    """Build parameterized SQL predicate matching closed intervals `ranges` plus optional `col >= open_from`."""
+    clauses = []
+    params = []
+    for s, e in (ranges or [])[:16]:
+        if s:
+            clauses.append(f"({col}>=? AND {col}<?)")
+            params.extend((s, e))
+        else:
+            clauses.append(f"{col}<?")
+            params.append(e)
+    if open_from:
+        clauses.append(f"{col}>=?")
+        params.append(open_from)
+    if not clauses:
+        return "1=0", []
+    return "(" + " OR ".join(clauses) + ")", params
+
+
+def _epoch_sql_window(ep, col):
+    """Build parameterized SQL predicate for an active epoch (historical restored slices + post-epoch work)."""
+    return _slice_sql_window(_parse_epoch_ranges(ep.get("ranges", "")), ep["ts"], col)
+
+
+def _epoch_select_cols(cols):
+    sel = ["id", "ts", "label", "note", "archive_dir", "active"]
+    has_ext = "ranges" in cols and "restored_from" in cols
+    has_end = "end_archive_dir" in cols
+    if has_ext:
+        sel.extend(("ranges", "restored_from"))
+    if has_end:
+        sel.append("end_archive_dir")
+    return ", ".join(sel), has_ext, has_end
+
+
+def _row_to_epoch(row, has_ext, has_end=False):
+    end_idx = 8 if has_ext else 6
+    return {
+        "id": row[0],
+        "ts": row[1],
+        "label": row[2] or "",
+        "note": row[3] or "",
+        "archive_dir": row[4] or "",
+        "active": bool(row[5]),
+        "ranges": (row[6] or "") if has_ext else "",
+        "restored_from": row[7] if has_ext else None,
+        "end_archive_dir": (row[end_idx] or "") if has_end else "",
+    }
+
+
+def active_epoch(db):
+    """Return latest active memory epoch dict from acf.db, or None."""
+    if db is None:
+        return None
+    cols = _epoch_columns(db)
+    if not cols:
+        return None
+    sel, has_ext, has_end = _epoch_select_cols(cols)
+    try:
+        row = db.execute(f"SELECT {sel} FROM epochs WHERE active=1 ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return _row_to_epoch(row, has_ext, has_end) if row else None
+
+
+def list_epochs(db, ascending=False):
+    """Return recorded memory epochs (newest-first by default, or oldest-first if ascending=True)."""
+    if db is None:
+        return []
+    cols = _epoch_columns(db)
+    if not cols:
+        return []
+    sel, has_ext, has_end = _epoch_select_cols(cols)
+    order = "ASC" if ascending else "DESC"
+    try:
+        rows = db.execute(f"SELECT {sel} FROM epochs ORDER BY id {order} LIMIT 200").fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [_row_to_epoch(r, has_ext, has_end) for r in rows]
+
+
+def _compute_epoch_slice(eps_asc, cur_active, target_id):
+    """Compute log ranges, open cutoff, and archived memory snapshot for epoch #0 or #1..#N."""
+    if not eps_asc:
+        return None, "no memory epochs recorded yet (already using full baseline)"
+    if target_id == 0:
+        first = eps_asc[0]
+        return {
+            "id": 0,
+            "label": "baseline",
+            "ranges": [("", first["ts"])],
+            "open_from": "",
+            "archive_dir": first["archive_dir"],
+            "is_latest_active": False,
+            "memory_is_live": False,
+        }, ""
+    idx = next((i for i, e in enumerate(eps_asc) if e["id"] == target_id), None)
+    if idx is None:
+        return None, f"no Epoch #{target_id} recorded in acf.db"
+    ep = eps_asc[idx]
+    nxt = eps_asc[idx + 1] if idx + 1 < len(eps_asc) else None
+    is_cur = bool(cur_active and cur_active["id"] == ep["id"])
+    prior = _parse_epoch_ranges(ep.get("ranges", ""))
+    ranges = list(prior)
+    end_arch = ep.get("end_archive_dir") or ""
+    if is_cur:
+        open_from = ep["ts"]
+        archive_dir = ""
+        memory_is_live = True
+    elif nxt is not None:
+        ranges.append((ep["ts"], nxt["ts"]))
+        open_from = ""
+        archive_dir = end_arch if (not ep["active"] and end_arch) else nxt["archive_dir"]
+        memory_is_live = False
+    else:
+        open_from = ep["ts"]
+        archive_dir = end_arch
+        memory_is_live = not bool(end_arch)
+    return {
+        "id": ep["id"],
+        "label": ep["label"],
+        "ranges": ranges[-16:],
+        "open_from": open_from,
+        "archive_dir": archive_dir,
+        "is_latest_active": is_cur,
+        "memory_is_live": memory_is_live,
+    }, ""
+
+
+def _epoch_slice_info(db, target_id):
+    """Compute exact log time-ranges and archived memory snapshot for epoch #0 (baseline) or #1..#N."""
+    return _compute_epoch_slice(list_epochs(db, ascending=True), active_epoch(db), target_id)
+
+
+def _claude_project_slug(path):
+    return re.sub(r"[^A-Za-z0-9-]", "-", path)
+
+
+def claude_memory_dirs(project):
+    """Return deduplicated [(account, memory_dir)] for Claude auto-memory folders of project."""
+    if not project:
+        return []
+    cand_paths = []
+    for p in (os.path.abspath(project), os.path.realpath(project)):
+        if p not in cand_paths:
+            cand_paths.append(p)
+    slugs = [_claude_project_slug(p) for p in cand_paths]
+    out, seen = [], set()
+    for acct, cfg in accounts("claude"):
+        for slug in slugs:
+            mdir = os.path.join(cfg, "projects", slug, "memory")
+            if os.path.isdir(mdir):
+                rp = os.path.realpath(mdir)
+                if rp not in seen:
+                    seen.add(rp)
+                    out.append((acct, mdir))
+    return out
+
+
+def _allowed_claude_memory_dirs(project):
+    """Return set of realpaths for every valid Claude project memory directory of project."""
+    if not project:
+        return set()
+    cand_paths = []
+    for p in (os.path.abspath(project), os.path.realpath(project)):
+        if p not in cand_paths:
+            cand_paths.append(p)
+    slugs = [_claude_project_slug(p) for p in cand_paths]
+    allowed = set()
+    for _acct, cfg in accounts("claude"):
+        for slug in slugs:
+            mdir = os.path.join(cfg, "projects", slug, "memory")
+            allowed.add(os.path.realpath(mdir))
+    return allowed
+
+
+def _move_file_safe(src, dst):
+    """Move a file cleanly across filesystems while preserving restrictive file mode."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    src_st = os.stat(src)
+    mode = stat.S_IMODE(src_st.st_mode)
+    try:
+        os.replace(src, dst)
+        return
+    except OSError:
+        pass
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as out_f, open(src, "rb") as in_f:
+            shutil.copyfileobj(in_f, out_f, 65536)
+        try:
+            os.chmod(dst, mode)
+        except OSError:
+            pass
+        if os.path.getsize(dst) != src_st.st_size:
+            raise OSError(f"size mismatch archiving {src}")
+    except Exception:
+        try:
+            os.remove(dst)
+        except OSError:
+            pass
+        raise
+    os.remove(src)
+
+
+def archive_claude_memory(project, stamp, dry=False):
+    """Archive Claude project memory files into <project>/logs/acf/memory-archive/<stamp>/files/ (never deletes)."""
+    mdirs = claude_memory_dirs(project)
+    to_move = []
+    for acct, mdir in mdirs:
+        try:
+            entries = sorted(os.listdir(mdir))
+        except OSError:
+            continue
+        for name in entries:
+            full = os.path.join(mdir, name)
+            if os.path.isfile(full) and not os.path.islink(full):
+                to_move.append((acct, full, name))
+    if not to_move:
+        return "", []
+    base = os.path.join(project, SUB, "memory-archive", stamp)
+    arch_dir = base
+    n = 1
+    while os.path.exists(arch_dir) and n < 100:
+        arch_dir = f"{base}-{n}"
+        n += 1
+    multi_acct = len({a for a, _, _ in to_move}) > 1
+    files_root = os.path.join(arch_dir, "files")
+    moved = []
+    try:
+        for acct, src, name in to_move:
+            rel = os.path.join(acct, name) if multi_acct else name
+            dst = os.path.join(files_root, rel)
+            if not dry:
+                _move_file_safe(src, dst)
+            moved.append({"account": acct, "src": src, "dst": dst})
+        if not dry:
+            manifest = {"project": project, "stamp": stamp, "moved": moved}
+            with open(os.path.join(arch_dir, "manifest.json"), "w", encoding="utf-8") as mf:
+                json.dump(manifest, mf, indent=2)
+    except Exception:
+        if not dry:
+            all_restored = True
+            for item in reversed(moved):
+                try:
+                    if os.path.isfile(item["dst"]) and not os.path.exists(item["src"]):
+                        _move_file_safe(item["dst"], item["src"])
+                    if os.path.exists(item["dst"]):
+                        all_restored = False
+                except OSError:
+                    all_restored = False
+            if all_restored and os.path.isdir(arch_dir):
+                shutil.rmtree(arch_dir, ignore_errors=True)
+        raise
+    return arch_dir, moved
+
+
+def _same_bytes(path_a, path_b):
+    try:
+        if os.path.getsize(path_a) != os.path.getsize(path_b):
+            return False
+        with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
+            while True:
+                ba = fa.read(65536)
+                bb = fb.read(65536)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+    except OSError:
+        return False
+
+
+def _copy_file_safe(src, dst):
+    """Atomically copy a file while preserving restrictive file mode (keeps src intact)."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    src_st = os.stat(src)
+    mode = stat.S_IMODE(src_st.st_mode)
+    tmp = f"{dst}.afc-logs.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "wb") as out_f, open(src, "rb") as in_f:
+            shutil.copyfileobj(in_f, out_f, 65536)
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        if os.path.getsize(tmp) != src_st.st_size:
+            raise OSError(f"size mismatch copying {src}")
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _archive_manifest_count(archive_dir):
+    if not archive_dir or not os.path.isdir(archive_dir):
+        return 0
+    try:
+        data = json.load(open(os.path.join(archive_dir, "manifest.json"), encoding="utf-8"))
+        return len(data.get("moved") or [])
+    except (OSError, ValueError):
+        return 0
+
+
+def _restore_claude_memory_ex(project, archive_dir, dry=False, copy_only=False, park_stamp="", park_extras=False):
+    """Validate containment and restore archived Claude memory; optionally parks conflicting/extra live files."""
+    if not archive_dir or not os.path.isdir(archive_dir):
+        return 0, 0, "", []
+    arch_base = os.path.realpath(os.path.join(project, SUB, "memory-archive"))
+    arch_real = os.path.realpath(archive_dir)
+    if not (arch_real == arch_base or arch_real.startswith(arch_base + os.sep)):
+        return 0, 0, "", [f"archive outside project memory-archive: {archive_dir}"]
+    mpath = os.path.join(arch_real, "manifest.json")
+    try:
+        data = json.load(open(mpath, encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return 0, 0, "", [f"unreadable manifest.json: {e}"]
+    allowed_mem = _allowed_claude_memory_dirs(project)
+    plan = []
+    to_park = []
+    restored_srcs = set()
+    conflicts = []
+    for item in data.get("moved") or []:
+        if not isinstance(item, dict):
+            conflicts.append("invalid manifest entry")
+            continue
+        src = item.get("src") or ""
+        dst = item.get("dst") or ""
+        acct = item.get("account") or "claude"
+        if not src or not dst:
+            conflicts.append("empty path in manifest")
+            continue
+        if os.path.islink(dst) or os.path.islink(src):
+            conflicts.append(f"refused symlink path in manifest: {src}")
+            continue
+        dst_real = os.path.realpath(dst)
+        if not dst_real.startswith(arch_real + os.sep) or dst_real == os.path.realpath(mpath):
+            conflicts.append(f"archive source escapes archive dir: {dst}")
+            continue
+        bname = os.path.basename(src)
+        src_parent = os.path.realpath(os.path.dirname(src))
+        if (not bname or bname in (".", "..") or os.sep in bname
+                or src_parent not in allowed_mem):
+            conflicts.append(f"restore target outside project Claude memory: {src}")
+            continue
+        if not os.path.isfile(dst_real):
+            continue
+        restored_srcs.add(os.path.join(src_parent, bname))
+        if os.path.exists(src):
+            if _same_bytes(src, dst_real):
+                continue
+            if park_stamp and os.path.isfile(src) and not os.path.islink(src):
+                to_park.append((acct, src, bname))
+            else:
+                conflicts.append(f"destination already exists: {src}")
+                continue
+        plan.append((dst_real, src))
+    if conflicts:
+        return 0, 0, "", conflicts
+    if park_stamp and park_extras:
+        parked_paths = {os.path.realpath(p) for _, p, _ in to_park}
+        for acct, mdir in claude_memory_dirs(project):
+            mdir_real = os.path.realpath(mdir)
+            try:
+                names = sorted(os.listdir(mdir))
+            except OSError:
+                continue
+            for name in names:
+                full = os.path.join(mdir, name)
+                if not os.path.isfile(full) or os.path.islink(full):
+                    continue
+                canon = os.path.join(mdir_real, name)
+                if canon in restored_srcs or os.path.realpath(full) in parked_paths:
+                    continue
+                to_park.append((acct, full, name))
+                parked_paths.add(os.path.realpath(full))
+    park_dir = ""
+    if to_park:
+        base = os.path.join(project, SUB, "memory-archive", park_stamp)
+        park_dir = base
+        n = 1
+        while os.path.exists(park_dir) and n < 100:
+            park_dir = f"{base}-{n}"
+            n += 1
+    if dry:
+        return len(plan), len(to_park), park_dir, []
+    parked = []
+    if to_park:
+        multi_acct = len({a for a, _, _ in to_park}) > 1
+        files_root = os.path.join(park_dir, "files")
+        try:
+            for acct, src, bname in to_park:
+                rel = os.path.join(acct, bname) if multi_acct else bname
+                pdst = os.path.join(files_root, rel)
+                _move_file_safe(src, pdst)
+                parked.append({"account": acct, "src": src, "dst": pdst})
+            with open(os.path.join(park_dir, "manifest.json"), "w", encoding="utf-8") as mf:
+                json.dump({"project": project, "stamp": park_stamp, "moved": parked}, mf, indent=2)
+        except OSError as e:
+            all_back = True
+            for it in reversed(parked):
+                try:
+                    if os.path.isfile(it["dst"]) and not os.path.exists(it["src"]):
+                        _move_file_safe(it["dst"], it["src"])
+                    if os.path.exists(it["dst"]):
+                        all_back = False
+                except OSError:
+                    all_back = False
+            if all_back and os.path.isdir(park_dir):
+                shutil.rmtree(park_dir, ignore_errors=True)
+            return 0, 0, "", [f"failed parking existing memory: {e.strerror or e}"]
+    done = []
+    op = _copy_file_safe if copy_only else _move_file_safe
+    for dst_real, src in plan:
+        try:
+            op(dst_real, src)
+            done.append((dst_real, src))
+        except OSError as e:
+            # Roll back partial restore and return parked live files so nothing is stranded
+            for d_r, s_p in reversed(done):
+                try:
+                    if copy_only:
+                        if os.path.isfile(s_p):
+                            os.remove(s_p)
+                    elif os.path.isfile(s_p) and not os.path.exists(d_r):
+                        _move_file_safe(s_p, d_r)
+                except OSError:
+                    pass
+            for it in reversed(parked):
+                try:
+                    if os.path.isfile(it["dst"]) and not os.path.exists(it["src"]):
+                        _move_file_safe(it["dst"], it["src"])
+                except OSError:
+                    pass
+            return 0, 0, "", [f"failed restoring {src}: {e.strerror or e}"]
+    return len(done), len(parked), park_dir, []
+
+
+def restore_claude_memory(project, archive_dir, dry=False):
+    """Validate containment and restore archived Claude memory files; refuses partial move on conflict."""
+    restored, _parked, _pdir, conflicts = _restore_claude_memory_ex(project, archive_dir, dry=dry)
+    return restored, conflicts
+
+
+def project_rule_files(project):
+    """List repo-local rule files present in project (surfaced on reset, never modified)."""
+    if not project or not os.path.isdir(project):
+        return []
+    cands = ("CLAUDE.md", "AGENTS.md", "GEMINI.md", os.path.join(".github", "copilot-instructions.md"))
+    return [c for c in cands if os.path.isfile(os.path.join(project, c))]
+
+
+def _ts_in_epoch(ts, ep):
+    if not ts or not ep:
+        return True
+    if ts >= ep["ts"]:
+        return True
+    for s, e in _parse_epoch_ranges(ep.get("ranges", "")):
+        if (not s or ts >= s) and ts < e:
+            return True
+    return False
+
+
 def write_project_summary(project, db, out, max_lines=50):
     """Write a hard-capped (<=max_lines) cross-provider SUMMARY.md materialized view from acf.db."""
     try:
@@ -1574,18 +2151,37 @@ def write_project_summary(project, db, out, max_lines=50):
         except (OSError, subprocess.SubprocessError):
             pass
 
+    ep = active_epoch(db)
     total_threads = db.execute(
         "SELECT count(*) FROM threads WHERE parent IS NULL OR parent=''"
     ).fetchone()[0]
     now_s = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
+    if ep:
+        t_cond, t_par = _epoch_sql_window(ep, "t.last_ts")
+        epoch_threads = db.execute(
+            f"SELECT count(*) FROM threads t WHERE (t.parent IS NULL OR t.parent='') AND {t_cond}",
+            t_par,
+        ).fetchone()[0]
+        thread_meta = f"{epoch_threads} in epoch ({total_threads} total in acf.db)"
+    else:
+        thread_meta = str(total_threads)
+
     lines = [
         f"# Project Memory Summary: {proj_name}",
-        f"- **Project:** `{project}` | **Branch:** `{branch or '-'}` | **Threads:** {total_threads} | **Updated:** {now_s}",
+        f"- **Project:** `{project}` | **Branch:** `{branch or '-'}` | **Threads:** {thread_meta} | **Updated:** {now_s}",
         "- **Deep history:** `logs/acf/acf.db` — run `afc-logs show <id>` or `afc-logs search <terms>` on demand",
+    ]
+    if ep:
+        lbl = f" — {ep['label']}" if ep["label"] else ""
+        mode_tag = " (isolated slice + new work)" if _parse_epoch_ranges(ep.get("ranges", "")) else ""
+        lines.append(f"- **Active Epoch:** #{ep['id']} since {local(ep['ts']) or ep['ts']}{lbl}{mode_tag}")
+        if ep["note"]:
+            lines.append(f"- **Focus:** {' '.join(ep['note'].split())[:140]}")
+    lines.extend([
         "",
         "## Recent Sessions (newest first)",
-    ]
+    ])
 
     snap_lines = []
     if branch and (commits or dirty):
@@ -1599,22 +2195,48 @@ def write_project_summary(project, db, out, max_lines=50):
             snap_lines.append(f"- **Dirty:** {shown}{extra}")
 
     budget_for_sessions = max(3, cap - len(lines) - len(snap_lines))
-    rows = db.execute(
-        "SELECT t.id, t.tool, t.account, t.title, t.last_ts, "
-        "(SELECT count(*) FROM entries e WHERE e.thread=t.id AND e.kind='user') AS nu, "
-        "(SELECT count(*) FROM entries e WHERE e.thread=t.id AND e.kind='tool_call') AS nt "
-        "FROM threads t WHERE t.parent IS NULL OR t.parent='' "
-        "ORDER BY t.last_ts DESC LIMIT ?",
-        (budget_for_sessions,),
-    ).fetchall()
+    if ep:
+        e_cond, e_par = _epoch_sql_window(ep, "e.ts")
+        t_cond, t_par = _epoch_sql_window(ep, "t.last_ts")
+        f_cond, f_par = _epoch_sql_window(ep, "t.first_ts")
+        rows = db.execute(
+            f"SELECT t.id, t.tool, t.account, t.title, t.first_ts, t.last_ts, "
+            f"(SELECT count(*) FROM entries e WHERE e.thread=t.id AND e.kind='user' AND {e_cond}) AS nu, "
+            f"(SELECT count(*) FROM entries e WHERE e.thread=t.id AND e.kind='tool_call' AND {e_cond}) AS nt, "
+            f"(SELECT e.text FROM entries e WHERE e.thread=t.id AND e.kind='user' AND {e_cond} ORDER BY e.id ASC LIMIT 1) AS ep_u "
+            f"FROM threads t WHERE (t.parent IS NULL OR t.parent='') AND {t_cond} "
+            f"AND (EXISTS (SELECT 1 FROM entries e WHERE e.thread=t.id AND {e_cond} AND e.kind IN ('user','tool_call')) "
+            f"     OR ({f_cond} AND t.title IS NOT NULL AND t.title!='' AND t.title!=t.id)) "
+            f"ORDER BY t.last_ts DESC LIMIT ?",
+            [*e_par, *e_par, *e_par, *t_par, *e_par, *f_par, budget_for_sessions],
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT t.id, t.tool, t.account, t.title, t.first_ts, t.last_ts, "
+            "(SELECT count(*) FROM entries e WHERE e.thread=t.id AND e.kind='user') AS nu, "
+            "(SELECT count(*) FROM entries e WHERE e.thread=t.id AND e.kind='tool_call') AS nt, "
+            "NULL AS ep_u "
+            "FROM threads t WHERE (t.parent IS NULL OR t.parent='') "
+            "AND (EXISTS (SELECT 1 FROM entries e WHERE e.thread=t.id AND e.kind IN ('user','tool_call')) "
+            "     OR (t.title IS NOT NULL AND t.title!='' AND t.title!=t.id)) "
+            "ORDER BY t.last_ts DESC LIMIT ?",
+            (budget_for_sessions,),
+        ).fetchall()
 
     if not rows:
-        lines.append("- No sessions logged yet.")
+        if ep:
+            lines.append(f"- Fresh epoch #{ep['id']} — no sessions yet since {local(ep['ts']) or ep['ts']}.")
+        else:
+            lines.append("- No sessions logged yet.")
     else:
-        for tid, tool, acct, title, lts, nu, nt in rows:
+        for tid, tool, acct, title, fts, lts, nu, nt, ep_u in rows:
             when_s = (local(lts) or "")[5:16] or "?"
             who = f"{tool}/{acct}" if acct else (tool or "agent")
-            clean_title = " ".join((title or tid).split())
+            # For threads originating outside the active epoch window, prefer the first in-epoch prompt
+            use_title = title
+            if ep and fts and not _ts_in_epoch(fts, ep) and ep_u:
+                use_title = ep_u
+            clean_title = " ".join((use_title or tid).split())
             if len(clean_title) > 68:
                 clean_title = clean_title[:67] + "…"
             lines.append(f"- [{when_s}] `{who}` `{tid}` — {clean_title} ({nu}u/{nt}t)")
@@ -1622,6 +2244,542 @@ def write_project_summary(project, db, out, max_lines=50):
     lines.extend(snap_lines)
     lines = lines[:cap]
     out.write("\n".join(lines) + "\n")
+
+
+def reset_project_memory(project, label="", note="", keep_claude_mem=False, dry=False):
+    """Record a fresh active epoch in acf.db, archive Claude memory, and rebuild SUMMARY.md (never erases acf.db)."""
+    project = os.path.abspath(os.path.expanduser(project))
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    ts = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    rule_files = project_rule_files(project)
+    if dry:
+        arch_dir, moved = ("", []) if keep_claude_mem else archive_claude_memory(project, stamp, dry=True)
+        db = open_db(project)
+        total = db.execute("SELECT count(*) FROM threads WHERE parent IS NULL OR parent=''").fetchone()[0] if db else 0
+        if db:
+            db.close()
+        return {
+            "dry": True, "project": project, "epoch_id": None, "ts": ts,
+            "label": label, "note": note, "archive_dir": arch_dir,
+            "archived_count": len(moved), "audit_threads": total,
+            "summary_path": os.path.join(project, SUB, "SUMMARY.md"),
+            "rule_files": rule_files,
+        }
+    # Validate and lock acf.db BEFORE moving any Claude memory files so corrupt/locked DB leaves zero orphans
+    st = Store(project).open(timeout=10)
+    arch_dir = ""
+    moved = []
+    try:
+        st.db.execute("BEGIN IMMEDIATE")
+        ts = _next_epoch_ts(st.db)
+        if not keep_claude_mem:
+            arch_dir, moved = archive_claude_memory(project, stamp, dry=False)
+        cur = st.db.execute(
+            "INSERT INTO epochs (ts, label, note, archive_dir, active) VALUES (?,?,?,?,1)",
+            (ts, label.strip(), note.strip(), arch_dir),
+        )
+        epoch_id = cur.lastrowid
+        total = st.db.execute("SELECT count(*) FROM threads WHERE parent IS NULL OR parent=''").fetchone()[0]
+        st.db.commit()
+    except Exception:
+        try:
+            st.db.rollback()
+        except sqlite3.Error:
+            pass
+        if arch_dir and moved:
+            restore_claude_memory(project, arch_dir, dry=False)
+        raise
+    finally:
+        st.db.close()
+    sum_path = refresh_project_summary(project)
+    return {
+        "dry": False, "project": project, "epoch_id": epoch_id, "ts": ts,
+        "label": label.strip(), "note": note.strip(), "archive_dir": arch_dir,
+        "archived_count": len(moved), "audit_threads": total,
+        "summary_path": sum_path or os.path.join(project, SUB, "SUMMARY.md"),
+        "rule_files": rule_files,
+    }
+
+
+def _next_epoch_ts(db):
+    """UTC timestamp strictly greater than max(threads.last_ts) and max(epochs.ts)."""
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_t = db.execute("SELECT max(last_ts) FROM threads WHERE parent IS NULL OR parent=''").fetchone()[0] or ""
+    max_e = db.execute("SELECT max(ts) FROM epochs").fetchone()[0] or ""
+    hi = max(max_t, max_e)
+    if hi and ts <= hi:
+        try:
+            bumped = datetime.datetime.fromisoformat(hi.replace("Z", "+00:00")) + datetime.timedelta(seconds=1)
+            ts = bumped.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    return ts
+
+
+def restore_project_epoch(project, target_id, label="", note="", keep_claude_mem=False, merge=False, dry=False):
+    """Restore an older epoch (#0 baseline or #1..#N) as an isolated log slice + safe-swapped Claude memory."""
+    project = os.path.abspath(os.path.expanduser(project))
+    db_path = os.path.join(project, SUB, "acf.db")
+    if not os.path.isfile(db_path):
+        return {"ok": False, "reason": f"no acf.db for {project}"}
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    if dry:
+        db = open_db(project)
+        if db is None:
+            return {"ok": False, "reason": f"no acf.db for {project}"}
+        try:
+            info, err = _epoch_slice_info(db, target_id)
+            if err:
+                return {"ok": False, "reason": err}
+            if info["is_latest_active"] and not merge:
+                return {"ok": True, "dry": True, "already_active": True, "project": project, "target_id": target_id}
+            swap_mem = not keep_claude_mem and not info["memory_is_live"]
+            arch_dir, live_moved = archive_claude_memory(project, stamp, dry=True) if swap_mem else ("", [])
+            restored_cnt, conflicts = 0, []
+            if swap_mem and info["archive_dir"]:
+                restored_cnt, _pk, _pd, conflicts = _restore_claude_memory_ex(
+                    project, info["archive_dir"], dry=True, copy_only=True, park_stamp=f"{stamp}-dry"
+                )
+            if conflicts:
+                return {"ok": False, "reason": "restore conflict: " + "; ".join(conflicts)}
+            return {
+                "ok": True, "dry": True, "already_active": False, "project": project,
+                "target_id": target_id, "target_label": info["label"], "merge": merge,
+                "epoch_id": None, "parked_count": len(live_moved), "archive_dir": arch_dir,
+                "restored_count": restored_cnt, "source_archive": info["archive_dir"],
+                "memory_live": info["memory_is_live"],
+                "ranges": info["ranges"], "summary_path": os.path.join(project, SUB, "SUMMARY.md"),
+            }
+        finally:
+            db.close()
+
+    st = Store(project).open(timeout=10)
+    arch_dir = ""
+    live_moved = []
+    copied_targets = []
+    try:
+        st.db.execute("BEGIN IMMEDIATE")
+        info, err = _epoch_slice_info(st.db, target_id)
+        if err:
+            st.db.rollback()
+            return {"ok": False, "reason": err}
+        if info["is_latest_active"] and not merge:
+            st.db.rollback()
+            return {"ok": True, "dry": False, "already_active": True, "project": project, "target_id": target_id}
+        swap_mem = not keep_claude_mem and not info["memory_is_live"]
+        # Pre-validate target archive containment & manifest BEFORE moving any live memory files
+        if swap_mem and info["archive_dir"]:
+            _rc, _pk, _pd, pre_conf = _restore_claude_memory_ex(
+                project, info["archive_dir"], dry=True, copy_only=True, park_stamp=f"{stamp}-precheck"
+            )
+            if pre_conf:
+                st.db.rollback()
+                return {"ok": False, "reason": "restore conflict: " + "; ".join(pre_conf)}
+        ts = _next_epoch_ts(st.db)
+        restored_cnt = 0
+        if swap_mem:
+            arch_dir, live_moved = archive_claude_memory(project, stamp, dry=False)
+            if info["archive_dir"]:
+                # Snapshot validated target paths from manifest so rollback can clean any copied files on DB failure
+                allowed_mem = _allowed_claude_memory_dirs(project)
+                try:
+                    mdata = json.load(open(os.path.join(os.path.realpath(info["archive_dir"]), "manifest.json"), encoding="utf-8"))
+                    copied_targets = [
+                        it.get("src", "") for it in (mdata.get("moved") or [])
+                        if isinstance(it, dict) and it.get("src")
+                        and os.path.realpath(os.path.dirname(it["src"])) in allowed_mem
+                    ]
+                except (OSError, ValueError):
+                    copied_targets = []
+                restored_cnt, _pk, _pd, rconf = _restore_claude_memory_ex(
+                    project, info["archive_dir"], dry=False, copy_only=True, park_stamp=""
+                )
+                if rconf:
+                    raise OSError("; ".join(rconf))
+        if merge and target_id == 0:
+            st.db.execute("UPDATE epochs SET active=0 WHERE active=1")
+            epoch_id = None
+            ranges_list = []
+        else:
+            if merge:
+                if info["ranges"]:
+                    start_ts = info["ranges"][0][0]
+                    ranges_list = [(start_ts, ts)] if start_ts else [("", ts)]
+                elif info["open_from"]:
+                    ranges_list = [(info["open_from"], ts)]
+                else:
+                    ranges_list = [("", ts)]
+            else:
+                ranges_list = list(info["ranges"])
+                if info["open_from"]:
+                    ranges_list.append((info["open_from"], ts))
+                ranges_list = ranges_list[-16:]
+            lbl = label.strip() or (f"restored #{target_id}" + (f" ({info['label']})" if info["label"] and info["label"] != "baseline" else ""))
+            cur = st.db.execute(
+                "INSERT INTO epochs (ts, label, note, archive_dir, active, ranges, restored_from) VALUES (?,?,?,?,1,?,?)",
+                (ts, lbl, note.strip(), arch_dir, json.dumps(ranges_list) if ranges_list else "", target_id),
+            )
+            epoch_id = cur.lastrowid
+        st.db.commit()
+    except Exception:
+        try:
+            st.db.rollback()
+        except sqlite3.Error:
+            pass
+        for cp in copied_targets:
+            try:
+                if cp and os.path.isfile(cp) and not os.path.islink(cp):
+                    os.remove(cp)
+            except OSError:
+                pass
+        if arch_dir and live_moved:
+            restore_claude_memory(project, arch_dir, dry=False)
+        raise
+    finally:
+        st.db.close()
+    sum_path = refresh_project_summary(project)
+    return {
+        "ok": True, "dry": False, "already_active": False, "project": project,
+        "target_id": target_id, "target_label": info["label"], "merge": merge,
+        "epoch_id": epoch_id, "ts": ts, "parked_count": len(live_moved), "archive_dir": arch_dir,
+        "restored_count": restored_cnt, "source_archive": info["archive_dir"],
+        "memory_live": info["memory_is_live"],
+        "ranges": ranges_list, "summary_path": sum_path or os.path.join(project, SUB, "SUMMARY.md"),
+    }
+
+
+def undo_project_reset(project, clear_all=False, dry=False):
+    """Deactivate latest active epoch (or all with clear_all) and safely restore archived Claude memory."""
+    project = os.path.abspath(os.path.expanduser(project))
+    db_path = os.path.join(project, SUB, "acf.db")
+    if not os.path.isfile(db_path):
+        return {"ok": False, "reason": f"no acf.db for {project}"}
+    park_stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-pre-undo"
+    if dry:
+        db = open_db(project)
+        if db is None:
+            return {"ok": False, "reason": f"no acf.db for {project}"}
+        try:
+            if clear_all:
+                eps = [e for e in list_epochs(db) if e["active"]]
+                if not eps:
+                    return {"ok": False, "reason": "no active memory epoch to clear"}
+                return {"ok": True, "dry": True, "project": project, "cleared": len(eps), "undone_id": None,
+                        "active_now": None, "restored": 0, "parked": 0, "park_dir": "", "conflicts": [], "summary_path": None}
+            ep = active_epoch(db)
+            if not ep:
+                return {"ok": False, "reason": "no active memory epoch to undo"}
+            would_restore, would_park, park_dir, conflicts = _restore_claude_memory_ex(
+                project, ep["archive_dir"], dry=True, copy_only=True, park_stamp=park_stamp,
+                park_extras=bool(ep["archive_dir"]),
+            )
+            if conflicts:
+                return {"ok": False, "reason": "restore conflict (epoch kept active): " + "; ".join(conflicts)}
+            eps = [e for e in list_epochs(db) if e["active"] and e["id"] != ep["id"]]
+            return {"ok": True, "dry": True, "project": project, "cleared": 1, "undone_id": ep["id"],
+                    "active_now": eps[0] if eps else None, "restored": would_restore, "parked": would_park,
+                    "park_dir": park_dir, "conflicts": [], "summary_path": None}
+        finally:
+            db.close()
+    st = Store(project).open(timeout=10)
+    try:
+        if clear_all:
+            n = st.db.execute("UPDATE epochs SET active=0 WHERE active=1").rowcount
+            if not n:
+                return {"ok": False, "reason": "no active memory epoch to clear"}
+            st.db.commit()
+            restored, parked, park_dir = 0, 0, ""
+            undone_id = None
+            prev = None
+        else:
+            ep = active_epoch(st.db)
+            if not ep:
+                return {"ok": False, "reason": "no active memory epoch to undo"}
+            # Validate, safely park any post-reset live memory, and copy archived memory (keeps archive immutable)
+            restored, parked, park_dir, conflicts = _restore_claude_memory_ex(
+                project, ep["archive_dir"], dry=False, copy_only=True, park_stamp=park_stamp,
+                park_extras=bool(ep["archive_dir"]),
+            )
+            if conflicts:
+                return {"ok": False, "reason": "restore conflict (epoch kept active): " + "; ".join(conflicts)}
+            if park_dir:
+                st.db.execute("UPDATE epochs SET active=0, end_archive_dir=? WHERE id=?", (park_dir, ep["id"]))
+            else:
+                st.db.execute("UPDATE epochs SET active=0 WHERE id=?", (ep["id"],))
+            st.db.commit()
+            undone_id = ep["id"]
+            prev = active_epoch(st.db)
+            n = 1
+    finally:
+        st.db.close()
+    sum_path = refresh_project_summary(project)
+    return {
+        "ok": True, "dry": False, "project": project, "cleared": n, "undone_id": undone_id,
+        "active_now": prev, "restored": restored, "parked": parked, "park_dir": park_dir,
+        "conflicts": [], "summary_path": sum_path,
+    }
+
+
+def _resolve_project_arg(args, flag_opts=()):
+    """Resolve optional positional project DIR (never falls back to HOME if explicit DIR is missing)."""
+    skip_next = False
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in flag_opts:
+            skip_next = True
+            continue
+        if a.startswith("-"):
+            continue
+        cand = os.path.abspath(os.path.expanduser(a))
+        if not os.path.isdir(cand):
+            return cand
+        # Resolve git worktrees to their main repo so reset targets the same acf.db ingestion uses
+        cur = os.path.realpath(cand)
+        while cur not in ("/", HOME) and len(cur) > 1:
+            main = worktree_main(cur)
+            if main and main != cur and os.path.isdir(main):
+                return main
+            if os.path.isdir(os.path.join(cur, ".git")):
+                break
+            cur = os.path.dirname(cur)
+        return cand
+    return project_here()
+
+
+def _parse_reset_args(args):
+    """Validate flags for `afc-logs reset`; reject unknown flags so typos like --dryrun never reset."""
+    val_flags = {"--label", "--note", "--restore"}
+    bool_flags = {"--keep-claude-mem", "--undo", "--clear", "--merge", "--dry-run", "-h", "--help"}
+    all_flags = val_flags | bool_flags
+    opts = {
+        "label": "", "note": "", "restore": None, "merge": False,
+        "keep_mem": False, "undo": False, "clear": False, "dry": False, "help": False, "dir": None,
+    }
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            opts["help"] = True
+            return opts, ""
+        if a.startswith("--label=") or a.startswith("--note=") or a.startswith("--restore="):
+            k, v = a.split("=", 1)
+            if k == "--restore":
+                try:
+                    rid = int(v)
+                    if rid < 0:
+                        raise ValueError
+                except ValueError:
+                    return None, f"invalid epoch id for --restore: {v}"
+                opts["restore"] = rid
+            else:
+                opts[k[2:]] = v
+            i += 1
+            continue
+        if a in val_flags:
+            if i + 1 >= len(args):
+                return None, f"missing value for {a}"
+            nxt = args[i + 1]
+            if nxt in all_flags or nxt.startswith("-"):
+                hint = f"; use {a}=TEXT for leading '-'" if a != "--restore" else ""
+                return None, f"missing value for {a} (got option {nxt}{hint})"
+            if a == "--restore":
+                try:
+                    rid = int(nxt)
+                    if rid < 0:
+                        raise ValueError
+                except ValueError:
+                    return None, f"invalid epoch id for --restore: {nxt}"
+                opts["restore"] = rid
+            else:
+                opts[a[2:]] = nxt
+            i += 2
+            continue
+        if a in bool_flags:
+            k = {
+                "--keep-claude-mem": "keep_mem", "--undo": "undo",
+                "--clear": "clear", "--merge": "merge", "--dry-run": "dry",
+            }[a]
+            opts[k] = True
+            i += 1
+            continue
+        if a.startswith("-"):
+            return None, f"unknown option: {a}"
+        if opts["dir"] is not None:
+            return None, f"unexpected extra argument: {a}"
+        opts["dir"] = a
+        i += 1
+    modes = sum(bool(x) for x in (opts["undo"], opts["clear"], opts["restore"] is not None))
+    if modes > 1:
+        return None, "use only one of --undo, --clear, or --restore ID"
+    if opts["merge"] and opts["restore"] is None:
+        return None, "--merge requires --restore ID"
+    return opts, ""
+
+
+def cmd_reset(args):
+    """Start, undo, or restore an isolated project memory epoch without erasing acf.db audit history."""
+    opts, err = _parse_reset_args(args)
+    if err:
+        print(f"afc-logs reset: {err}", file=sys.stderr)
+        return 2
+    if opts["help"]:
+        print("Usage: afc-logs reset [DIR] [--label TEXT] [--note TEXT] [--keep-claude-mem] [--restore ID [--merge]|--undo|--clear] [--dry-run]")
+        return 0
+    project = _resolve_project_arg([opts["dir"]] if opts["dir"] is not None else [])
+    if not os.path.isdir(project):
+        print(f"no such project folder: {project}", file=sys.stderr)
+        return 1
+    dry = opts["dry"]
+    if opts["restore"] is not None:
+        try:
+            res = restore_project_epoch(
+                project, opts["restore"], label=opts["label"], note=opts["note"],
+                keep_claude_mem=opts["keep_mem"], merge=opts["merge"], dry=dry,
+            )
+        except (OSError, sqlite3.Error) as e:
+            print(f"restore failed for {project}: {e}", file=sys.stderr)
+            return 1
+        if not res["ok"]:
+            print(res["reason"], file=sys.stderr)
+            return 1
+        if res.get("already_active"):
+            print(f"Epoch #{res['target_id']} is already active for {project}; nothing changed.")
+            return 0
+        prefix = "DRY RUN: would restore" if dry else "Restored"
+        mode_s = "merged forward" if res["merge"] else "isolated slice + new work"
+        ep_s = f" as Epoch #{res['epoch_id']}" if res["epoch_id"] is not None else " (full history)"
+        print(f"{prefix} Epoch #{res['target_id']} for {project}{ep_s} ({mode_s}).")
+        if not opts["keep_mem"]:
+            if res.get("memory_live"):
+                print("  Claude memory: already live for this epoch (kept in place)")
+            else:
+                if res["parked_count"]:
+                    pv = "would park" if dry else "parked"
+                    print(f"  live memory:   {pv} {res['parked_count']} file(s) -> {res['archive_dir']}")
+                rv = "would copy" if dry else "copied"
+                if res["restored_count"]:
+                    print(f"  restored mem:  {rv} {res['restored_count']} file(s) from {res['source_archive']} (archive kept immutable)")
+                else:
+                    print("  restored mem:  none in that epoch's snapshot")
+        else:
+            print("  Claude memory: kept as-is (--keep-claude-mem)")
+        print(f"  SUMMARY.md:    {'would rebuild' if dry else 'rebuilt'} ({res['summary_path']}); acf.db audit history untouched.")
+        return 0
+    if opts["undo"] or opts["clear"]:
+        clear_all = opts["clear"]
+        res = undo_project_reset(project, clear_all=clear_all, dry=dry)
+        if not res["ok"]:
+            print(res["reason"], file=sys.stderr)
+            return 1
+        prefix = "DRY RUN: would " if dry else ""
+        if clear_all:
+            verb = "clear" if dry else "Cleared"
+            print(f"{prefix}{verb} {res['cleared']} active epoch(s) for {project}; SUMMARY.md restored to full history.")
+        else:
+            verb = "undo" if dry else "Undid"
+            now_s = f"Epoch #{res['active_now']['id']}" if res["active_now"] else "full history"
+            r_verb = "would restore" if dry else "restored"
+            p_verb = "would park" if dry else "parked"
+            parts = []
+            if res.get("parked"):
+                parts.append(f"{p_verb} {res['parked']} live file(s) -> {os.path.basename(res['park_dir'])}")
+            if res["restored"]:
+                parts.append(f"{r_verb} {res['restored']} archived file(s)")
+            extra = ("; " + ", ".join(parts)) if parts else ""
+            print(f"{prefix}{verb} Epoch #{res['undone_id']} for {project} -> now {now_s}{extra}. acf.db untouched.")
+        return 0
+    label = opts["label"]
+    note = opts["note"]
+    keep_mem = opts["keep_mem"]
+    try:
+        res = reset_project_memory(project, label=label, note=note, keep_claude_mem=keep_mem, dry=dry)
+    except (OSError, sqlite3.Error) as e:
+        print(f"reset failed for {project}: {e}", file=sys.stderr)
+        return 1
+    tag = "DRY RUN: would start" if dry else f"Started Epoch #{res['epoch_id']}"
+    print(f"{tag} for {res['project']} at {local(res['ts']) or res['ts']}"
+          + (f" ({res['label']})" if res["label"] else ""))
+    print(f"  audit DB:      {res['audit_threads']} thread(s) preserved in logs/acf/acf.db (0 deleted)")
+    if keep_mem:
+        print("  Claude memory: kept as-is (--keep-claude-mem)")
+    elif res["archived_count"]:
+        verb = "would archive" if dry else "archived"
+        print(f"  Claude memory: {verb} {res['archived_count']} file(s) -> {res['archive_dir']}")
+    else:
+        print("  Claude memory: none found for this project")
+    print(f"  SUMMARY.md:    {'would rebuild' if dry else 'rebuilt'} ({res['summary_path']})")
+    if res["rule_files"]:
+        print(f"  repo rules:    untouched ({', '.join(res['rule_files'])}) — review if stale")
+    return 0
+
+
+def cmd_epochs(args):
+    """List recorded memory epochs for a project."""
+    pos = None
+    for a in args:
+        if a in ("-h", "--help"):
+            print("Usage: afc-logs epochs [DIR]")
+            return 0
+        if a.startswith("-"):
+            print(f"afc-logs epochs: unknown option: {a}", file=sys.stderr)
+            return 2
+        if pos is not None:
+            print(f"afc-logs epochs: unexpected extra argument: {a}", file=sys.stderr)
+            return 2
+        pos = a
+    project = _resolve_project_arg([pos] if pos is not None else [])
+    if not os.path.isdir(project):
+        print(f"no such project folder: {project}", file=sys.stderr)
+        return 1
+    db = open_db(project)
+    if db is None:
+        print(f"no acf.db for {project}", file=sys.stderr)
+        return 1
+    try:
+        eps_asc = list_epochs(db, ascending=True)
+        cur_active = active_epoch(db)
+        total = db.execute("SELECT count(*) FROM threads WHERE parent IS NULL OR parent=''").fetchone()[0]
+        base_n = 0
+        slice_counts = {}
+        slice_infos = {}
+        if eps_asc:
+            base_n = db.execute(
+                "SELECT count(*) FROM threads WHERE (parent IS NULL OR parent='') AND last_ts<?",
+                (eps_asc[0]["ts"],),
+            ).fetchone()[0]
+            for ep in eps_asc:
+                sinfo, _ = _compute_epoch_slice(eps_asc, cur_active, ep["id"])
+                slice_infos[ep["id"]] = sinfo
+                cond, par = _slice_sql_window(sinfo["ranges"], sinfo["open_from"], "last_ts")
+                slice_counts[ep["id"]] = db.execute(
+                    f"SELECT count(*) FROM threads WHERE (parent IS NULL OR parent='') AND {cond}", par
+                ).fetchone()[0]
+    finally:
+        db.close()
+    print(f"Project: {project} ({total} audit thread(s) in acf.db)")
+    if not eps_asc:
+        print("  No memory epochs set (SUMMARY.md uses full history).")
+        return 0
+    for idx in range(len(eps_asc) - 1, -1, -1):
+        ep = eps_asc[idx]
+        sinfo = slice_infos[ep["id"]]
+        is_cur = bool(cur_active and cur_active["id"] == ep["id"])
+        state = "ACTIVE  " if is_cur else ("stacked " if ep["active"] else "inactive")
+        lbl = f"  {ep['label']}" if ep["label"] else ""
+        cnt = slice_counts.get(ep["id"], 0)
+        snap_n = _archive_manifest_count(sinfo["archive_dir"])
+        mem_s = f"  mem={snap_n}f" if snap_n else ("  mem=live" if sinfo["memory_is_live"] else "")
+        print(f"  #{ep['id']:<3} {state}  {local(ep['ts']) or ep['ts']}  ({cnt}t){mem_s}{lbl}")
+        if ep["note"]:
+            print(f"       focus: {ep['note']}")
+    base_mem = _archive_manifest_count(eps_asc[0]["archive_dir"])
+    bmem_s = f"  mem={base_mem}f" if base_mem else ""
+    print(f"  #0   baseline  ..{local(eps_asc[0]['ts']) or eps_asc[0]['ts']}  ({base_n}t){bmem_s}")
+    print("  Restore any epoch: afc-logs reset --restore <id>  (safe-archives live memory; 0 audit rows lost)")
+    return 0
 
 
 def refresh_project_summary(project, max_lines=50):
@@ -1894,6 +3052,10 @@ def main(argv):
             return cmd_handoff(args)
         if cmd == "summary":
             return cmd_summary(args)
+        if cmd == "reset":
+            return cmd_reset(args)
+        if cmd == "epochs":
+            return cmd_epochs(args)
         if cmd == "time":
             return cmd_time(args)
         if cmd == "prune-md":

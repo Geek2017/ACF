@@ -437,13 +437,14 @@ def hit_from(hits, pos, back=False, same=True):
 # one open file
 
 class Doc:
-    def __init__(self, path, text, mtime):
+    def __init__(self, path, text, mtime, file_id=None):
         self.path = path
         self.crlf = "\r\n" in text
         self.lines = (text.replace("\r\n", "\n") if self.crlf else text).split("\n")
         self.indent = "\t" if sum(1 for l in self.lines[:2000] if l.startswith("\t")) > \
             sum(1 for l in self.lines[:2000] if l.startswith("    ")) else " " * TABW
         self.mtime = mtime
+        self.file_id = file_id
         self.cy = self.cx = self.top = self.left = 0
         self.tseg = 0                   # the first screen row shows this wrapped row of line top
         self.want = None                # display column kept while moving up and down
@@ -628,6 +629,20 @@ class Doc:
         self.cx = i
 
 
+def _file_identity(path, st=None):
+    st = os.stat(path) if st is None else st
+    return (st.st_mtime, st.st_ino, st.st_dev, os.path.realpath(path))
+
+
+def _safe_file_identity(path):
+    real = os.path.realpath(path)
+    try:
+        st = os.stat(path)
+        return (st.st_mtime, st.st_ino, st.st_dev, real)
+    except OSError:
+        return (None, None, None, real)
+
+
 def load(path):
     """(Doc, None) or (None, why it is not opened)."""
     try:
@@ -640,18 +655,25 @@ def load(path):
         return None, f"not opened: {e.strerror or e}"
     if b"\0" in raw[:8192]:
         return None, "not opened: a binary file"
-    return Doc(path, raw.decode("utf-8", "surrogateescape"), st.st_mtime), None
+    return Doc(path, raw.decode("utf-8", "surrogateescape"), st.st_mtime, _file_identity(path, st)), None
 
 
-def save(doc):
-    """None, or why it was not saved. Writes beside the file and swaps it in, so a failure leaves the file as it was."""
-    tmp = f"{doc.path}.afc-ide.{os.getpid()}"
+def save(doc, expected_target=None):
+    """None, or why it was not saved. Writes beside the real target and swaps it in, keeping symlinks intact."""
+    real = os.path.realpath(doc.path)
+    if expected_target is not None and real != expected_target:
+        return "not saved: file target changed on disk"
+    target = real if os.path.islink(doc.path) else doc.path
+    tmp = f"{target}.afc-ide.{os.getpid()}"
     try:
         with open(tmp, "wb") as f:
             f.write(doc.text().encode("utf-8", "surrogateescape"))
-        shutil.copymode(doc.path, tmp)
-        os.replace(tmp, doc.path)
-        doc.mtime = os.stat(doc.path).st_mtime
+        if os.path.exists(target):
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+        st = os.stat(doc.path)
+        doc.mtime = st.st_mtime
+        doc.file_id = _file_identity(doc.path, st)
     except OSError as e:
         try:
             os.remove(tmp)
@@ -753,14 +775,19 @@ class App:
         d = self.doc()
         if not d:
             return
-        try:
-            changed = os.stat(d.path).st_mtime != d.mtime
-        except OSError:
-            changed = False
+        cur_id = _safe_file_identity(d.path)
+        if d.file_id is not None:
+            changed = (cur_id[3] != d.file_id[3]) if cur_id[0] is None else (cur_id != d.file_id)
+        else:
+            changed = cur_id[0] is not None and cur_id[0] != d.mtime
         def go(yes=True):
-            if yes:
-                why = save(d)
-                self.msg = why or f"saved {self.rel(d.path)}"
+            if not yes:
+                return
+            if changed and _safe_file_identity(d.path) != cur_id:
+                self.msg = f"{self.rel(d.path)} changed again on disk — not saved; press Ctrl+S to retry"
+                return
+            why = save(d, expected_target=cur_id[3])
+            self.msg = why or f"saved {self.rel(d.path)}"
         if changed:
             self.ask = (f"{self.rel(d.path)} changed on disk since it was opened: overwrite it? y/N", go)
         else:
@@ -1420,13 +1447,16 @@ def popup_cmd(client, root, *args):
             "-E", "-B", "-x", "C", "-y", "C", "-w", "100%", "-h", "100%", "-d", root, inner]
 
 
-def open_popup(client, root):
-    """afc-ide --open CLIENT [FOLDER] (the Alt+I key, through run-shell, which fills in the client's
-    name; a popup's own command line gets no #{...} filled in). Waits while the popup is open."""
+def open_popup(client, root, first=None):
+    """afc-ide --open CLIENT [FOLDER|FILE] [FILE] (Alt+I / ACF menu). Waits while the popup is open."""
     if not client:
         print("afc-ide --open: which tmux client? (#{client_name})", file=sys.stderr)
         return 2
-    return subprocess.run(popup_cmd(client, root)).returncode
+    if os.path.isfile(root):
+        root, first = os.path.dirname(root), root
+    extra = [root, first] if first else []
+    # Interactive popup blocks until the user closes afc-ide (no short timeout).
+    return subprocess.run(popup_cmd(client, root, *extra), timeout=None).returncode
 
 
 def reopen(app):
@@ -1494,8 +1524,13 @@ def main(argv):
         print(__doc__.strip())
         return 0
     if argv and argv[0] == "--open":
-        return open_popup(argv[1] if len(argv) > 1 else "",
-                          os.path.abspath(os.path.expanduser(argv[2])) if len(argv) > 2 else os.getcwd())
+        target = os.path.abspath(os.path.expanduser(argv[2])) if len(argv) > 2 else os.getcwd()
+        first = None
+        if os.path.isfile(target):
+            target, first = os.path.dirname(target), target
+        if len(argv) > 3:
+            first = os.path.abspath(os.path.join(target, os.path.expanduser(argv[3])))
+        return open_popup(argv[1] if len(argv) > 1 else "", target, first)
     client = resume = None
     while argv and argv[0] in ("--client", "--resume") and len(argv) > 1:
         if argv[0] == "--client":

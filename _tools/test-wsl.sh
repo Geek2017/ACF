@@ -54,7 +54,12 @@ mk wslpath <<EOF
 # -w: Linux path -> Windows path. -u: back again. Only what the fleet uses.
 case "\$1" in
   -w) printf '%s\n' "\\\\\\\\wsl.localhost\\\\Ubuntu\${2//\//\\\\}" ;;
-  -u) p=\${2//\\\\//}; case "\$p" in C:/*) printf '%s\n' "/mnt/c/\${p#C:/}" ;; *) printf '%s\n' "\$p" ;; esac ;;
+  -u) p=\${2//\\\\//}
+      case "\$p" in
+        C:/Users/jo/AppData/Local*) printf '%s\n' "$SBX/lad\${p#C:/Users/jo/AppData/Local}" ;;   # %LOCALAPPDATA%, in the sandbox
+        C:/*) printf '%s\n' "/mnt/c/\${p#C:/}" ;;
+        *) printf '%s\n' "\$p" ;;
+      esac ;;
 esac
 EOF
 mk wt.exe <<EOF
@@ -119,6 +124,13 @@ run --new-window >/dev/null 2>&1 &
 sleep 2; kill %1 2>/dev/null
 has "$W/wt.log" "wsl.exe -d Ubuntu" "it opens Windows Terminal on this distro"
 has "$W/wt.log" "-w new" "in a window of its own"
+hasnt "$W/wt.log" "-p Fleet" "with no Fleet profile in Windows Terminal it asks for none"
+WTS="$SBX/lad/Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState"; mkdir -p "$WTS"
+printf '{ "profiles": { "list": [ { "name": "Ubuntu" }, { "name" : "Fleet", "colorScheme": "ACF Tokyo Night" } ] } }\n' > "$WTS/settings.json"
+: > "$W/wt.log"
+run --new-window >/dev/null 2>&1 &
+sleep 2; kill %1 2>/dev/null
+has "$W/wt.log" "-w new -p Fleet --title ACF wsl.exe -d Ubuntu" "with the Fleet profile there (windows-setup.sh) the window opens in it: the fleet's theme and font"
 
 echo "The copy (afc-copy to Windows' clipboard)"
 cp_run() { env -i HOME="$H" PATH="$W:$UB" WSL_DISTRO_NAME=Ubuntu DISPLAY=:0 LANG=C.UTF-8 \

@@ -1105,7 +1105,7 @@ def ppid(pid):
 def fleet_pane():
     """(tmux command, pane id) of the fleet pane this hook runs under, or None."""
     exe = tmux_cmd()
-    if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+    if afc_state.env_tmux_sock() and os.environ.get("TMUX_PANE"):
         return [exe], os.environ["TMUX_PANE"]
     cmd = [exe, "-L", SOCK]
     try:

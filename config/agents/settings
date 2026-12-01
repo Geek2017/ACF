@@ -4,6 +4,11 @@
 #notify-wait on        # desktop notification when an agent asks you something
 #notify-done on        # ... and when an agent finishes a turn that took a while
 #notify-after 30       # how many seconds a turn must have taken for that
+#auto-resume on        # auto-send "continue" (or submit queued draft) after ~10s on API/net drop (max 3 tries)
+#auto-sleep 4          # hours a Claude split may rest before it goes to sleep: its memory is freed, its chat
+                      # is kept, and Enter in the split wakes it (agents --sleep, --wake); off or 0 = never
+#token-guard 250k     # nudge runaway agents/workflows & alert you when output tokens hit this cap (150k, 250k,
+                      # 500k) or a meterless turn runs >30m non-stop (afc-budget); off = disabled
 #limit-warn 90         # warn once the pane's account has used this share (percent) of a plan limit
 #start-gap 2           # seconds between one agent's start and the next after a restart
 #start-agent claude   # what a new project tab starts: claude, or ask = a list to pick from (Claude,

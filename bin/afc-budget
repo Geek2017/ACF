@@ -1,0 +1,62 @@
+#!/usr/bin/env -S python3 -I
+"""afc-budget: detect runaway agent token/runtime burn and nudge panes safely.
+
+  afc-budget tick [--dry-run]     one watchdog scan across fleet panes (watcher calls every 30s)
+  afc-budget status               show active token/runtime burn and nudge counts across panes
+"""
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HERE, "..", "lib", "afc"), os.path.join(os.path.expanduser("~"), ".local", "lib", "afc")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+import budget  # noqa: E402
+
+
+def usage(code=2):
+    print(__doc__.strip(), file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return usage(0 if argv else 2)
+    cmd, args = argv[0], argv[1:]
+    dry = "--dry-run" in args
+    unknown = [a for a in args if a != "--dry-run"]
+    if unknown:
+        print(f"afc-budget: unknown argument: {unknown[0]}", file=sys.stderr)
+        return 2
+    if cmd == "tick":
+        hits = budget.tick(dry_run=dry)
+        for pane_id, act, burn in hits:
+            tok = budget.fmt_tokens(burn["tokens"]) if burn and burn.get("tokens") else "-"
+            dur = budget.fmt_duration(burn["elapsed"]) if burn and burn.get("elapsed") else "-"
+            what = burn.get("name") or burn.get("kind") or "-" if burn else "-"
+            print(f"{pane_id}\t{act}\t{what}\t{tok}\t{dur}")
+        return 0
+    if cmd == "status":
+        lim = budget.token_limit()
+        dur_m = budget.runtime_limit_sec() // 60
+        lim_s = "off" if not lim else f"{budget.fmt_tokens(lim)} tokens / {dur_m}m"
+        rows = budget.status_rows()
+        print(f"token-guard: {lim_s}")
+        if not rows:
+            print("no active runaway or nudged panes")
+            return 0
+        for r in rows:
+            who = f"@{r['agent']}" if not str(r["agent"]).startswith("%") else r["agent"]
+            tok = budget.fmt_tokens(r["tokens"]) if r["tokens"] else "-"
+            dur = budget.fmt_duration(r["elapsed"]) if r["elapsed"] else "-"
+            print(f"  {r['pane']}\t{who}\t{r['kind']}:{r['name']}\t{tok}\t{dur}\tnudges={r['nudges']}/{budget.MAX_NUDGES}\t{r['last_action']}")
+        return 0
+    return usage()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (budget.BudgetError, OSError) as e:
+        print(f"afc-budget: {e}", file=sys.stderr)
+        sys.exit(1)

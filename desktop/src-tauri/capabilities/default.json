@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "What the app's one window may ask of Tauri itself: events, and moving the window by its top bar. The fleet's commands are the app's own (src/main.rs) and are checked there.",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
+}

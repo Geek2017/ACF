@@ -1,0 +1,119 @@
+/* The fleet's colours (config/alacritty/alacritty.toml, Tokyo Night), so the app and the terminal
+   inside it are one surface. */
+:root {
+  --bg: #1a1b26; --bg-side: #16161e; --bg-hover: #1f2335; --bg-current: #292e42;
+  --line: #24283b; --text: #c0caf5; --dim: #565f89; --soft: #a9b1d6;
+  --blue: #7aa2f7; --green: #9ece6a; --yellow: #e0af68; --purple: #bb9af7; --red: #f7768e;
+  --side-w: 288px;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; background: var(--bg); color: var(--text); overflow: hidden;
+  font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "Noto Sans", sans-serif;
+  -webkit-font-smoothing: antialiased; user-select: none;
+}
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+
+/* ---- sidebar ---- */
+#sidebar {
+  width: var(--side-w); flex: none; display: flex; flex-direction: column;
+  background: var(--bg-side); border-right: 1px solid var(--line);
+}
+body.no-sidebar #sidebar { display: none; }
+.drag { height: 12px; }
+body.mac .drag { height: 38px; }                 /* room for the window's three buttons */
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 16px 12px; }
+.brand img { width: 34px; height: 34px; }
+.brand strong { display: block; font-size: 15px; letter-spacing: .5px; }
+.brand span { color: var(--dim); font-size: 11px; }
+.actions { display: flex; gap: 8px; padding: 0 12px 12px; }
+.actions button, .foot-buttons button, .primary {
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; color: var(--soft);
+}
+.actions button { flex: 1; }
+.actions button:hover, .foot-buttons button:hover { background: var(--bg-hover); color: var(--text); }
+button.primary { background: var(--blue); border-color: var(--blue); color: #16161e; font-weight: 600; }
+button.primary:hover { background: #8fb2ff; color: #16161e; }
+.section { padding: 6px 16px; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .8px; }
+#tree { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 0 8px 8px; }
+#tree::-webkit-scrollbar { width: 8px; }
+#tree::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+.note { color: var(--dim); padding: 8px; line-height: 1.5; }
+
+.tab { margin-bottom: 4px; }
+.tab-head {
+  display: flex; align-items: center; gap: 6px; width: 100%; padding: 5px 8px; border-radius: 6px;
+  color: var(--soft); font-weight: 600; text-align: left;
+}
+.tab-head:hover { background: var(--bg-hover); }
+.tab-head .chev { width: 14px; padding: 2px 0; color: var(--dim); font-size: 10px; }
+.tab-head .chev:hover { color: var(--text); }
+.tab-head .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab-head .n { color: var(--dim); font-weight: 400; font-size: 11px; }
+.tab.current > .tab-head { color: var(--text); }
+
+.agent {
+  display: grid; grid-template-columns: 14px 1fr auto; column-gap: 8px; align-items: center;
+  width: 100%; padding: 6px 8px 6px 14px; border-radius: 8px; text-align: left;
+}
+.agent:hover { background: var(--bg-hover); }
+.agent.current { background: var(--bg-current); }
+.agent .dot { width: 8px; height: 8px; border-radius: 50%; justify-self: center; background: #414868; }
+.agent.working .dot { background: var(--blue); animation: pulse 1.2s ease-in-out infinite; }
+.agent.waiting .dot { background: var(--yellow); }
+.agent.unseen .dot { background: var(--green); }
+.agent.done .dot { background: transparent; border: 1.5px solid var(--dim); }
+.agent.asleep .dot { background: transparent; border-radius: 0; width: auto; height: auto; color: var(--purple); font-size: 12px; }
+.agent.asleep .dot::before { content: "\263E"; }
+.agent.asleep .line1, .agent.asleep .line2 { opacity: .6; }
+@keyframes pulse { 50% { opacity: .35; } }
+.agent .text { min-width: 0; display: block; overflow: hidden; }
+.agent .line1 { display: flex; gap: 6px; overflow: hidden; white-space: nowrap; }
+.agent .who { color: var(--purple); font-weight: 600; flex: none; }
+.agent .title { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.agent .line2 { display: block; color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent.plain .dot { background: transparent; border: 1px dashed var(--dim); border-radius: 2px; }
+.agent.plain .who, .agent.plain .title { color: var(--dim); font-weight: 400; }
+.agent .tools { display: none; gap: 2px; }
+.agent:hover .tools { display: flex; }
+.agent .tools span { padding: 1px 6px; border-radius: 5px; color: var(--soft); }
+.agent .tools span:hover { background: var(--line); color: var(--text); }
+
+#sidebar footer { border-top: 1px solid var(--line); padding: 10px 12px 12px; }
+#counts { color: var(--soft); font-size: 12px; }
+#mem { color: var(--dim); font-size: 11px; margin: 2px 0 8px; min-height: 15px; }
+.foot-buttons { display: flex; gap: 6px; }
+.foot-buttons button { flex: 1; padding: 4px 6px; font-size: 12px; }
+.foot-buttons #btn-more { flex: none; width: 30px; }
+
+/* ---- main ---- */
+main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+#topbar {
+  height: 38px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 0 14px; border-bottom: 1px solid var(--line);
+}
+body.mac.no-sidebar #topbar { padding-left: 84px; }
+#crumb { color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#crumb b { color: var(--text); font-weight: 600; }
+#toast { color: var(--yellow); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
+#term-wrap { flex: 1; min-height: 0; padding: 6px 8px; }
+#term { width: 100%; height: 100%; }
+#overlay {
+  position: absolute; inset: 38px 0 0 0; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 14px; background: rgba(26, 27, 38, .94);
+}
+#overlay[hidden] { display: none; }
+#overlay p { color: var(--soft); max-width: 460px; text-align: center; line-height: 1.6; margin: 0; }
+
+dialog#report {
+  width: min(900px, 86vw); max-height: 80vh; padding: 0; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--bg-side); color: var(--text);
+}
+dialog#report::backdrop { background: rgba(0, 0, 0, .5); }
+dialog#report header { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+dialog#report header button { font-size: 18px; color: var(--dim); }
+dialog#report pre {
+  margin: 0; padding: 14px 16px; overflow: auto; max-height: calc(80vh - 46px); user-select: text;
+  font: 12px/1.5 "JetBrains Mono", Menlo, "DejaVu Sans Mono", monospace; color: var(--soft);
+}

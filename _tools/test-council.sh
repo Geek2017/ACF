@@ -840,7 +840,9 @@ assert not "not signed in (copilot login)".startswith("signed") and "not signed 
 # 1. child_env strips TMUX/TMUX_PANE and sets AFC_COUNCIL_CHILD + AFC_RULES_SKIP
 os.environ["TMUX"] = "/tmp/fake,1,0"
 os.environ["TMUX_PANE"] = "%99"
+os.environ["GEMINI_FORCE_FILE_STORAGE"] = os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "true"
 ce = g["child_env"]()
+assert not [k for k in ce if "FORCE_FILE" in k], f"an extra account's sign-in switch leaked: {ce}"
 assert "TMUX" not in ce and "TMUX_PANE" not in ce, f"TMUX leaked: {ce}"
 assert ce.get("AFC_COUNCIL_CHILD") == "1" and ce.get("AFC_RULES_SKIP") == "1", f"flags missing: {ce}"
 
