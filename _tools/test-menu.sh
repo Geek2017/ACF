@@ -632,32 +632,41 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             cfg_app.handle_key("4")  # Config tab
             citems = cfg_app._config_items()
             ckeys = [c["key"] for c in citems]
-            check("Config tab exposes pane/proj Doctrine & Model, proj Auto-Push, STE-Lite, DO-178C-Lite, Git Ops, Hygiene, Summary, SITREP & clear-modes",
+            check("Config tab exposes pane/proj Doctrine & Model, proj Auto-Push & Hot-Reload, STE-Lite, DO-178C-Lite, Git Ops, Hygiene, Summary, SITREP & clear-modes",
                   all(k in ckeys for k in ("pane-doctrine", "pane-model", "proj-doctrine", "proj-model",
-                                           "proj-auto-push", "clear-modes", "style-ste", "code-do178c",
-                                           "auto-commit", "auto-push", "search-hygiene",
+                                           "proj-auto-push", "proj-hot-reload", "clear-modes", "style-ste", "code-do178c",
+                                           "auto-commit", "auto-push", "hot-reload", "search-hygiene",
                                            "memory-summary", "sitrep", "doctrine", "mental-model")))
 
-            # Per-project Auto-Push: cycles inherit -> on -> off, x disables (off), Del resets to inherit, clear-modes preserves it
+            # Per-project Auto-Push & Hot-Reload: defaults, toggle, x disables, Del resets, clear-modes preserves both
             pap_idx = ckeys.index("proj-auto-push")
+            phr_idx = ckeys.index("proj-hot-reload")
             ac_idx = ckeys.index("auto-commit")
             gap_idx = ckeys.index("auto-push")
-            check("Config tab defaults auto-commit=on, global auto-push=off, proj auto-push=inherit",
+            ghr_idx = ckeys.index("hot-reload")
+            check("Config tab defaults auto-commit=on, global auto-push=off, global hot-reload=on, proj overrides=inherit",
                   citems[ac_idx]["default"] == "on" and citems[gap_idx]["default"] == "off"
-                  and citems[pap_idx]["default"] == "inherit")
+                  and citems[ghr_idx]["default"] == "on" and citems[pap_idx]["default"] == "inherit"
+                  and citems[phr_idx]["default"] == "inherit")
             cfg_app.sel[mod.TAB_CONFIG] = pap_idx
             cfg_app.handle_key("\r")  # inherit -> on
             ap_on = cfg_app.proj_modes.get("auto-push") == "on" and cfg_app._effective_modes().get("auto-push") == "on"
+            cfg_app.sel[mod.TAB_CONFIG] = phr_idx
+            cfg_app.handle_key("x")  # disable per-project hot-reload
+            hr_off = cfg_app.proj_modes.get("hot-reload") == "off" and cfg_app._effective_modes().get("hot-reload") == "off"
             cfg_app.sel[mod.TAB_CONFIG] = ckeys.index("clear-modes")
-            cfg_app.handle_key("\r")  # clear-modes clears Doctrine/Model only, keeps proj auto-push
-            ap_kept = cfg_app.proj_modes.get("auto-push") == "on"
+            cfg_app.handle_key("\r")  # clear-modes clears Doctrine/Model only, keeps proj auto-push & hot-reload
+            ap_kept = cfg_app.proj_modes.get("auto-push") == "on" and cfg_app.proj_modes.get("hot-reload") == "off"
             cfg_app.sel[mod.TAB_CONFIG] = pap_idx
             cfg_app.handle_key("x")  # disable per-project auto-push
             ap_off = cfg_app.proj_modes.get("auto-push") == "off" and cfg_app._effective_modes().get("auto-push") == "off"
             cfg_app.handle_key("\x1b[3~")  # Del resets to inherit
             ap_inh = "auto-push" not in cfg_app.proj_modes
-            check("Config tab toggles per-project Auto-Push on/off/inherit and clear-modes preserves it",
-                  ap_on and ap_kept and ap_off and ap_inh)
+            cfg_app.sel[mod.TAB_CONFIG] = phr_idx
+            cfg_app.handle_key("\x1b[3~")  # Del resets hot-reload to inherit -> effective on
+            hr_inh = "hot-reload" not in cfg_app.proj_modes and cfg_app._effective_modes().get("hot-reload") == "on"
+            check("Config tab toggles per-project Auto-Push & Hot-Reload on/off/inherit and clear-modes preserves both",
+                  ap_on and hr_off and ap_kept and ap_off and ap_inh and hr_inh)
 
             # Core defaults: style-ste (CLS) and code-do178c (SAS) default ON; search-hygiene, memory-summary & sitrep default OFF
             ste_idx = ckeys.index("style-ste")
@@ -693,7 +702,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
                   off_ok and del_ok)
 
             cfg_app.sel[mod.TAB_CONFIG] = 0
-            with mock.patch.object(mod, "get_term_size", return_value=(84, 38)):
+            with mock.patch.object(mod, "get_term_size", return_value=(84, 40)):
                 buf = io.StringIO()
                 with mock.patch.object(sys, "stdout", buf):
                     cfg_app.render()

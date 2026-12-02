@@ -20,7 +20,7 @@ export HOME="$T/home" XDG_RUNTIME_DIR="$T/rt" AFC_RULES_STATE="$T/state" AGENTS_
 unset TMUX TMUX_PANE CLAUDECODE CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 for _v in $(compgen -e | grep -E '^(ANTIGRAVITY_|CODEX_|OPENCODE_|COPILOT_)' || true); do unset "$_v"; done
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$AFC_RULES_STATE" "$T/fake" "$T/projA" "$T/projB"
-printf 'rules off\nstyle-ste off\ncode-do178c off\nauto-commit off\n' > "$AGENTS_SETTINGS"
+printf 'rules off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\n' > "$AGENTS_SETTINGS"
 pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 700; }

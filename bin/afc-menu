@@ -86,6 +86,7 @@ CONFIG_SCHEMA = [
     ("sitrep", "Reply footer (You: + SITREP · D/M · phase · Done/Open/Next)", ["off", "on"], "off"),
     ("auto-commit", "Mandatory local git commit after verified task edits", ["on", "off"], "on"),
     ("auto-push", "Fallback auto-push after commit when project inherits", ["off", "on"], "off"),
+    ("hot-reload", "Fallback localhost dev hot-reload when project inherits", ["on", "off"], "on"),
     ("doctrine", "Fallback when pane & project inherit", DOCTRINE_CHOICES, "off"),
     ("mental-model", "Fallback when pane & project inherit", MODEL_CHOICES, "off"),
     ("view", "Chat UI mode", ["classic", "compact", "unified"], "classic"),
@@ -2555,12 +2556,13 @@ class MenuApp:
             "sitrep": self.settings.get("sitrep", "off"),
             "auto-commit": self.settings.get("auto-commit", "on"),
             "auto-push": pick("", self.proj_modes.get("auto-push"), self.settings.get("auto-push", "off")),
+            "hot-reload": pick("", self.proj_modes.get("hot-reload"), self.settings.get("hot-reload", "on")),
         }
 
     def _config_items(self):
         pane_tag = self.ctx.get("pane") or "pane"
-        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "doctrine", "mental-model"}
-        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model", "auto-push": "global-auto-push"}
+        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "doctrine", "mental-model"}
+        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model", "auto-push": "global-auto-push", "hot-reload": "global-hot-reload"}
         items = [
             {"scope": "pane", "section": "pane", "key": "pane-doctrine", "label": "Doctrine", "field": "doctrine",
              "desc": f"MDMP / F3EAD / OODA (pane {pane_tag} only)",
@@ -2576,6 +2578,9 @@ class MenuApp:
              "choices": ["inherit"] + MODEL_CHOICES, "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-auto-push", "label": "Auto-Push", "field": "auto-push",
              "desc": "Push local commit when task finishes (off disables for project)",
+             "choices": ["inherit", "on", "off"], "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-hot-reload", "label": "Hot-Reload", "field": "hot-reload",
+             "desc": "Localhost dev watch/HMR & service reload (off disables for project)",
              "choices": ["inherit", "on", "off"], "default": "inherit"},
             {"scope": "action", "section": "project", "key": "clear-modes", "label": "clear-modes", "field": "clear-modes",
              "desc": "Remove pane & project Doctrine/Model overrides (reset to inherit)",
@@ -4245,7 +4250,7 @@ class MenuApp:
                 f"  Active ({self.proj_name}): "
                 f"D={eff['doctrine']} · M={eff['mental-model']} · "
                 f"STE={eff['style-ste']} · DO-178C={eff['code-do178c']} · "
-                f"Commit={eff['auto-commit']} · Push={eff['auto-push']} · "
+                f"Commit={eff['auto-commit']} · Push={eff['auto-push']} · HR={eff['hot-reload']} · "
                 f"Hyg={eff['search-hygiene']} · Mem={eff['memory-summary']} · Sit={eff['sitrep']}"
             )
         elif w >= 72:

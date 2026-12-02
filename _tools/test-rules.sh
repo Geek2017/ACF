@@ -28,7 +28,7 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
 nodec() { [[ "$1" != *'"decision"'* ]]; }
-setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\n' "$1" > "$AGENTS_SETTINGS"; }
+setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\n' "$1" > "$AGENTS_SETTINGS"; }
 rules() { python3 -I "$RULES" "$@"; }
 hook() { local tool=$1 ev=$2 json=$3; printf '%s' "$json" | python3 -I "$RULES" hook "$tool" "$ev" 2>"$T/err"; }
 
@@ -108,7 +108,7 @@ out=$(hook claude stop "{\"session_id\":\"c2\",\"transcript_path\":\"$CL2\",\"cw
 nodec "$out" && ok "Claude: check-fixes.py --path before the edit: let through" || bad "blocked although checked" "$out"
 msg=$(j '["systemMessage"]' "$out")
 [[ "$msg" == "ACF rules △ · 1 file changed · index loaded by CLAUDE.md · fix check done for src/app.js · note: work not yet in _ai/UPDATES.md" ]] && ok "the recap under the reply: the verdict, what changed, index, fix check, notes" || bad "recap wording" "$msg"
-printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\n' > "$AGENTS_SETTINGS"
+printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"c2b\",\"transcript_path\":\"$CL2\",\"cwd\":\"$P\",\"stop_hook_active\":false}")
 [[ -z "$out" ]] && ok "rules-recap off: no recap line" || bad "recap shown although off" "$out"
 setmode enforce
@@ -246,8 +246,8 @@ out=$(rules memory "$P" 2>&1)
 echo "modes (Doctrine, Mental Model, STE-Lite, DO-178C-Lite, Search Hygiene, Memory Summary, SITREP)"
 rm -f "$AGENTS_SETTINGS"
 out=$(rules mode --cwd "$N" 2>&1)
-[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* ]] \
-  && ok "afc-rules mode defaults CLS, SAS & Auto-commit ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
+[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* && "$out" == *"Hot-reload:"*"on"* ]] \
+  && ok "afc-rules mode defaults CLS, SAS, Auto-commit & Hot-reload ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
 
 rules mode --global doctrine mdmp >/dev/null
 rules mode --global model rca >/dev/null
@@ -726,6 +726,39 @@ out=$(hook claude prompt "{\"session_id\":\"ops15\",\"cwd\":\"$HOME\",\"prompt\"
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
 [[ "$ctx" != *"NO GIT REPO DETECTED"* ]] \
   && ok "Git Ops excludes \$HOME from NO GIT REPO warning (prevents accidental git init ~)" || bad "ops home boundary" "$ctx"
+
+# 10l. Localhost hot-reload: default ON, disableable per-project, global off overridable per-project, delete inherits
+out=$(hook claude prompt "{\"session_id\":\"hr1\",\"cwd\":\"$OG\",\"prompt\":\"run dev server\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Localhost Hot-Reload [on]"* && "$ctx" == *"localhost/127.0.0.1"* ]] \
+  && ok "Localhost hot-reload defaults ON and injects localhost watch/reload directive" || bad "hot-reload default" "$ctx"
+
+rules mode --cwd "$OG" --project hot-reload off >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"hr2\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"Localhost Hot-Reload"* ]] \
+  && ok "per-project hot-reload off disables localhost hot-reload for that project only" || bad "hot-reload proj off" "$ctx"
+
+out_other=$(hook claude prompt "{\"session_id\":\"hr3\",\"cwd\":\"$NEWP\",\"prompt\":\"edit\"}")
+ctx_other=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_other")
+[[ "$ctx_other" == *"Localhost Hot-Reload [on]"* ]] \
+  && ok "disabling hot-reload in one project leaves other projects on global default" || bad "hot-reload isolation" "$ctx_other"
+
+rules mode --global hot-reload off >/dev/null
+rules mode --cwd "$OG" --project hot-reload on >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"hr4\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Localhost Hot-Reload [on]"* ]] \
+  && ok "per-project hot-reload on overrides global hot-reload off" || bad "hot-reload proj on" "$ctx"
+
+rules mode --cwd "$OG" --project delete hot-reload >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"hr5\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"Localhost Hot-Reload"* ]] \
+  && ok "delete hot-reload restores inheritance from global hot-reload off" || bad "hot-reload delete" "$ctx"
+
+rules mode --pane hot-reload off >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "hot-reload rejects invalid --pane scope with exit code 2" || bad "hot-reload pane scope" "rc=$rc"
 
 echo
 echo "$pass passed, $fail failed"
