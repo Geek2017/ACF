@@ -26,7 +26,7 @@ import sys
 
 HOME = os.path.expanduser("~")
 TMUXBIN = os.path.join(HOME, ".local/bin/tmux") if os.access(os.path.join(HOME, ".local/bin/tmux"), os.X_OK) else "tmux"
-AGENTS = frozenset(("claude", "codex", "gemini", "copilot", "agy", "opencode"))
+AGENTS = frozenset(("claude", "codex", "gemini", "copilot", "agy", "opencode", "devin"))
 AGENTS_B = frozenset(a.encode() for a in AGENTS)
 MARKS = "❯>›┃"                 # the prompt marks: Claude, Antigravity/Gemini, Codex, Copilot's boxed one
 RULE = frozenset("─━═▄▀▔▁╌┄┈╭╮╰╯┌┐└┘╻╹")

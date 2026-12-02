@@ -443,7 +443,7 @@ if [[ -n "$client" ]]; then
   is "the split menu's work-folder page says no in a folder without git" "$(sb "$A" --split-menu "$client" "$pane" "$pid" wt 2>&1; echo "rc=$?")" "rc=0"
   is "the split menu opens" "$(sb "$A" --split-menu "$client" "$pane" "$pid" 2>&1; echo "rc=$?")" "rc=0"
   is "the account menu opens, with each account's limits" "$(echo 'S12% W30%' > "$H/usage-main"; sb "$A" --account-menu "$client" "$pane" "$pid" 2>&1; echo "rc=$?")" "rc=0"
-  for x in "" codex agy gemini opencode claude; do
+  for x in "" codex agy gemini opencode devin claude; do
     is "the sign-in menu opens${x:+ for $x}" "$(sb "$A" --sign-in-menu "$client" $x 2>&1; echo "rc=$?")" "rc=0"; tm send-keys -t "$pane" Escape 2>/dev/null
   done
   is "Alt+G to another tool asks what to start from" "$(sb "$A" --switch codex:main "$pane" "$pid" ask "$client" 2>&1; echo "rc=$?")" "rc=0"
@@ -612,7 +612,7 @@ cat > "$SBX/show-env" <<'SH'
 echo "home=${HOME##*/} gem=${GEMINI_CLI_HOME##*/} agyfile=${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-no} gemfile=${GEMINI_FORCE_FILE_STORAGE:-no} codex=${CODEX_HOME##*/} copilot=${COPILOT_HOME##*/} args=$*"
 SH
 chmod +x "$SBX/show-env"
-run_as() { sb env AGENTS_AGY="$SBX/show-env" AGENTS_GEMINI="$SBX/show-env" AGENTS_CODEX="$SBX/show-env" AGENTS_COPILOT="$SBX/show-env" AGENTS_OPENCODE="$SBX/show-env" "$A" "$@" 2>&1; }
+run_as() { sb env AGENTS_AGY="$SBX/show-env" AGENTS_GEMINI="$SBX/show-env" AGENTS_CODEX="$SBX/show-env" AGENTS_COPILOT="$SBX/show-env" AGENTS_OPENCODE="$SBX/show-env" AGENTS_DEVIN="$SBX/show-env" "$A" "$@" 2>&1; }
 has "another Antigravity account keeps its sign-in in its own folder" "$(run_as --as agy:extra </dev/null)" '^home=agy-extra .*agyfile=true'
 has "the main one stays on the keyring" "$(run_as --as agy:main </dev/null)" '^home=home .*agyfile=no'
 has "another Gemini account keeps its key in its own folder" "$(run_as --as gemini:extra </dev/null)" 'gem=g-extra .*gemfile=true'
@@ -676,15 +676,15 @@ menu_out=$(sb "$A" --sign-in-menu dummy agy 2>&1)
 printf '#!/usr/bin/env bash\n[[ " $* " == *" display-menu "* ]] || exit 0\nfor a in "$@"; do printf "%%s\\n" "$a"; done\n' > "$H/.local/bin/tmux"
 alt_g() { run_as --account-menu dummy %0 $$ | awk '
   /^$/ && NR > 1 && prev == "" { printf "| " }
-  /^(Claude|Gemini|Codex|Antigravity|Copilot|OpenCode|Add)( |$)/ { if (prev == "") printf "| "; if (prev == "" || $1 != tool) printf "%s ", $1; tool = $1 }
+  /^(Claude|Gemini|Codex|Antigravity|Copilot|OpenCode|Devin|Add)( |$)/ { if (prev == "") printf "| "; if (prev == "" || $1 != tool) printf "%s ", $1; tool = $1 }
   { prev = $0 }'; }
 alt_g_rows=$(alt_g)
 mv "$H/.config/agents/accounts-agy" "$SBX/accounts-agy.kept"; echo '# none' > "$H/.config/agents/accounts-agy"
 alt_g_none=$(alt_g)
 mv "$SBX/accounts-agy.kept" "$H/.config/agents/accounts-agy"
 ln -sfn "$TMUXBIN" "$H/.local/bin/tmux"
-is "Alt+G has one line between tools, and none between one tool's accounts" "$alt_g_rows" "Claude | Gemini | Codex | Antigravity | Copilot | OpenCode | Add "
-is "a tool with no accounts leaves no double line" "$alt_g_none" "Claude | Gemini | Codex | Copilot | OpenCode | Add "
+is "Alt+G has one line between tools, and none between one tool's accounts" "$alt_g_rows" "Claude | Gemini | Codex | Antigravity | Copilot | OpenCode | Devin | Add "
+is "a tool with no accounts leaves no double line" "$alt_g_none" "Claude | Gemini | Codex | Copilot | OpenCode | Devin | Add "
 has "sign-in menu lists signed-in agy account with its email" "$menu_out" '^extra   extra@example\.com   \(re-sign in\)$'
 has "sign-in menu lists keyring main account" "$menu_out" '^main   signed in   \(re-sign in\)$'
 has "sign-in menu lists unsigned agy account" "$menu_out" '^Sign in work$'
@@ -693,9 +693,12 @@ has "the popup asks for the name" "$(printf 'second\n\n' | run_as --add-account 
 before=$(cat "$H"/.config/agents/accounts-*)
 for n in work Work ../x 'a b' 'x;y' -x codex ''; do run_as --add-account codex "$n" </dev/null >/dev/null && bad "the name '$n' is refused"; done
 run_as --add-account opencode work </dev/null >/dev/null && bad "OpenCode has no second account"
+run_as --add-account devin work </dev/null >/dev/null && bad "Devin has no second account"
 is "a name that is taken, unsafe or a tool's is refused, and the lists stay as they were" "$(cat "$H"/.config/agents/accounts-*)" "$before"
 run_as --sign-in codex:nobody </dev/null >/dev/null && bad "signing in an unknown account fails" || ok "signing in an unknown account fails"
 has "OpenCode adds a sign-in" "$(run_as --sign-in opencode:main </dev/null)" 'args=auth login$'
+has "Devin signs in with its own auth login, in the home folder" "$(run_as --sign-in devin:main </dev/null)" '^home=home .*args=auth login$'
+has "and an account with no credentials file is not signed in" "$(run_as --accounts </dev/null)" '^\* devin +main +not signed in \(devin auth login\)'
 has "a sign-in that was not finished says so" "$(run_as --sign-in codex:work </dev/null; echo "rc=$?")" 'rc=1'
 mkdir -p "$H/.gemini-homes/old/.gemini"; echo x > "$H/.gemini-homes/old/.gemini/gemini-credentials.json"; ln -s "$H/.gemini/settings.json" "$H/.gemini-homes/old/.gemini/settings.json"
 has "a folder that is already signed in is only put on the list" "$(run_as --add-account gemini old </dev/null)" 'already signed in: API key'
@@ -730,7 +733,7 @@ is "its own hooks and skill stay, ACF's hook joins them, and main's folder is as
    "mine {} mine ./copilot-instructions.md ./hooks/afc-rules.json ./skills/collab/SKILL.md 0"
 rc_of() { run_as "$@" </dev/null 2>&1 | tr '\n' ' '; echo "rc=${PIPESTATUS[0]}"; }
 before=$(cat "$H"/.config/agents/accounts*)
-for x in "--sign-in" "--sign-in codex" "--sign-in codex:" "--sign-in nope:main" "--add-account" "--add-account nope work" "--add-account opencode work"; do
+for x in "--sign-in" "--sign-in codex" "--sign-in codex:" "--sign-in nope:main" "--add-account" "--add-account nope work" "--add-account opencode work" "--add-account devin work"; do
   has "'$x' shows how it is used and starts nothing" "$(rc_of $x)" '^usage: agents --add-account [^=]*rc=2$'
 done
 for x in "--add-account claude" "--add-account claude work" "--sign-in claude:main" "--sign-in claude"; do
@@ -741,6 +744,37 @@ rm -rf "$H/.copilot"
 printf 'main ~/.codex\nacctb ~/.codex-b\n' > "$H/.config/agents/accounts-codex"
 rm -rf "$H/g-extra" "$H/agy-extra" "$H/.agy-homes" "$H/.gemini-homes" "$H/.codex-work" "$H/.codex-second" "$H/.copilot-work" \
        "$H/.config/antigravity" "$H/.gemini/settings.json" "$H"/.config/agents/accounts-{agy,gemini,copilot}
+
+echo "Devin (Cognition)"
+# A Devin split runs devin's agent in its own process (--process-model in-process), not in the daemon
+# devin shares by default: it ends with its pane, its hooks see this pane, and it stays in the budget.
+stub devin <<'EOF'
+#!/bin/bash
+echo "devin $* | cwd=$PWD" >> "$HOME/started.log"
+[[ "$*" == *--continue* && -e "$HOME/devin-no-sessions" ]] && { echo "no sessions"; exit 1; }
+echo "STUB devin $*"; while :; do sleep 3600; done
+EOF
+: > "$H/started.log"
+dv_lines() { local l; grep '^devin ' "$H/started.log" | while IFS= read -r l; do printf '%s\n' "${l% cwd=$P1}"; done; }
+dvw=$(tm new-window -d -P -F '#{window_id}' -t agents: -c "$P1" "$A --pane devin 0")
+until_true 10 test "$(grep -c '^devin ' "$H/started.log")" -ge 1 || true
+is "a new Devin starts with its agent in its own process" "$(dv_lines)" "devin --process-model in-process |"
+dv=$(tm display -p -t "$dvw" '#{pane_pid}')
+is "and the fleet knows it as Devin" "$(sb "$A" --who "$dv" 2>&1)" "devin"
+until_true 12 grep -qE $'^P\tdevin\tmain\t-\t' "$L" && ok "the saved layout has it, on its one account" || bad "the saved layout has it, on its one account" "$(grep devin "$L")"
+: > "$H/started.log"
+tm split-window -d -t "$dvw" -c "$P1" "$A --pane devin-bypass 0"
+tm split-window -d -t "$dvw" -c "$P1" "$A --pane restore 0 devin main sess-7 - 0"
+until_true 10 test "$(grep -c '^devin ' "$H/started.log")" -ge 2 || true
+is "bypass approves every tool; a saved chat comes back by its id" "$(dv_lines | sort)" \
+   "$(printf '%s\n' 'devin --process-model in-process --permission-mode dangerous |' 'devin --process-model in-process --resume sess-7 |' | sort)"
+until_true 12 grep -qE $'^P\tdevin\tmain\tsess-7\t' "$L" && ok "and that chat is written down with the split" || bad "and that chat is written down with the split" "$(grep devin "$L")"
+tm kill-window -t "$dvw"; : > "$H/started.log"; touch "$H/devin-no-sessions"
+dvw=$(tm new-window -d -P -F '#{window_id}' -t agents: -c "$P1" "$A --pane restore 0 devin main last bypass 0")
+until_true 10 test "$(grep -c '^devin ' "$H/started.log")" -ge 2 || true
+is "the folder's last chat: --continue, and with none a new chat, in the saved mode" "$(dv_lines)" \
+   "$(printf '%s\n' 'devin --process-model in-process --permission-mode dangerous --continue |' 'devin --process-model in-process --permission-mode dangerous |')"
+tm kill-window -t "$dvw"; rm -f "$H/devin-no-sessions" "$H/.local/bin/devin"
 
 echo "The check-up"
 echo "sitrep on" >> "$H/.config/agents/settings"

@@ -45,6 +45,8 @@ def _env_tool():
         return "opencode"
     if any(k.startswith("COPILOT_") for k in os.environ):
         return "copilot"
+    if any(k.startswith("DEVIN_") for k in os.environ):
+        return "devin"
     return ""
 
 

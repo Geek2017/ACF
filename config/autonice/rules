@@ -22,7 +22,7 @@
 # --- AI agents and background helpers -> low ---
 10  claude-agent-acp
 10  (^|/)claude( |$)
-10  (^|/)(opencode|codex|gemini|goose|copilot|agy)( |$)
+10  (^|/)(opencode|codex|gemini|goose|copilot|agy|devin)( |$)
 # Zed agent panel: Codex, Mistral Vibe, and Gemini when started as gemini.js
 10  codex-acp
 10  vibe-acp

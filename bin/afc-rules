@@ -58,10 +58,12 @@ import state as afc_state  # noqa: E402
 MARK = "[ACF rule check]"       # starts every message that sends an agent back
 NUDGE = "[ACF rules]"           # starts every reminder
 TOOLS = ("claude", "codex", "gemini", "agy")
-HOOK_TOOLS = TOOLS + ("copilot",)  # Copilot: the prompt hook only (no chat reader for the turn-end check)
+HOOK_TOOLS = TOOLS + ("copilot", "devin")  # these two: the prompt hook, and no chat reader for the turn-end check
+# Devin reads Claude's hooks from ~/.claude/settings.json (its read_config_from.claude, on by default), so it
+# runs `afc-rules hook claude ...`; devin_caller() tells that run apart by the agent process above it.
 AGENT_NAMES = HOOK_TOOLS + ("opencode",)  # what `afc-rules verify` looks for in a pane
 ENTRY = {"claude": ("CLAUDE.md",), "codex": ("AGENTS.md",), "gemini": ("GEMINI.md",), "agy": ("GEMINI.md", "AGENTS.md"),
-         "copilot": ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")}
+         "copilot": ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"), "devin": ("AGENTS.md", "CLAUDE.md")}
 SENT = "@acf_sent"              # pane option: "<epoch> <tool> <tags>" of the last prompt text the hook sent
 IMPORTS = {"claude", "gemini"}  # tools whose entry file can pull a file in with an @path line
 WORK_ONLY = ("_ai/", "logs/")   # the project's memory and logs: not "code"
@@ -1557,10 +1559,45 @@ def collab_answer(tool, reply):
     note = f"ACF collab already handled this prompt: {reply} Reply with exactly that line, nothing else."
     if tool == "agy":
         return emit({"injectSteps": [{"systemMessage": {"systemMessage": note}}]})
+    if tool == "devin":
+        return emit({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": note}})
     return emit({"additionalContext": note})
 
 
 AGENTS_BIN = os.path.join(HOME, ".local", "bin", "agents")
+
+
+def devin_caller(start=None, levels=8):
+    """True when the nearest agent above this hook is Devin, not Claude (Devin runs Claude's hooks as its own).
+
+    Walks up at most `levels` parents through /proc; the first claude or devin met decides, so a Claude
+    started from inside a Devin chat is still Claude. Unreadable /proc (macOS, a process gone): False.
+    """
+    pid = os.getppid() if start is None else start
+    for _ in range(levels):
+        if pid <= 1:
+            return False
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+            if comm in ("claude", "devin"):
+                return comm == "devin"
+            with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+                pid = next((int(x.split()[1]) for x in f if x.startswith("PPid:")), 0)
+        except (OSError, ValueError, IndexError):
+            return False
+    return False
+
+
+def devin_reads_claude():
+    """Devin takes Claude's hooks unless read_config_from.claude is false in ~/.config/devin/config.json."""
+    p = os.path.join(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "devin", "config.json")
+    try:
+        d = json_file(p)
+    except (OSError, ValueError):
+        return True     # no file, or one Devin itself would reject: the default (on) stands
+    r = d.get("read_config_from") if isinstance(d, dict) else None
+    return not (isinstance(r, dict) and r.get("claude") is False)
 
 
 CHAT_ID_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,80}\Z")
@@ -1651,6 +1688,10 @@ def hook(tool, event):
         return emit({"hookSpecificOutput": {"hookEventName": name, "additionalContext": combined}})
     eff = resolve_modes(cwd)
     core_on = bool(eff.get("style-ste") or eff.get("code-do178c") or eff.get("auto-commit") or eff.get("auto-push"))
+    if tool == "devin":
+        # no chat reader for Devin: its turn end only hands over waiting collab messages, as Claude's does
+        inbox_msg = collab_stop(tool, cwd=cwd) if not data.get("stop_hook_active") else None
+        return emit({"decision": "block", "reason": inbox_msg}) if inbox_msg else allow(tool)
     if tool not in TOOLS:
         return allow(tool)
     active = bool(data.get("stop_hook_active") or data.get("continuationActive"))
@@ -2208,6 +2249,11 @@ def cmd_doctor(_args):
         bad += not good
     if shutil.which("opencode"):
         print("  note  OpenCode: no hook here, so the modes and rules never reach it")
+    if shutil.which("devin"):
+        good = devin_reads_claude()
+        print(f"  {'ok' if good else '!!':4}  Devin: " + ("runs Claude's hooks (above), as it reads ~/.claude" if good else
+              "read_config_from.claude is false in ~/.config/devin/config.json, so it runs no ACF hook"))
+        bad += not good
     if bad:
         print("        afc-rules install adds what is missing")
     print("Global instruction files (they load on top of every project's own)")
@@ -2248,7 +2294,7 @@ def hooked_tools():
             codex = CODEX_BEGIN in f.read()
     except OSError:
         codex = False
-    return {
+    hooked = {
         "claude": has(f"{HOME}/.claude/settings.json", lambda d: has_cmd((d.get("hooks") or {}).get("UserPromptSubmit"), "afc-rules hook")),
         "gemini": any(has(p, lambda d: has_cmd((d.get("hooks") or {}).get("BeforeAgent"), "afc-rules hook")) for p in _gemini_settings_paths()),
         "agy": any(has(p, lambda d: "acf-rules" in d) for p in _agy_hooks_paths()),
@@ -2256,6 +2302,8 @@ def hooked_tools():
         "copilot": copilot_hooked(),
         "opencode": False,
     }
+    hooked["devin"] = hooked["claude"] and devin_reads_claude()
+    return hooked
 
 
 def process_table():
@@ -2293,7 +2341,9 @@ def pane_agent(pid, kids, argv):
 def judge(agent, wired, want, sent):
     """(verdict line, 1 if broken) for one pane: what it should get against its @acf_sent receipt."""
     if not wired:
-        fix = "OpenCode has no hook for this yet" if agent == "opencode" else "afc-rules install adds it, then restart this agent"
+        fix = ("OpenCode has no hook for this yet" if agent == "opencode" else
+               "Devin takes Claude's hooks: afc-rules install, and leave read_config_from.claude on" if agent == "devin" else
+               "afc-rules install adds it, then restart this agent")
         return f"✗ gets nothing: {agent} has no afc-rules prompt hook ({fix})", 1
     if not want:
         return "– nothing to send: every mode is off here", 0
@@ -2571,6 +2621,8 @@ def main(argv):
     if argv[0] == "hook":
         tool = argv[1] if len(argv) > 1 else ""
         event = argv[2] if len(argv) > 2 else ""
+        if tool == "claude" and devin_caller():
+            tool = "devin"
         if tool not in HOOK_TOOLS or event not in ("prompt", "stop"):
             return 0
         # a hook must never break or hold up a turn: any failure, or 20 seconds, and the turn goes on

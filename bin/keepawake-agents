@@ -14,7 +14,7 @@
 
 # Commands whose presence means "an agent is running". Extended regex over the
 # full command line. Mirrors ~/.config/autonice/rules.
-PATTERN="${KEEPAWAKE_PATTERN:-claude-agent-acp|(^|/)claude( |$)|(^|/)(opencode|codex|gemini|goose)( |$)}"
+PATTERN="${KEEPAWAKE_PATTERN:-claude-agent-acp|(^|/)claude( |$)|(^|/)(opencode|codex|gemini|goose|devin)( |$)}"
 INTERVAL="${KEEPAWAKE_INTERVAL:-15}"
 HOLD="$HOME/.local/bin/keepawake-hold"
 

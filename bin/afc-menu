@@ -882,6 +882,7 @@ PROVIDER_COLORS = {
     "agy": FG_BLUE,
     "copilot": FG_WHITE,
     "opencode": FG_AMBER,
+    "devin": FG_TEXT,
     "council": FG_AMBER,
 }
 
@@ -1788,9 +1789,10 @@ def load_handoff_targets(origin_tool="", origin_acct=""):
         "agy": "accounts-agy",
         "copilot": "accounts-copilot",
         "opencode": "accounts-opencode",
+        "devin": "accounts-devin",
     }
     targets = []
-    for tool in ("claude", "codex", "gemini", "agy", "copilot", "opencode"):
+    for tool in ("claude", "codex", "gemini", "agy", "copilot", "opencode", "devin"):
         if not run_out(["/bin/sh", "-c", f"command -v {tool}"], timeout=1.0):
             continue
         af = os.path.join(cfg_dir, acct_files[tool])
@@ -2012,7 +2014,7 @@ def load_about(ctx):
     cg = read_cgroup_summary()
     host = read_host_metrics()
     providers = []
-    for tool in ("claude", "codex", "gemini", "agy", "copilot", "opencode"):
+    for tool in ("claude", "codex", "gemini", "agy", "copilot", "opencode", "devin"):
         found = bool(run_out(["/bin/sh", "-c", f"command -v {tool}"]))
         providers.append((tool, found))
 

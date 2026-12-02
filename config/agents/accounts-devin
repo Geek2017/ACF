@@ -1,0 +1,5 @@
+# Devin for the fleet: Cognition's terminal agent (devin, https://cli.devin.ai).
+# Devin has no folder switch, so there is one line here; its sign-in is its own:
+#   agents --sign-in devin:main          devin auth login (browser, or a pasted token)
+#   agents --as devin:main auth status   who is signed in
+main     ~

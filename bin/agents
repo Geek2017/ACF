@@ -110,6 +110,7 @@ ACCOUNTS_CODEX="${AGENTS_ACCOUNTS_CODEX:-$HOME/.config/agents/accounts-codex}"
 ACCOUNTS_AGY="${AGENTS_ACCOUNTS_AGY:-$HOME/.config/agents/accounts-agy}"
 ACCOUNTS_COPILOT="${AGENTS_ACCOUNTS_COPILOT:-$HOME/.config/agents/accounts-copilot}"
 ACCOUNTS_OPENCODE="${AGENTS_ACCOUNTS_OPENCODE:-$HOME/.config/agents/accounts-opencode}"
+ACCOUNTS_DEVIN="${AGENTS_ACCOUNTS_DEVIN:-$HOME/.config/agents/accounts-devin}"
 # AGENTS_STAT: another memory.stat, so the tests can hand the memory wall a full fleet to look at
 STAT="${AGENTS_STAT:-/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/agents.slice/memory.stat}"
 
@@ -575,7 +576,7 @@ afc_chat_account() {  # pid -> account name (or empty)
   return 0
 }
 
-pane_agent() {  # pane-pid -> "<pid> claude|gemini|codex|agy|copilot|opencode": the agent in that pane
+pane_agent() {  # pane-pid -> "<pid> claude|gemini|codex|agy|copilot|opencode|devin": the agent in that pane
   local pids="$1" p _
   pf -t "$1"
   for _ in 1 2 3 4; do
@@ -586,6 +587,7 @@ pane_agent() {  # pane-pid -> "<pid> claude|gemini|codex|agy|copilot|opencode": 
         agy)      echo "$p agy"; return 0 ;;
         gemini)   echo "$p gemini"; return 0 ;;
         opencode) echo "$p opencode"; return 0 ;;
+        devin)    echo "$p devin"; return 0 ;;
         afc-chat) echo "$p $(afc_chat_tool "$p")"; return 0 ;;
         python3*) tr '\0' ' ' < "$PROC/$p/cmdline" 2>/dev/null | grep -qE '(^|/)afc-chat( |$)' && { echo "$p $(afc_chat_tool "$p")"; return 0; } ;;
         node)     # Gemini is a node script; so is Copilot's loader (its work runs in a child called MainThread)
@@ -638,15 +640,19 @@ claude_dir() {  # claude pid -> the config folder (account) it runs on
 # The tool-generic helpers below cover all four; the claude_* ones above stay as the Claude fast path.
 # GitHub Copilot CLI (copilot) keeps everything in COPILOT_HOME (~/.copilot). OpenCode (opencode), the
 # terminal agent Cloudflare documents for its models, has no folder switch: one account here, and its
-# own sign-ins (opencode auth login / auth switch) decide which provider answers.
-TOOLS=(claude gemini codex agy copilot opencode)
-tool_file()    { case "$1" in claude) echo "$ACCOUNTS" ;; gemini) echo "$ACCOUNTS_GEMINI" ;; codex) echo "$ACCOUNTS_CODEX" ;; agy) echo "$ACCOUNTS_AGY" ;; copilot) echo "$ACCOUNTS_COPILOT" ;; opencode) echo "$ACCOUNTS_OPENCODE" ;; esac; }
-tool_default() { case "$1" in claude) echo "$HOME/.claude" ;; gemini|agy|opencode) echo "$HOME" ;; codex) echo "$HOME/.codex" ;; copilot) echo "$HOME/.copilot" ;; esac; }
-tool_var()     { case "$1" in claude) echo CLAUDE_CONFIG_DIR ;; gemini) echo GEMINI_CLI_HOME ;; codex) echo CODEX_HOME ;; agy) echo HOME ;; copilot) echo COPILOT_HOME ;; opencode) echo OPENCODE_NO_HOME_SWITCH ;; esac; }
-tool_bin()     { case "$1" in claude) echo "${AGENTS_CLAUDE:-claude}" ;; gemini) echo "${AGENTS_GEMINI:-gemini}" ;; codex) echo "${AGENTS_CODEX:-codex}" ;; agy) echo "${AGENTS_AGY:-agy}" ;; copilot) echo "${AGENTS_COPILOT:-copilot}" ;; opencode) echo "${AGENTS_OPENCODE:-opencode}" ;; esac; }
+# own sign-ins (opencode auth login / auth switch) decide which provider answers. Devin (devin, Cognition)
+# has no folder switch either: one account, signed in with devin auth login. It runs with its agent in
+# its own process (DEVIN_LOCAL), not in the background daemon devin shares by default: so it lives and
+# ends with its pane, its hooks run with this pane's TMUX_PANE, and it stays in the fleet's budget.
+TOOLS=(claude gemini codex agy copilot opencode devin)
+DEVIN_LOCAL=(--process-model in-process)
+tool_file()    { case "$1" in claude) echo "$ACCOUNTS" ;; gemini) echo "$ACCOUNTS_GEMINI" ;; codex) echo "$ACCOUNTS_CODEX" ;; agy) echo "$ACCOUNTS_AGY" ;; copilot) echo "$ACCOUNTS_COPILOT" ;; opencode) echo "$ACCOUNTS_OPENCODE" ;; devin) echo "$ACCOUNTS_DEVIN" ;; esac; }
+tool_default() { case "$1" in claude) echo "$HOME/.claude" ;; gemini|agy|opencode|devin) echo "$HOME" ;; codex) echo "$HOME/.codex" ;; copilot) echo "$HOME/.copilot" ;; esac; }
+tool_var()     { case "$1" in claude) echo CLAUDE_CONFIG_DIR ;; gemini) echo GEMINI_CLI_HOME ;; codex) echo CODEX_HOME ;; agy) echo HOME ;; copilot) echo COPILOT_HOME ;; opencode) echo OPENCODE_NO_HOME_SWITCH ;; devin) echo DEVIN_NO_HOME_SWITCH ;; esac; }
+tool_bin()     { case "$1" in claude) echo "${AGENTS_CLAUDE:-claude}" ;; gemini) echo "${AGENTS_GEMINI:-gemini}" ;; codex) echo "${AGENTS_CODEX:-codex}" ;; agy) echo "${AGENTS_AGY:-agy}" ;; copilot) echo "${AGENTS_COPILOT:-copilot}" ;; opencode) echo "${AGENTS_OPENCODE:-opencode}" ;; devin) echo "${AGENTS_DEVIN:-devin}" ;; esac; }
 tool_now()     { case "$1" in claude) echo "$ACCOUNT_NOW" ;; *) echo "$ACCOUNT_NOW-$1" ;; esac; }
-has_tool()     { case "$1" in copilot|opencode) command -v "$(tool_bin "$1")" >/dev/null 2>&1 ;; *) return 0 ;; esac; }   # the newer two are optional
-tool_label()   { case "$1" in claude) echo Claude ;; gemini) echo Gemini ;; codex) echo Codex ;; agy) echo Antigravity ;; copilot) echo Copilot ;; opencode) echo OpenCode ;; esac; }
+has_tool()     { case "$1" in copilot|opencode|devin) command -v "$(tool_bin "$1")" >/dev/null 2>&1 ;; *) return 0 ;; esac; }   # the newer three are optional
+tool_label()   { case "$1" in claude) echo Claude ;; gemini) echo Gemini ;; codex) echo Codex ;; agy) echo Antigravity ;; copilot) echo Copilot ;; opencode) echo OpenCode ;; devin) echo Devin ;; esac; }
 
 tool_accounts() {  # tool -> "name<TAB>folder" per account (just the default when there is no list)
   [[ "$1" == claude ]] && { account_list; return; }
@@ -775,6 +781,9 @@ try:
     print(("%d sign-in%s" % (n, "" if n == 1 else "s")) if n else "not signed in (opencode auth login)")
 except Exception:
     print("not signed in (opencode auth login)")' "${XDG_DATA_HOME:-$2/.local/share}/opencode/opencode.db" ;;
+    # Devin keeps its sign-in in credentials.toml: only whether it is there is read, never what is in it
+    devin) if [[ -s "${XDG_DATA_HOME:-$2/.local/share}/devin/credentials.toml" ]]; then echo "signed in"
+           else echo "not signed in (devin auth login)"; fi ;;
   esac
 }
 share_rules() {  # main file, account file: every account reads the main account's global rules (an own file is kept as .bak)
@@ -813,7 +822,7 @@ tool_share() {  # tool folder: an extra account gets the main one's settings (MC
             local e   # hooks first; a hooks folder of the account's own gets just ACF's hook
             for e in mcp-config.json hooks hooks/afc-rules.json skills/collab; do share_link "$HOME/.copilot/$e" "$dir/$e"; done
             share_rules "$HOME/.copilot/copilot-instructions.md" "$dir/copilot-instructions.md" ;;
-    opencode) return 0 ;;
+    opencode|devin) return 0 ;;
   esac
 }
 tool_run() {  # tool account [args...]: that agent on that account
@@ -828,7 +837,7 @@ tool_run() {  # tool account [args...]: that agent on that account
     env "HOME=$dir" GEMINI_FORCE_FILE_STORAGE=true AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true "$(tool_bin "$tool")" "$@"
   elif [[ "$tool" == agy ]]; then env "HOME=$dir" "$(tool_bin "$tool")" "$@"   # HOME is always set
   elif [[ "$tool" == gemini && "$dir" != "$HOME" ]]; then env "$var=$dir" GEMINI_FORCE_FILE_STORAGE=true "$(tool_bin "$tool")" "$@"
-  elif [[ "$tool" == opencode ]]; then "$(tool_bin "$tool")" "$@"                                            # no folder switch
+  elif [[ "$tool" == opencode || "$tool" == devin ]]; then "$(tool_bin "$tool")" "$@"                        # no folder switch
   elif [[ "$dir" == "$(tool_default "$tool")" ]]; then env -u "$var" "$(tool_bin "$tool")" "$@"
   else env "$var=$dir" "$(tool_bin "$tool")" "$@"; fi
 }
@@ -855,7 +864,7 @@ account_sign_in() {  # tool name: that tool's own sign-in, on that account (for 
   echo "Your browser may already be signed in as someone else: pick the right account there."
   case "$1" in
     codex|copilot) tool_run "$1" "$2" login || true ;;
-    opencode)      tool_run opencode "$2" auth login || true ;;
+    opencode|devin) tool_run "$1" "$2" auth login || true ;;
     agy)           echo "Choose Google OAuth. When you are signed in, type /quit."; tool_run agy "$2" || true ;;
     gemini)        echo "Type /auth and enter this account's own API key. Then type /quit."; tool_run gemini "$2" || true ;;
   esac
@@ -1009,7 +1018,7 @@ scan_agent() {  # pane pid -> AP and AK: its agent's pid and kind, found as pane
     next=""
     for p in $pids; do
       case "${COMM[$p]:-}" in
-        claude|codex|agy|gemini|opencode) AP=$p; AK=${COMM[$p]}; return 0 ;;
+        claude|codex|agy|gemini|opencode|devin) AP=$p; AK=${COMM[$p]}; return 0 ;;
         afc-chat) AP=$p; AK=$(afc_chat_tool "$p"); return 0 ;;
         python3*) args=(); mapfile -d '' args 2>/dev/null < "$PROC/$p/cmdline" || true
                   if [[ " ${args[*]} " =~ $chatre ]]; then AP=$p; AK=$(afc_chat_tool "$p"); return 0; fi ;;
@@ -1110,6 +1119,8 @@ pane_line() {  # pane pid, flag, pane id -> that split's P line; fails while its
               arg_after "$p" --mode; [[ "$PV" == plan ]] && mode=p ;;
       # OpenCode keeps every chat in one database: only a chat it was started on is known (else "the last", as Gemini)
       opencode) arg_after "$p" --session; chat=$PV ;;
+      # Devin keeps its chats in one database too: only a chat it was started on (--resume / -r) is known
+      devin) arg_after "$p" --resume; chat=$PV; [[ -n "$chat" ]] || { arg_after "$p" -r; chat=$PV; } ;;
     esac
     # Antigravity and Gemini may hold nothing open that names their chat. afc-agent-info then finds the
     # folder's newest chat, as it does for the pane header. That is this split's chat only for the first
@@ -1191,9 +1202,11 @@ pane_spec() {  # agent pid, agent kind, pane pid
       copilot)  arg_after "$p" --mode; [[ "$PV" == plan ]] && RS_MODE=plan
                 [[ " $cmdstr " == *" --allow-all "* || " $cmdstr " == *" --yolo "* ]] && RS_MODE=bypass ;;
       opencode) [[ " $cmdstr " == *" --auto "* ]] && RS_MODE=bypass ;;
+      devin)    [[ -n "$RS_CHAT" ]] || { arg_after "$p" --resume; RS_CHAT=$PV; }
+                [[ " $cmdstr " == *" --permission-mode dangerous "* ]] && RS_MODE=bypass ;;
     esac
   fi
-  [[ "$RS_CHAT" =~ ^[A-Za-z0-9_.-]+$ ]] || RS_CHAT=$([[ "$kind" == claude || "$kind" == gemini || "$kind" == opencode ]] && echo last || echo "-")
+  [[ "$RS_CHAT" =~ ^[A-Za-z0-9_.-]+$ ]] || RS_CHAT=$([[ "$kind" == claude || "$kind" == gemini || "$kind" == opencode || "$kind" == devin ]] && echo last || echo "-")
   [[ -n "$RS_CWD" && -d "$RS_CWD" ]] || { pf "$p"; RS_CWD=$(readlink "$PROC/$p/cwd" 2>/dev/null || true); }
   [[ -d "$RS_CWD" ]]
 }
@@ -1440,7 +1453,7 @@ layout_show() {  # the saved layout, readable (accounts by their label, as the f
     case "$kind" in
       W) printf '  %s%s\n' "$a" "$([[ "$b" == - ]] && echo '   (not a project tab)' || true)" ;;
       P) case "$a" in term) a=terminal; b=""; c="" ;; *) b=$(label_of "$b")
-            if [[ "$c" != - ]]; then c="chat ${c:0:8}"; elif [[ "$a" == gemini || "$a" == opencode ]]; then c="latest chat"; else c="new chat"; fi ;;
+            if [[ "$c" != - ]]; then c="chat ${c:0:8}"; elif [[ "$a" == gemini || "$a" == opencode || "$a" == devin ]]; then c="latest chat"; else c="new chat"; fi ;;
          esac
          printf '      %-9s %-10s %-14s %s%s%s\n' "$a" "$b" "$c" "$e" "$([[ "$d" == *m* ]] && echo '   (minimised)' || true)" "$([[ "$d" == *p* ]] && echo '   (plan mode)' || true)" ;;
     esac
@@ -1495,7 +1508,7 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
       if [[ "$flag" == *m* ]]; then [[ $pass == minimised ]] || continue; else [[ $pass == shown ]] || continue; fi
       [[ "$tool$acct$chat" =~ ^[A-Za-z0-9_.-]+$ ]] || continue   # a damaged line
       [[ -d "$cwd" ]] || cwd="${dir:-$HOME}"
-      if [[ ( "$tool" == gemini || "$tool" == opencode ) && "$chat" == - && "$gem" != *"|$tool$acct$TAB$cwd|"* ]]; then chat=last; gem+="|$tool$acct$TAB$cwd|"; fi
+      if [[ ( "$tool" == gemini || "$tool" == opencode || "$tool" == devin ) && "$chat" == - && "$gem" != *"|$tool$acct$TAB$cwd|"* ]]; then chat=last; gem+="|$tool$acct$TAB$cwd|"; fi
       mode=-; [[ "$flag" == *p* ]] && mode=plan
       wait=0
       # A project tab always comes back with an agent: when none was left in it (they had all ended),
@@ -1702,6 +1715,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     { has agy || has antigravity; } && { printf '    n  Antigravity\n'; keys+="n"; }
     has copilot && { printf '    d  Copilot (GitHub)\n'; keys+="d"; }
     has opencode && { printf '    f  OpenCode (Cloudflare)\n'; keys+="f"; }
+    has "$(tool_bin devin)" && { printf '    s  Devin (Cognition)\n'; keys+="s"; }
     printf '    t  a plain terminal\n\n'; keys+="t"
     ask=$(sed 's/./&, /g; s/, $//; s/\(.*\), /\1 or /' <<< "$keys")   # "c, g, x, n or t"
     while :; do
@@ -1718,6 +1732,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       n) exec "$self" --pane agy $$ ;;
       d) exec "$self" --pane copilot $$ ;;
       f) exec "$self" --pane opencode $$ ;;
+      s) exec "$self" --pane devin $$ ;;
       t) exec "$self" --pane term $$ ;;
     esac
     ;;
@@ -1763,6 +1778,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       agy*)    acct="${4:-$(tool_current agy)}" ;;
       copilot*)  acct="${4:-$(tool_current copilot)}" ;;
       opencode*) acct="${4:-$(tool_current opencode)}" ;;
+      devin*)    acct="${4:-$(tool_current devin)}" ;;
     esac
     # The memory wall (mem_room): no new agent once the fleet is near its memory limit, because one
     # more there slows down every agent already running. The split itself is already open by now --
@@ -1771,7 +1787,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     case "$what" in
       term|tab|asleep) needs_agent=0 ;;   # a shell costs nothing, and may be what you need to free memory; a sleeper asks at its wake
       # a split coming back from the saved layout: only the ones that held an agent count
-      restore) case "${4:-term}" in claude|gemini|codex|agy|copilot|opencode) ;; *) needs_agent=0 ;; esac ;;
+      restore) case "${4:-term}" in claude|gemini|codex|agy|copilot|opencode|devin) ;; *) needs_agent=0 ;; esac ;;
     esac
     case "$needs_agent" in
       0) ;;
@@ -1817,6 +1833,9 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       # It has no start flag for its plan mode (Tab inside switches agents); --auto approves what is not denied.
       opencode)        if [[ "$uview" == unified ]]; then chat_run opencode "$acct" auto || true; else tool_run opencode "$acct" --standalone || true; fi ;;
       opencode-bypass) if [[ "$uview" == unified ]]; then chat_run opencode "$acct" bypass || true; else tool_run opencode "$acct" --standalone --auto || true; fi ;;
+      # Devin has no unified view (afc-chat) and no start flag for a plan mode; dangerous approves every tool
+      devin)           tool_run devin "$acct" "${DEVIN_LOCAL[@]}" || true ;;
+      devin-bypass)    tool_run devin "$acct" "${DEVIN_LOCAL[@]}" --permission-mode dangerous || true ;;
       handoff)
         # Alt+G to another tool, "this chat", or History handoff:
         #   agents --pane handoff 0 <tool> [account] [handoff-file]
@@ -1844,6 +1863,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
           agy)    if (( ${#ask[@]} )); then tool_run agy "$acct" --prompt-interactive "${ask[0]}" || true; else tool_run agy "$acct" || true; fi ;;
           copilot)  if (( ${#ask[@]} )); then tool_run copilot "$acct" -i "${ask[0]}" || true; else tool_run copilot "$acct" || true; fi ;;
           opencode) if (( ${#ask[@]} )); then tool_run opencode "$acct" --standalone --prompt "${ask[0]}" || true; else tool_run opencode "$acct" --standalone || true; fi ;;
+          devin)    if (( ${#ask[@]} )); then tool_run devin "$acct" "${DEVIN_LOCAL[@]}" -- "${ask[0]}" || true; else tool_run devin "$acct" "${DEVIN_LOCAL[@]}" || true; fi ;;
         esac
         fi ;;
       asleep)
@@ -1869,7 +1889,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         # (the model is for Gemini only: --gemini-restart keeps the one the pane was on)
         tool="${4:-term}"; acct="${5:--}"; chat="${6:--}"; plan=()
         rmodel=(); [[ "$tool" == gemini && "${9:--}" != - ]] && rmodel=(-m "$9")
-        case "$tool" in claude|gemini|codex|agy|copilot|opencode) ;; *) tool=term ;; esac
+        case "$tool" in claude|gemini|codex|agy|copilot|opencode|devin) ;; *) tool=term ;; esac
         case "$tool:${7:--}" in   # preserve plan or bypass mode across restores and view switches
           claude:plan)    plan=(--permission-mode plan) ;;
           claude:bypass)  plan=(--permission-mode bypassPermissions) ;;
@@ -1883,6 +1903,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
           copilot:plan)   plan=(--mode plan) ;;
           copilot:bypass) plan=(--allow-all) ;;
           opencode:bypass) plan=(--auto) ;;
+          devin:bypass)    plan=(--permission-mode dangerous) ;;
         esac
         if [[ "$tool" != term ]]; then
           start_wait "${8:-0}"
@@ -1920,6 +1941,10 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
             opencode:last) began=$SECONDS; tool_run opencode "$acct" --standalone "${plan[@]}" --continue || (( SECONDS - began > 10 )) || tool_run opencode "$acct" --standalone "${plan[@]}" || true ;;
             opencode:-)    tool_run opencode "$acct" --standalone "${plan[@]}" || true ;;
             opencode:*)    tool_run opencode "$acct" --standalone "${plan[@]}" --session "$chat" || true ;;
+            # the folder's last chat (--continue); when there is none and Devin stops at once, a new chat starts
+            devin:last) began=$SECONDS; tool_run devin "$acct" "${DEVIN_LOCAL[@]}" "${plan[@]}" --continue || (( SECONDS - began > 10 )) || tool_run devin "$acct" "${DEVIN_LOCAL[@]}" "${plan[@]}" || true ;;
+            devin:-)    tool_run devin "$acct" "${DEVIN_LOCAL[@]}" "${plan[@]}" || true ;;
+            devin:*)    tool_run devin "$acct" "${DEVIN_LOCAL[@]}" "${plan[@]}" --resume "$chat" || true ;;
             # the folder's latest chat; when there is none Gemini stops at once, and a new chat starts instead
             gemini:last) began=$SECONDS; tool_run gemini "$acct" "${plan[@]}" "${rmodel[@]}" --resume latest || (( SECONDS - began > 10 )) || tool_run gemini "$acct" "${plan[@]}" "${rmodel[@]}" || true ;;
             gemini:-) tool_run gemini "$acct" "${plan[@]}" "${rmodel[@]}" || true ;;
@@ -2093,13 +2118,13 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     echo "* = the account new agents of that tool start on. In the fleet, Alt+G moves the focused agent to"
     echo "    another account or another tool; Alt+\\ splits a new one, on any account."
     echo "Add one:  Alt+G, Add or sign in an account; or  agents --add-account <codex|agy|gemini|copilot> <name>"
-    echo "Sign in:  agents --sign-in <tool>:<name>  (OpenCode: opencode:main adds a sign-in)      Claude  agents --as <name>, then /login"
+    echo "Sign in:  agents --sign-in <tool>:<name>  (OpenCode: opencode:main adds a sign-in; Devin: devin:main)      Claude  agents --as <name>, then /login"
     echo "Lists:    $ACCOUNTS  |  $ACCOUNTS_GEMINI (GEMINI_CLI_HOME folders)  |  $ACCOUNTS_CODEX (CODEX_HOME folders)  |  $ACCOUNTS_AGY (HOME folders)"
     echo "Gemini CLI takes no personal Google sign-in since 2026-06 (API key or enterprise only); Antigravity carries the Google AI Pro/Ultra subscription."
     ;;
   --as)
     case "${2:?usage: agents --as <account> | gemini:<account> | codex:<account> [args]}" in
-      gemini:*|codex:*|agy:*|copilot:*|opencode:*) tool_run "${2%%:*}" "${2#*:}" "${@:3}" ;;
+      gemini:*|codex:*|agy:*|copilot:*|opencode:*|devin:*) tool_run "${2%%:*}" "${2#*:}" "${@:3}" ;;
       *) claude_as "$2" "${@:3}" ;;
     esac
     ;;
@@ -2196,6 +2221,9 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
           "New OpenCode (Cloudflare, fresh chat)" f "$(split opencode)"
           "New OpenCode, bypass (no asking)"   v "$(split opencode-bypass)"
           ""
+          "New Devin (Cognition, fresh chat)"  s "$(split devin)"
+          "New Devin, bypass (no asking)"      S "$(split devin-bypass)"
+          ""
           "New agent in its own work folder..." k "$(again wt)"
           ""
           "Agent from another tab"           a "choose-tree -Zw \"join-pane $how -t %$pane -s '%%' ; $even\""
@@ -2208,6 +2236,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         title="Own work folder (a git worktree on a new branch)"
         items=("Claude" c "$(split wt-claude)" "Gemini" g "$(split wt-gemini)" "Codex" x "$(split wt-codex)"
                "Antigravity" n "$(split wt-agy)" "Copilot" d "$(split wt-copilot)" "OpenCode" f "$(split wt-opencode)"
+               "Devin" s "$(split wt-devin)"
                "" "Plain terminal" t "$(split wt-term)") ;;
       pick)
         title="New Claude on which account?"; items=(); key=0; mine=$(pane_account "$pid")
@@ -2265,9 +2294,9 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       if [[ -n "$u" && "$name" == "$best" ]]; then room="  (most room)"; fi
       item "Claude  $(shown "$name" "$(account_email "$dir")")${u:+   $u}$room" "$key" "$name" "claude $name"
     done < <(account_list)
-    for tool in gemini codex agy copilot opencode; do
+    for tool in gemini codex agy copilot opencode devin; do
       has_tool "$tool" || continue
-      case "$tool" in gemini) key=g ;; codex) key=x ;; agy) key=n ;; copilot) key=d ;; opencode) key=f ;; esac
+      case "$tool" in gemini) key=g ;; codex) key=x ;; agy) key=n ;; copilot) key=d ;; opencode) key=f ;; devin) key=s ;; esac
       while IFS=$'\t' read -r name dir; do
         if [[ -n "$key" ]]; then items+=(""); rows=$((rows + 1)); fi   # a line above each tool's first account
         if (( $(tool_count "$tool") > 1 )); then item "$(tool_label "$tool")  $(shown "$name" "$(tool_email "$tool" "$dir")")" "$key" "$tool:$name" "$tool $name"
@@ -2294,7 +2323,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     }
     case "$tool" in
       "") title="Add or sign in an account of which tool?"
-          for k in codex:x agy:n gemini:g copilot:d opencode:f; do
+          for k in codex:x agy:n gemini:g copilot:d opencode:f devin:s; do
             has_tool "${k%:*}" && items+=("$(tool_label "${k%:*}")" "${k#*:}" "run-shell -b $(tmdq "$(shq "$self") --sign-in-menu $(shq "$client") $(shq "${k%:*}")")")
           done ;;
       codex|agy|gemini|copilot)
@@ -2313,6 +2342,9 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       opencode)
           title="OpenCode keeps several sign-ins in one account"
           items+=("Add a sign-in..." a "$(popup --sign-in "opencode:$(tool_current opencode)")") ;;
+      devin)
+          title="Devin: one account ($(tool_email devin "$(tool_dir devin "$(tool_current devin)")"))"
+          items+=("Sign in (devin auth login)..." a "$(popup --sign-in "devin:$(tool_current devin)")") ;;
       claude) t display-message -d 6000 -c "$client" "$CLAUDE_SIGN_IN"; exit 0 ;;
       *) t display-message -c "$client" "agents: no sign-in menu for $tool"; exit 1 ;;
     esac
@@ -2323,7 +2355,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     # agents --sign-in <tool>:<name>                           sign in an account that is on the list
     # --wait (the popup): hold the result on screen until Enter
     act="$1"; what="${2:-}"; name="${3:-}"; wait=""; rc=0
-    usage="usage: agents --add-account <codex|agy|gemini|copilot> [name] | agents --sign-in <codex|agy|gemini|copilot|opencode>:<name>"
+    usage="usage: agents --add-account <codex|agy|gemini|copilot> [name] | agents --sign-in <codex|agy|gemini|copilot|opencode|devin>:<name>"
     if [[ "${!#}" == --wait ]]; then wait=1; [[ "$name" == --wait ]] && name=""; fi
     tool="${what%%:*}"
     if [[ "$act" == --sign-in ]]; then name=""; [[ "$what" == *:* ]] && name="${what#*:}"; fi
@@ -2332,7 +2364,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       --add-account:codex|--add-account:agy|--add-account:gemini|--add-account:copilot)
         if [[ -z "$name" ]]; then read -r -p "Name for the new $tool account (for example work): " name || true; fi
         account_add "$tool" "$name" || rc=1 ;;
-      --sign-in:codex|--sign-in:agy|--sign-in:gemini|--sign-in:copilot|--sign-in:opencode)
+      --sign-in:codex|--sign-in:agy|--sign-in:gemini|--sign-in:copilot|--sign-in:opencode|--sign-in:devin)
         if [[ -z "$name" ]]; then echo "$usage" >&2; rc=2; fi ;;
       *) echo "$usage" >&2; rc=2 ;;
     esac
@@ -2354,7 +2386,7 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     to="${2:?account, gemini[:account], codex[:account] or agy[:account]}"; pane="%${3#%}"; pid="${4:?pane pid}"; dir="" tdir=""
     orig="$2"; how="${5:-}"; client="${6:-}"   # ask <client>: from the Alt+G menu; handoff | fresh: its answer
     case "$to" in
-      gemini|codex|agy|copilot|opencode|gemini:*|codex:*|agy:*|copilot:*|opencode:*)
+      gemini|codex|agy|copilot|opencode|devin|gemini:*|codex:*|agy:*|copilot:*|opencode:*|devin:*)
         tool="${to%%:*}"; name="${to#*:}"; [[ "$name" == "$to" ]] && name=$(tool_current "$tool")
         tdir=$(tool_dir "$tool" "$name") || { t display-message "agents: no $tool account called $name"; exit 1; }
         tool_share "$tool" "$tdir"; mkdir -p "${ACCOUNT_NOW%/*}"; printf '%s\n' "$name" > "$(tool_now "$tool")"
@@ -2536,10 +2568,11 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     while IFS=$'\t' read -r pane pid busy; do
       [[ "$which" == all || "$which" == "$pane" ]] || continue
       read -r p kind < <(pane_agent "$pid") || continue
-      [[ "$kind" =~ ^(claude|codex|gemini|agy|copilot|opencode)$ ]] || continue
+      [[ "$kind" =~ ^(claude|codex|gemini|agy|copilot|opencode|devin)$ ]] || continue
       in_chat=0; is_afc_chat "$p" && in_chat=1
       # Switching between classic and compact only affects Claude panes (unless returning from afc-chat)
       if [[ "$want" != unified && "$kind" != claude && $in_chat == 0 ]]; then continue; fi
+      [[ "$kind" == devin ]] && continue   # Devin has no unified view: a restart would change nothing
       if [[ "$busy" == 1 ]]; then busy_n=$((busy_n + 1)); continue; fi
       pane_spec "$p" "$kind" "$pid" || continue
       t set -p -t "$pane" @busy 0 \; respawn-pane -k -t "$pane" -c "$RS_CWD" "$HOME/.local/bin/agents --pane restore 0 $kind ${RS_ACCT:--} $RS_CHAT $RS_MODE 0"
@@ -2598,12 +2631,13 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     council=$(t display -p -t "$pane" '#{||:#{@council_chat},#{@council_member}}' 2>/dev/null || true)
     [[ "$council" != 1 ]] || { say "A council pane: use the council's own menu."; exit 0; }
     read -r p kind < <(pane_agent "$pid") || { say "No agent in this split: use Alt+\\ to pick one."; exit 0; }
-    [[ "$kind" =~ ^(claude|codex|gemini|agy|copilot|opencode)$ ]] || { say "No agent in this split: use Alt+\\ to pick one."; exit 0; }
+    [[ "$kind" =~ ^(claude|codex|gemini|agy|copilot|opencode|devin)$ ]] || { say "No agent in this split: use Alt+\\ to pick one."; exit 0; }
     pane_spec "$p" "$kind" "$pid" || { say "Its folder is gone, so no new chat was started."; exit 0; }
     case "$kind:$RS_MODE" in      # the --pane names for that tool in that mode
       claude:-)      what=claude ;;
       claude:*)      what=$RS_MODE ;;   # plan | bypass
       opencode:plan) what=opencode ;;   # OpenCode has no plan mode
+      devin:plan)    what=devin ;;      # nor has Devin
       *:-)           what=$kind ;;
       *)             what="$kind-$RS_MODE" ;;
     esac

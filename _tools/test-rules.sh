@@ -371,6 +371,43 @@ if ! command -v tmux >/dev/null; then echo "  skip  verify: no tmux on the PATH"
   tm kill-server 2>/dev/null
 fi
 
+echo "Devin (it runs Claude's hooks; the hook tells it apart by the agent process above it)"
+# Stand-ins named devin and claude: a script's process name is its file name. "; rc=\$?" keeps bash
+# from replacing itself with its last command, so the stand-in stays the hook's parent.
+D="$T/devin-bin"; mkdir -p "$D"
+printf '#!/bin/bash\n"$@"; rc=$?; exit $rc\n' > "$D/devin"; cp "$D/devin" "$D/claude"; chmod +x "$D/devin" "$D/claude"
+# rfn <expr> [prefix...]: print <expr> evaluated on afc-rules loaded as a module (r), run under the prefix
+rfn() { local e=$1; shift; "$@" python3 -I -c 'import importlib.util as u,importlib.machinery as m,sys
+s = u.spec_from_loader("r", m.SourceFileLoader("r", sys.argv[1])); r = u.module_from_spec(s); s.loader.exec_module(r)
+print(eval(sys.argv[2]))' "$RULES" "$e" 2>/dev/null; }
+out="$(rfn 'r.devin_caller()' "$D/devin") $(rfn 'r.devin_caller()' "$D/devin" "$D/claude") $(rfn 'r.devin_caller()')"
+[[ "$out" == "True False False" ]] \
+  && ok "devin_caller: under Devin yes; a Claude started inside Devin is Claude; outside both no" || bad "devin_caller" "$out"
+rules mode --global doctrine mdmp >/dev/null; rules mode ste on >/dev/null
+out=$(cd "$N" && printf '{"session_id":"dv1","prompt":"hi"}' | "$D/devin" python3 -I "$RULES" hook claude prompt 2>"$T/err")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$(j '["hookSpecificOutput"]["hookEventName"]' "$out")" == UserPromptSubmit && "$ctx" == *"Doctrine [MDMP]"* && "$ctx" == *"ASD-STE100"* ]] \
+  && ok "devin prompt (no cwd in its payload): the modes, in the hookSpecificOutput form Devin reads" || bad "devin prompt" "$out $(cat "$T/err")"
+out=$(cd "$N" && printf '{"session_id":"dv1","stop_hook_active":false}' | "$D/devin" python3 -I "$RULES" hook claude stop 2>"$T/err")
+[[ -z "$out" ]] && ok "devin stop: prints nothing when no collab message waits (no chat reader for Devin)" || bad "devin stop" "$out $(cat "$T/err")"
+mkdir -p "$HOME/.config/devin"
+echo '{"read_config_from": {"claude": false}}' > "$HOME/.config/devin/config.json"; out=$(rfn 'r.devin_reads_claude()')
+echo '{"read_config_from": {"cursor": false}}' > "$HOME/.config/devin/config.json"; out+=" $(rfn 'r.devin_reads_claude()')"
+echo 'not json' > "$HOME/.config/devin/config.json"; out+=" $(rfn 'r.devin_reads_claude()')"
+rm -rf "$HOME/.config/devin"; out+=" $(rfn 'r.devin_reads_claude()')"
+[[ "$out" == "False True True True" ]] \
+  && ok "devin_reads_claude: off only when read_config_from.claude is false (no file or a bad one: Devin's default, on)" || bad "devin_reads_claude" "$out"
+if command -v tmux >/dev/null; then
+  printf '#!/bin/sh\nsleep 120\n' > "$T/bin/devin"; chmod +x "$T/bin/devin"
+  tm new-session -d -s dv -n fleet -c "$N" "$T/bin/devin"
+  dv_pane=$(tm list-panes -t dv -F '#{pane_id}' | head -1); sock=$(tm display -p '#{socket_path}')
+  (cd "$N" && printf '{"session_id":"dv2","prompt":"hi"}' | TMUX="$sock,1,0" TMUX_PANE="$dv_pane" "$D/devin" python3 -I "$RULES" hook claude prompt >/dev/null)
+  out=$(rules verify 2>&1)
+  [[ "$out" == *"$dv_pane"*": devin"*"✓ last prompt ("*") got: doctrine=mdmp STE"* ]] \
+    && ok "verify: a Devin pane is found, and its prompt (sent through Claude's hook) is marked as Devin's" || bad "devin verify" "$out"
+  tm kill-server 2>/dev/null
+fi
+
 echo "Core CLS & SAS Stop-hook enforcement (plain repo, no TokenOps)"
 rm -f "$AGENTS_SETTINGS"    # empty settings -> core defaults: rules=enforce, style-ste=on, code-do178c=on
 G="$T/plain-git"; mkdir -p "$G"

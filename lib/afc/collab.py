@@ -67,7 +67,8 @@ MENTION_MAX = 3         # agents whose screen one prompt can pull in
 PEEK_LINES = 120
 PEEK_CHARS = 4000
 TOOL_WORDS = (("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini"), ("agy", "Antigravity"),
-              ("antigravity", "Antigravity"), ("copilot", "Copilot"), ("opencode", "OpenCode"))
+              ("antigravity", "Antigravity"), ("copilot", "Copilot"), ("opencode", "OpenCode"),
+              ("devin", "Devin"))
 SEP = "\t"
 FIELDS = ("pane", "agent", "window", "project", "collab", "count", "pid", "path", "busy", "session", "index",
           "in_mode", "active", "pane_active", "doctrine", "mental_model", "state", "bgshell")
