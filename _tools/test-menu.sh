@@ -668,6 +668,18 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             check("Config tab toggles per-project Auto-Push & Hot-Reload on/off/inherit and clear-modes preserves both",
                   ap_on and hr_off and ap_kept and ap_off and ap_inh and hr_inh)
 
+            # Local-First: global default on, project override inherit; x disables for the project, Del inherits again
+            plf_idx = ckeys.index("proj-local-first")
+            glf_idx = ckeys.index("local-first")
+            lf_def = citems[glf_idx]["default"] == "on" and citems[plf_idx]["default"] == "inherit"
+            cfg_app.sel[mod.TAB_CONFIG] = plf_idx
+            cfg_app.handle_key("x")  # disable per-project local-first
+            lf_off = cfg_app.proj_modes.get("local-first") == "off" and cfg_app._effective_modes().get("local-first") == "off"
+            cfg_app.handle_key("\x1b[3~")  # Del resets local-first to inherit -> effective on
+            lf_inh = "local-first" not in cfg_app.proj_modes and cfg_app._effective_modes().get("local-first") == "on"
+            check("Config tab has Local-First (global on, project inherit), x turns it off for the project, Del inherits again",
+                  lf_def and lf_off and lf_inh)
+
             # Core defaults: style-ste (CLS) and code-do178c (SAS) default ON; search-hygiene, memory-summary & sitrep default OFF
             ste_idx = ckeys.index("style-ste")
             do_idx = ckeys.index("code-do178c")

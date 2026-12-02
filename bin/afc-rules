@@ -39,7 +39,7 @@ Other commands:
   afc-rules check <tool> <chat file> [--cwd DIR]   the findings of one chat, turn by turn
   afc-rules replay [--days N] [-v]                 every recent chat in a TokenOps project
   afc-rules show [--all] [-n N]                    the latest lines of rules.log
-  afc-rules mode [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|off|delete]  show, switch, turn off, or delete modes
+  afc-rules mode [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|local-first|off|delete]  show, switch, turn off, or delete modes
   afc-rules verify                                 each fleet pane: its agent, the modes it should get, what its
                                                    last prompt got (the hook marks the pane: @acf_sent)
   afc-rules install [--dry-run] [--remove]         add (or take out) the hooks in each tool's settings
@@ -143,6 +143,16 @@ LOCALHOST_HOT_RELOAD_PROMPT = (
     "when edits change config, env, schema, or non-HMR backend code, reload/restart the localhost service and verify "
     "its localhost endpoint responds before reporting done. Strictly localhost only (never enable dev hot-reload on staging/prod)."
 )
+
+LOCAL_FIRST_PROMPT = (
+    "Localhost-First [on]: For a change the user can see in a running app (page, style, UI, API reply), apply it "
+    "on the localhost dev server first (start it if it is not running), verify it there, give the user the localhost "
+    "URL, and stop: no commit, no push, no wait for a staging/beta build. Keep further tweaks on localhost. Commit "
+    "(and push when auto-push is on) only after the user confirms the localhost result; this sets the Git Ops timing. "
+    "A change with no localhost preview (docs, scripts, CLI tools) follows Git Ops as usual."
+)
+# A reply that hands the user a localhost address: the local-first turn waits for their word, not for a commit
+LOCALHOST_URL_RE = re.compile(r"\b(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d{2,5})?\b", re.I)
 
 SYSTEM_NON_PROJECT_DIRS = ("/", "/tmp", "/var/tmp", "/dev/shm")
 SYSTEM_NON_PROJECT_PREFIXES = (
@@ -255,6 +265,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     auto_commit = setting("auto-commit", "on") != "off"
     g_push = setting("auto-push", "off")
     g_reload = setting("hot-reload", "on")
+    g_local = setting("local-first", "on")
 
     pkey = project_key_for(cwd)
     pm = load_project_modes().get(pkey) if pkey else None
@@ -262,6 +273,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     p_mod = (pm.get("mental-model") or "").strip() if isinstance(pm, dict) else ""
     p_push = (pm.get("auto-push") or "").strip().lower() if isinstance(pm, dict) else ""
     p_reload = (pm.get("hot-reload") or "").strip().lower() if isinstance(pm, dict) else ""
+    p_local = (pm.get("local-first") or "").strip().lower() if isinstance(pm, dict) else ""
 
     if pane_doc is None and pane_mod is None:
         pane_doc, pane_mod = pane_mode_overrides(pane_id)
@@ -288,6 +300,11 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     else:
         eff_reload = g_reload != "off"
 
+    if p_local in ("on", "off"):
+        eff_local = p_local == "on"
+    else:
+        eff_local = g_local != "off"
+
     return {
         "project": pkey,
         "doctrine": pick(pane_doc, p_doc, g_doc, DOCTRINE_PROMPTS),
@@ -300,6 +317,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
         "auto-commit": auto_commit,
         "auto-push": eff_push,
         "hot-reload": eff_reload,
+        "local-first": eff_local,
     }
 
 
@@ -321,11 +339,13 @@ def mode_tags(eff):
         tags.append("AutoPush")
     if eff.get("hot-reload"):
         tags.append("HotReload")
+    if eff.get("local-first"):
+        tags.append("LocalFirst")
     return tags
 
 
 def guidance_nudge(cwd, eff=None):
-    """Build compact prompt directive for active Doctrine, Mental Model, CLS, SAS, Hygiene, Git Ops, Hot-Reload & SITREP."""
+    """Build compact prompt directive for active Doctrine, Mental Model, CLS, SAS, Hygiene, Git Ops, Hot-Reload, Local-First & SITREP."""
     eff = eff or resolve_modes(cwd)
     parts = []
     if eff["doctrine"] in DOCTRINE_PROMPTS:
@@ -354,6 +374,8 @@ def guidance_nudge(cwd, eff=None):
         parts.append(OPS_PUSH_ONLY_PROMPT)
     if eff.get("hot-reload"):
         parts.append(LOCALHOST_HOT_RELOAD_PROMPT)
+    if eff.get("local-first"):
+        parts.append(LOCAL_FIRST_PROMPT)
     if eff["sitrep"]:
         parts.append(sitrep_prompt(eff))
     if not parts:
@@ -1149,6 +1171,11 @@ def evaluate_git_ops(P, F, eff):
         found.append({"rule": rule, "hard": hard, "new": True, "what": what, "fix": fix})
 
     dirty = _git_dirty_files(root, turn_rels) if (want_commit and did_edit) else []
+    if dirty and eff.get("local-first") and not did_commit and LOCALHOST_URL_RE.search(F.last_reply or ""):
+        add("ops-preview", False,
+            f"commit of {short(dirty)} waits for your OK on localhost (local-first)",
+            "Commit (and push when auto-push is on) in the turn where the user confirms the localhost result.")
+        return found
     if dirty:
         push_tail = ", then run git push (auto-push=on for this project)" if want_push else ""
         add("ops-commit", True,
@@ -1198,7 +1225,7 @@ def recap(P, tool, F, found, sent, eff=None):
             code_seqs = [s for s, p in F.edits if s > F.turn and is_code_file(p)]
             if code_seqs and F.last_verify > max(code_seqs):
                 parts.append("verified")
-        if eff and eff.get("auto-commit") and _git_repo_root(P.root) and not any(f["rule"] == "ops-commit" for f in hard):
+        if eff and eff.get("auto-commit") and _git_repo_root(P.root) and not any(f["rule"] in ("ops-commit", "ops-preview") for f in found):
             if any(not r.startswith(WORK_ONLY) for r in files):
                 parts.append("committed")
         if eff and eff.get("auto-push") and _git_repo_root(P.root) and not any(f["rule"] in ("ops-commit", "ops-push") for f in hard):
@@ -2313,6 +2340,14 @@ def set_pane_mode(pane_id, field, value):
     return afc_state.write_pane_mode(cmd, pane, field, value)
 
 
+# Modes set per project (project-modes.json) with a global fallback: the words that name them, and the
+# global value "delete" / "inherit" falls back to
+PROJECT_FIELDS = {"auto-push": "auto-push", "push": "auto-push", "ops-push": "auto-push",
+                  "hot-reload": "hot-reload", "hotreload": "hot-reload", "reload": "hot-reload",
+                  "local-first": "local-first", "localfirst": "local-first", "localhost-first": "local-first"}
+PROJECT_FIELD_DEFAULTS = {"auto-push": "off", "hot-reload": "on", "local-first": "on"}
+
+
 def cmd_modes(args):
     """Show, switch, turn off, or delete Doctrine, Mental Model, CLS, SAS, Hygiene, Memory, SITREP & Git Ops modes.
 
@@ -2328,8 +2363,9 @@ def cmd_modes(args):
       afc-rules mode auto-commit <on|off>                        toggle mandatory local git commit on task finish
       afc-rules mode [--project|--global] auto-push <on|off|inherit|delete>  per-project (or global) auto-push after commit
       afc-rules mode [--project|--global] hot-reload <on|off|inherit|delete> per-project (or global) localhost hot-reload
-      afc-rules mode off [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload] [--pane [ID]|--project|--global|--all]
-      afc-rules mode delete [doctrine|model|auto-push|hot-reload] [--pane [ID]|--project|--global|--all]
+      afc-rules mode [--project|--global] local-first <on|off|inherit|delete> per-project (or global): localhost first, commit/push after your OK
+      afc-rules mode off [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|local-first] [--pane [ID]|--project|--global|--all]
+      afc-rules mode delete [doctrine|model|auto-push|hot-reload|local-first] [--pane [ID]|--project|--global|--all]
     """
     cwd = os.getcwd()
     scope = None
@@ -2369,6 +2405,7 @@ def cmd_modes(args):
         print(f"Auto-commit:    {'on' if eff['auto-commit'] else 'off'}")
         print(f"Auto-push:      {'on' if eff['auto-push'] else 'off'}  (project={(pm or {}).get('auto-push', 'inherit')}, global={setting('auto-push', 'off')})")
         print(f"Hot-reload:     {'on' if eff['hot-reload'] else 'off'}  (project={(pm or {}).get('hot-reload', 'inherit')}, global={setting('hot-reload', 'on')})")
+        print(f"Local-first:    {'on' if eff['local-first'] else 'off'}  (project={(pm or {}).get('local-first', 'inherit')}, global={setting('local-first', 'on')})")
         if _git_repo_root(pkey):
             git_st = f"ok ({pkey})"
         elif _is_project_dir_candidate(pkey):
@@ -2395,18 +2432,18 @@ def cmd_modes(args):
         save_setting(skey, val)
         print(f"{skey} = {val}")
         return 0
-    if action in ("auto-push", "push", "ops-push", "hot-reload", "hotreload", "reload"):
-        field = "auto-push" if action in ("auto-push", "push", "ops-push") else "hot-reload"
+    if action in PROJECT_FIELDS:
+        field = PROJECT_FIELDS[action]
         val = rest[1].lower() if len(rest) > 1 else ""
         if val in ("delete", "clear", "reset", "none"):
-            val = "inherit" if scope != "global" else ("off" if field == "auto-push" else "on")
+            val = "inherit" if scope != "global" else PROJECT_FIELD_DEFAULTS[field]
         if val not in ("on", "off", "inherit"):
             print(f"usage: afc-rules mode [--project|--global] {field} <on|off|inherit|delete>", file=sys.stderr); return 2
         use_scope = scope or "project"
         if use_scope == "pane":
             print(f"{field} is scoped per project or global (use --project or --global)", file=sys.stderr); return 2
         if use_scope == "global":
-            gval = ("off" if field == "auto-push" else "on") if val == "inherit" else val
+            gval = PROJECT_FIELD_DEFAULTS[field] if val == "inherit" else val
             save_setting(field, gval)
             print(f"global {field} = {gval}")
         else:
@@ -2442,8 +2479,8 @@ def cmd_modes(args):
             save_setting(skey, "off")
             print(f"{skey} = off")
             return 0
-        if target in ("auto-push", "push", "ops-push", "hot-reload", "hotreload", "reload"):
-            field = "auto-push" if target in ("auto-push", "push", "ops-push") else "hot-reload"
+        if target in PROJECT_FIELDS:
+            field = PROJECT_FIELDS[target]
             val = "inherit" if is_del else "off"
             if scope == "global":
                 save_setting(field, "off")
@@ -2464,7 +2501,7 @@ def cmd_modes(args):
         elif target in ("all", "modes", "both"):
             fields = ("doctrine", "mental-model")
         else:
-            print(f"unknown target: {target} (valid: doctrine, model, ste, do178c, hygiene, summary, sitrep, auto-commit, auto-push, hot-reload, all)", file=sys.stderr); return 2
+            print(f"unknown target: {target} (valid: doctrine, model, ste, do178c, hygiene, summary, sitrep, auto-commit, auto-push, hot-reload, local-first, all)", file=sys.stderr); return 2
 
         val = "inherit" if is_del else "off"
         if scope == "pane":
@@ -2488,7 +2525,8 @@ def cmd_modes(args):
             if target in ("all", "modes", "both"):
                 save_project_mode(pkey, "auto-push", val)
                 save_project_mode(pkey, "hot-reload", val)
-                for skey in ("style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload"):
+                save_project_mode(pkey, "local-first", val)
+                for skey in ("style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "local-first"):
                     save_setting(skey, "off")
             scope_lbl = "all"
         else:

@@ -43,3 +43,4 @@
 #auto-commit on       # Git Ops: mandatory local git commit after verified task edits, enforced at turn end (on | off)
 #auto-push off        # Git Ops: fallback auto-push after commit when project inherits (off | on; override per-project in project-modes.json)
 #hot-reload on        # Localhost Dev Ops: keep watch/HMR/--reload & reload localhost services on edit (on | off; override per-project in project-modes.json)
+#local-first on       # Localhost first: a visible change goes to the localhost dev server; commit/push only after you confirm it there (on | off; override per-project in project-modes.json)

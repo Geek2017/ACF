@@ -28,7 +28,7 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
 nodec() { [[ "$1" != *'"decision"'* ]]; }
-setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\n' "$1" > "$AGENTS_SETTINGS"; }
+setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\n' "$1" > "$AGENTS_SETTINGS"; }
 rules() { python3 -I "$RULES" "$@"; }
 hook() { local tool=$1 ev=$2 json=$3; printf '%s' "$json" | python3 -I "$RULES" hook "$tool" "$ev" 2>"$T/err"; }
 
@@ -108,7 +108,7 @@ out=$(hook claude stop "{\"session_id\":\"c2\",\"transcript_path\":\"$CL2\",\"cw
 nodec "$out" && ok "Claude: check-fixes.py --path before the edit: let through" || bad "blocked although checked" "$out"
 msg=$(j '["systemMessage"]' "$out")
 [[ "$msg" == "ACF rules △ · 1 file changed · index loaded by CLAUDE.md · fix check done for src/app.js · note: work not yet in _ai/UPDATES.md" ]] && ok "the recap under the reply: the verdict, what changed, index, fix check, notes" || bad "recap wording" "$msg"
-printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\n' > "$AGENTS_SETTINGS"
+printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"c2b\",\"transcript_path\":\"$CL2\",\"cwd\":\"$P\",\"stop_hook_active\":false}")
 [[ -z "$out" ]] && ok "rules-recap off: no recap line" || bad "recap shown although off" "$out"
 setmode enforce
@@ -246,8 +246,8 @@ out=$(rules memory "$P" 2>&1)
 echo "modes (Doctrine, Mental Model, STE-Lite, DO-178C-Lite, Search Hygiene, Memory Summary, SITREP)"
 rm -f "$AGENTS_SETTINGS"
 out=$(rules mode --cwd "$N" 2>&1)
-[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* && "$out" == *"Hot-reload:"*"on"* ]] \
-  && ok "afc-rules mode defaults CLS, SAS, Auto-commit & Hot-reload ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
+[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* && "$out" == *"Hot-reload:"*"on"* && "$out" == *"Local-first:"*"on"* ]] \
+  && ok "afc-rules mode defaults CLS, SAS, Auto-commit, Hot-reload & Local-first ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
 
 rules mode --global doctrine mdmp >/dev/null
 rules mode --global model rca >/dev/null
@@ -759,6 +759,72 @@ ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
 
 rules mode --pane hot-reload off >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "hot-reload rejects invalid --pane scope with exit code 2" || bad "hot-reload pane scope" "rc=$rc"
+
+# 10m. Localhost-first: default ON; a turn that hands the user a localhost URL waits for their OK instead of a commit
+rules mode --global hot-reload on >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"lf1\",\"cwd\":\"$OG\",\"prompt\":\"move the dock lower\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Localhost-First [on]"* && "$ctx" == *"only after the user confirms"* ]] \
+  && ok "Localhost-first defaults ON and injects its directive" || bad "local-first default" "$ctx"
+
+lf_chat() {  # file reply-text: a turn that edits work.py, checks it, and ends with that reply
+  python3 - "$1" "$OG" "$OG/work.py" "$2" <<'PY2'
+import json, sys
+p, cwd, target, reply = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-12-02T10:00:00.000Z", "message": {"role": "user", "content": "move the dock lower"}},
+    {"type": "assistant", "timestamp": "2026-12-02T10:00:01.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": target, "old_string": "2", "new_string": "3"}}]}},
+    {"type": "assistant", "timestamp": "2026-12-02T10:00:02.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "python3 -m py_compile work.py"}}]}},
+    {"type": "assistant", "timestamp": "2026-12-02T10:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": reply}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY2
+}
+printf 'def run():\n    return 3\n' > "$OG/work.py"
+C_LF1="$T/lf-preview.jsonl"; lf_chat "$C_LF1" "The dock is lower. Check it at http://localhost:3000/agent and say OK to commit and push."
+out=$(hook claude stop "{\"session_id\":\"lf2\",\"transcript_path\":\"$C_LF1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"waits for your OK on localhost"* && "$out" != *"committed"* ]] \
+  && ok "local-first: uncommitted edit + localhost URL in the reply waits for the user (no send-back, no 'committed')" || bad "local-first preview" "$out"
+
+C_LF2="$T/lf-noview.jsonl"; lf_chat "$C_LF2" "Updated work.py."
+out=$(hook claude stop "{\"session_id\":\"lf3\",\"transcript_path\":\"$C_LF2\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"Git Ops uncommitted edit"* ]] \
+  && ok "local-first: an uncommitted edit with no localhost preview is still sent back" || bad "local-first no preview" "$out"
+
+rules mode --cwd "$OG" --project local-first off >/dev/null
+out=$(hook claude stop "{\"session_id\":\"lf4\",\"transcript_path\":\"$C_LF1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"Git Ops uncommitted edit"* ]] \
+  && ok "local-first off for the project: a localhost reply no longer excuses the commit" || bad "local-first proj off gate" "$out"
+out=$(hook claude prompt "{\"session_id\":\"lf5\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+out_other=$(hook claude prompt "{\"session_id\":\"lf6\",\"cwd\":\"$NEWP\",\"prompt\":\"edit\"}")
+ctx_other=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_other")
+[[ "$ctx" != *"Localhost-First"* && "$ctx_other" == *"Localhost-First [on]"* ]] \
+  && ok "per-project local-first off: that project only; others keep the global default" || bad "local-first isolation" "$ctx | $ctx_other"
+
+rules mode --global local-first off >/dev/null
+rules mode --cwd "$OG" --project local-first on >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"lf7\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Localhost-First [on]"* ]] \
+  && ok "per-project local-first on overrides global off" || bad "local-first proj on" "$ctx"
+rules mode --cwd "$OG" --project delete local-first >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"lf8\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"Localhost-First"* ]] \
+  && ok "delete local-first restores inheritance from global off" || bad "local-first delete" "$ctx"
+out=$(rules mode --cwd "$OG" 2>&1)
+[[ "$out" == *"Local-first:    off  (project=inherit, global=off)"* ]] \
+  && ok "afc-rules mode shows the local-first value and where it comes from" || bad "local-first status" "$out"
+rules mode --global local-first delete >/dev/null
+out=$(rules mode --cwd "$OG" 2>&1)
+[[ "$out" == *"Local-first:    on"* ]] \
+  && ok "global delete returns local-first to its default (on)" || bad "local-first global delete" "$out"
+rules mode --pane local-first off >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "local-first rejects --pane scope with exit code 2" || bad "local-first pane scope" "rc=$rc"
+rules mode --cwd "$OG" --project local-first maybe >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "local-first rejects a value other than on/off/inherit/delete" || bad "local-first bad value" "rc=$rc"
+git -C "$OG" checkout -q -- work.py
 
 echo
 echo "$pass passed, $fail failed"
