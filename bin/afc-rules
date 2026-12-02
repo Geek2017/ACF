@@ -39,7 +39,7 @@ Other commands:
   afc-rules check <tool> <chat file> [--cwd DIR]   the findings of one chat, turn by turn
   afc-rules replay [--days N] [-v]                 every recent chat in a TokenOps project
   afc-rules show [--all] [-n N]                    the latest lines of rules.log
-  afc-rules mode [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|local-first|off|delete]  show, switch, turn off, or delete modes
+  afc-rules mode [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|local-first|plan-execute|off|delete]  show, switch, turn off, or delete modes
   afc-rules verify                                 each fleet pane: its agent, the modes it should get, what its
                                                    last prompt got (the hook marks the pane: @acf_sent)
   afc-rules install [--dry-run] [--remove]         add (or take out) the hooks in each tool's settings
@@ -150,6 +150,12 @@ LOCAL_FIRST_PROMPT = (
     "URL, and stop: no commit, no push, no wait for a staging/beta build. Keep further tweaks on localhost. Commit "
     "(and push when auto-push is on) only after the user confirms the localhost result; this sets the Git Ops timing. "
     "A change with no localhost preview (docs, scripts, CLI tools) follows Git Ops as usual."
+)
+
+PLAN_EXECUTE_PROMPT = (
+    "Plan-Execute [on]: For every non-trivial task, follow Prompt -> Analyze -> Lock Concise Plan -> Auto-Execute -> "
+    "Verify internally. Do not stop for mid-way plan approval prompts; execute immediately once the plan is clear. "
+    "Pause only for genuine ambiguity or Outer Release Gates (staging/prod deploy, credentials, destructive DB ops)."
 )
 # A reply that hands the user a localhost address: the local-first turn waits for their word, not for a commit
 LOCALHOST_URL_RE = re.compile(r"\b(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d{2,5})?\b", re.I)
@@ -266,6 +272,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     g_push = setting("auto-push", "off")
     g_reload = setting("hot-reload", "on")
     g_local = setting("local-first", "on")
+    g_plan_exec = setting("plan-execute", "on")
 
     pkey = project_key_for(cwd)
     pm = load_project_modes().get(pkey) if pkey else None
@@ -274,6 +281,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     p_push = (pm.get("auto-push") or "").strip().lower() if isinstance(pm, dict) else ""
     p_reload = (pm.get("hot-reload") or "").strip().lower() if isinstance(pm, dict) else ""
     p_local = (pm.get("local-first") or "").strip().lower() if isinstance(pm, dict) else ""
+    p_plan_exec = (pm.get("plan-execute") or "").strip().lower() if isinstance(pm, dict) else ""
 
     if pane_doc is None and pane_mod is None:
         pane_doc, pane_mod = pane_mode_overrides(pane_id)
@@ -305,6 +313,11 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     else:
         eff_local = g_local != "off"
 
+    if p_plan_exec in ("on", "off"):
+        eff_plan_exec = p_plan_exec == "on"
+    else:
+        eff_plan_exec = g_plan_exec != "off"
+
     return {
         "project": pkey,
         "doctrine": pick(pane_doc, p_doc, g_doc, DOCTRINE_PROMPTS),
@@ -318,6 +331,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
         "auto-push": eff_push,
         "hot-reload": eff_reload,
         "local-first": eff_local,
+        "plan-execute": eff_plan_exec,
     }
 
 
@@ -341,6 +355,8 @@ def mode_tags(eff):
         tags.append("HotReload")
     if eff.get("local-first"):
         tags.append("LocalFirst")
+    if eff.get("plan-execute"):
+        tags.append("PlanExec")
     return tags
 
 
@@ -376,6 +392,8 @@ def guidance_nudge(cwd, eff=None):
         parts.append(LOCALHOST_HOT_RELOAD_PROMPT)
     if eff.get("local-first"):
         parts.append(LOCAL_FIRST_PROMPT)
+    if eff.get("plan-execute"):
+        parts.append(PLAN_EXECUTE_PROMPT)
     if eff["sitrep"]:
         parts.append(sitrep_prompt(eff))
     if not parts:
@@ -2344,8 +2362,9 @@ def set_pane_mode(pane_id, field, value):
 # global value "delete" / "inherit" falls back to
 PROJECT_FIELDS = {"auto-push": "auto-push", "push": "auto-push", "ops-push": "auto-push",
                   "hot-reload": "hot-reload", "hotreload": "hot-reload", "reload": "hot-reload",
-                  "local-first": "local-first", "localfirst": "local-first", "localhost-first": "local-first"}
-PROJECT_FIELD_DEFAULTS = {"auto-push": "off", "hot-reload": "on", "local-first": "on"}
+                  "local-first": "local-first", "localfirst": "local-first", "localhost-first": "local-first",
+                  "plan-execute": "plan-execute", "planexec": "plan-execute", "plan-exec": "plan-execute", "auto-exec": "plan-execute"}
+PROJECT_FIELD_DEFAULTS = {"auto-push": "off", "hot-reload": "on", "local-first": "on", "plan-execute": "on"}
 
 
 def cmd_modes(args):
@@ -2364,8 +2383,9 @@ def cmd_modes(args):
       afc-rules mode [--project|--global] auto-push <on|off|inherit|delete>  per-project (or global) auto-push after commit
       afc-rules mode [--project|--global] hot-reload <on|off|inherit|delete> per-project (or global) localhost hot-reload
       afc-rules mode [--project|--global] local-first <on|off|inherit|delete> per-project (or global): localhost first, commit/push after your OK
-      afc-rules mode off [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|local-first] [--pane [ID]|--project|--global|--all]
-      afc-rules mode delete [doctrine|model|auto-push|hot-reload|local-first] [--pane [ID]|--project|--global|--all]
+      afc-rules mode [--project|--global] plan-execute <on|off|inherit|delete> per-project (or global): plan/analyze then auto-execute without approval stalls
+      afc-rules mode off [doctrine|model|ste|do178c|hygiene|summary|sitrep|auto-commit|auto-push|hot-reload|local-first|plan-execute] [--pane [ID]|--project|--global|--all]
+      afc-rules mode delete [doctrine|model|auto-push|hot-reload|local-first|plan-execute] [--pane [ID]|--project|--global|--all]
     """
     cwd = os.getcwd()
     scope = None
@@ -2406,6 +2426,7 @@ def cmd_modes(args):
         print(f"Auto-push:      {'on' if eff['auto-push'] else 'off'}  (project={(pm or {}).get('auto-push', 'inherit')}, global={setting('auto-push', 'off')})")
         print(f"Hot-reload:     {'on' if eff['hot-reload'] else 'off'}  (project={(pm or {}).get('hot-reload', 'inherit')}, global={setting('hot-reload', 'on')})")
         print(f"Local-first:    {'on' if eff['local-first'] else 'off'}  (project={(pm or {}).get('local-first', 'inherit')}, global={setting('local-first', 'on')})")
+        print(f"Plan-execute:   {'on' if eff['plan-execute'] else 'off'}  (project={(pm or {}).get('plan-execute', 'inherit')}, global={setting('plan-execute', 'on')})")
         if _git_repo_root(pkey):
             git_st = f"ok ({pkey})"
         elif _is_project_dir_candidate(pkey):
@@ -2501,7 +2522,7 @@ def cmd_modes(args):
         elif target in ("all", "modes", "both"):
             fields = ("doctrine", "mental-model")
         else:
-            print(f"unknown target: {target} (valid: doctrine, model, ste, do178c, hygiene, summary, sitrep, auto-commit, auto-push, hot-reload, local-first, all)", file=sys.stderr); return 2
+            print(f"unknown target: {target} (valid: doctrine, model, ste, do178c, hygiene, summary, sitrep, auto-commit, auto-push, hot-reload, local-first, plan-execute, all)", file=sys.stderr); return 2
 
         val = "inherit" if is_del else "off"
         if scope == "pane":
@@ -2526,7 +2547,8 @@ def cmd_modes(args):
                 save_project_mode(pkey, "auto-push", val)
                 save_project_mode(pkey, "hot-reload", val)
                 save_project_mode(pkey, "local-first", val)
-                for skey in ("style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "local-first"):
+                save_project_mode(pkey, "plan-execute", val)
+                for skey in ("style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "local-first", "plan-execute"):
                     save_setting(skey, "off")
             scope_lbl = "all"
         else:

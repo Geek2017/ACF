@@ -88,6 +88,7 @@ CONFIG_SCHEMA = [
     ("auto-push", "Fallback auto-push after commit when project inherits", ["off", "on"], "off"),
     ("hot-reload", "Fallback localhost dev hot-reload when project inherits", ["on", "off"], "on"),
     ("local-first", "Fallback: show changes on localhost, commit/push after your OK", ["on", "off"], "on"),
+    ("plan-execute", "Fallback: plan/analyze then auto-execute without approval stalls", ["on", "off"], "on"),
     ("doctrine", "Fallback when pane & project inherit", DOCTRINE_CHOICES, "off"),
     ("mental-model", "Fallback when pane & project inherit", MODEL_CHOICES, "off"),
     ("view", "Chat UI mode", ["classic", "compact", "unified"], "classic"),
@@ -2559,12 +2560,13 @@ class MenuApp:
             "auto-push": pick("", self.proj_modes.get("auto-push"), self.settings.get("auto-push", "off")),
             "hot-reload": pick("", self.proj_modes.get("hot-reload"), self.settings.get("hot-reload", "on")),
             "local-first": pick("", self.proj_modes.get("local-first"), self.settings.get("local-first", "on")),
+            "plan-execute": pick("", self.proj_modes.get("plan-execute"), self.settings.get("plan-execute", "on")),
         }
 
     def _config_items(self):
         pane_tag = self.ctx.get("pane") or "pane"
-        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "local-first", "doctrine", "mental-model"}
-        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model", "auto-push": "global-auto-push", "hot-reload": "global-hot-reload", "local-first": "global-local-first"}
+        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "local-first", "plan-execute", "doctrine", "mental-model"}
+        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model", "auto-push": "global-auto-push", "hot-reload": "global-hot-reload", "local-first": "global-local-first", "plan-execute": "global-plan-exec"}
         items = [
             {"scope": "pane", "section": "pane", "key": "pane-doctrine", "label": "Doctrine", "field": "doctrine",
              "desc": f"MDMP / F3EAD / OODA (pane {pane_tag} only)",
@@ -2586,6 +2588,9 @@ class MenuApp:
              "choices": ["inherit", "on", "off"], "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-local-first", "label": "Local-First", "field": "local-first",
              "desc": "Show changes on localhost; commit/push only after your OK (off disables)",
+             "choices": ["inherit", "on", "off"], "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-plan-execute", "label": "Plan-Execute", "field": "plan-execute",
+             "desc": "Analyze & plan internally, then auto-execute without approval stalls",
              "choices": ["inherit", "on", "off"], "default": "inherit"},
             {"scope": "action", "section": "project", "key": "clear-modes", "label": "clear-modes", "field": "clear-modes",
              "desc": "Remove pane & project Doctrine/Model overrides (reset to inherit)",
@@ -4255,7 +4260,7 @@ class MenuApp:
                 f"  Active ({self.proj_name}): "
                 f"D={eff['doctrine']} · M={eff['mental-model']} · "
                 f"STE={eff['style-ste']} · DO-178C={eff['code-do178c']} · "
-                f"Commit={eff['auto-commit']} · Push={eff['auto-push']} · HR={eff['hot-reload']} · LF={eff['local-first']} · "
+                f"Commit={eff['auto-commit']} · Push={eff['auto-push']} · HR={eff['hot-reload']} · LF={eff['local-first']} · PE={eff['plan-execute']} · "
                 f"Hyg={eff['search-hygiene']} · Mem={eff['memory-summary']} · Sit={eff['sitrep']}"
             )
         elif w >= 72:

@@ -680,6 +680,22 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             check("Config tab has Local-First (global on, project inherit), x turns it off for the project, Del inherits again",
                   lf_def and lf_off and lf_inh)
 
+            # Plan-Execute: global default on, project override inherit; x disables for project, Del inherits, clear-modes preserves it
+            ppe_idx = ckeys.index("proj-plan-execute")
+            gpe_idx = ckeys.index("plan-execute")
+            pe_def = citems[gpe_idx]["default"] == "on" and citems[ppe_idx]["default"] == "inherit"
+            cfg_app.sel[mod.TAB_CONFIG] = ppe_idx
+            cfg_app.handle_key("x")
+            pe_off = cfg_app.proj_modes.get("plan-execute") == "off" and cfg_app._effective_modes().get("plan-execute") == "off"
+            cfg_app.sel[mod.TAB_CONFIG] = ckeys.index("clear-modes")
+            cfg_app.handle_key("\r")
+            pe_kept = cfg_app.proj_modes.get("plan-execute") == "off"
+            cfg_app.sel[mod.TAB_CONFIG] = ppe_idx
+            cfg_app.handle_key("\x1b[3~")
+            pe_inh = "plan-execute" not in cfg_app.proj_modes and cfg_app._effective_modes().get("plan-execute") == "on"
+            check("Config tab has Plan-Execute (global on, project inherit), x disables, Del inherits, clear-modes preserves it",
+                  pe_def and pe_off and pe_kept and pe_inh)
+
             # Core defaults: style-ste (CLS) and code-do178c (SAS) default ON; search-hygiene, memory-summary & sitrep default OFF
             ste_idx = ckeys.index("style-ste")
             do_idx = ckeys.index("code-do178c")
@@ -714,7 +730,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
                   off_ok and del_ok)
 
             cfg_app.sel[mod.TAB_CONFIG] = 0
-            with mock.patch.object(mod, "get_term_size", return_value=(84, 40)):
+            with mock.patch.object(mod, "get_term_size", return_value=(84, 44)):
                 buf = io.StringIO()
                 with mock.patch.object(sys, "stdout", buf):
                     cfg_app.render()

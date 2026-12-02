@@ -28,7 +28,7 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
 nodec() { [[ "$1" != *'"decision"'* ]]; }
-setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\n' "$1" > "$AGENTS_SETTINGS"; }
+setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\nplan-execute off\n' "$1" > "$AGENTS_SETTINGS"; }
 rules() { python3 -I "$RULES" "$@"; }
 hook() { local tool=$1 ev=$2 json=$3; printf '%s' "$json" | python3 -I "$RULES" hook "$tool" "$ev" 2>"$T/err"; }
 
@@ -108,7 +108,7 @@ out=$(hook claude stop "{\"session_id\":\"c2\",\"transcript_path\":\"$CL2\",\"cw
 nodec "$out" && ok "Claude: check-fixes.py --path before the edit: let through" || bad "blocked although checked" "$out"
 msg=$(j '["systemMessage"]' "$out")
 [[ "$msg" == "ACF rules △ · 1 file changed · index loaded by CLAUDE.md · fix check done for src/app.js · note: work not yet in _ai/UPDATES.md" ]] && ok "the recap under the reply: the verdict, what changed, index, fix check, notes" || bad "recap wording" "$msg"
-printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\n' > "$AGENTS_SETTINGS"
+printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\nplan-execute off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"c2b\",\"transcript_path\":\"$CL2\",\"cwd\":\"$P\",\"stop_hook_active\":false}")
 [[ -z "$out" ]] && ok "rules-recap off: no recap line" || bad "recap shown although off" "$out"
 setmode enforce
@@ -246,8 +246,8 @@ out=$(rules memory "$P" 2>&1)
 echo "modes (Doctrine, Mental Model, STE-Lite, DO-178C-Lite, Search Hygiene, Memory Summary, SITREP)"
 rm -f "$AGENTS_SETTINGS"
 out=$(rules mode --cwd "$N" 2>&1)
-[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* && "$out" == *"Hot-reload:"*"on"* && "$out" == *"Local-first:"*"on"* ]] \
-  && ok "afc-rules mode defaults CLS, SAS, Auto-commit, Hot-reload & Local-first ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
+[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* && "$out" == *"Hot-reload:"*"on"* && "$out" == *"Local-first:"*"on"* && "$out" == *"Plan-execute:"*"on"* ]] \
+  && ok "afc-rules mode defaults CLS, SAS, Auto-commit, Hot-reload, Local-first & Plan-execute ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
 
 rules mode --global doctrine mdmp >/dev/null
 rules mode --global model rca >/dev/null
@@ -825,6 +825,36 @@ rules mode --pane local-first off >/dev/null 2>&1; rc=$?
 rules mode --cwd "$OG" --project local-first maybe >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "local-first rejects a value other than on/off/inherit/delete" || bad "local-first bad value" "rc=$rc"
 git -C "$OG" checkout -q -- work.py
+
+# 10n. Plan-Execute: default ON (analyze -> concise plan -> auto-execute without approval stalls), per-project toggle & isolation
+out=$(hook claude prompt "{\"session_id\":\"pe1\",\"cwd\":\"$OG\",\"prompt\":\"refactor module\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Plan-Execute [on]"* && "$ctx" == *"Auto-Execute"* && "$ctx" == *"mid-way plan approval"* ]] \
+  && ok "plan-execute defaults ON and injects internal plan->auto-execute directive" || bad "plan-execute default" "$ctx"
+
+rules mode --cwd "$OG" --project plan-execute off >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"pe2\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+out_other=$(hook claude prompt "{\"session_id\":\"pe3\",\"cwd\":\"$NEWP\",\"prompt\":\"edit\"}")
+ctx_other=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_other")
+[[ "$ctx" != *"Plan-Execute"* && "$ctx_other" == *"Plan-Execute [on]"* ]] \
+  && ok "per-project plan-execute off disables that project only while others stay on" || bad "plan-execute isolation" "$ctx | $ctx_other"
+
+rules mode --global plan-execute off >/dev/null
+rules mode --cwd "$OG" --project plan-execute on >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"pe4\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Plan-Execute [on]"* ]] \
+  && ok "per-project plan-execute on overrides global off" || bad "plan-execute proj on" "$ctx"
+
+rules mode --cwd "$OG" --project delete plan-execute >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"pe5\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"Plan-Execute"* ]] \
+  && ok "delete plan-execute restores inheritance from global off" || bad "plan-execute delete" "$ctx"
+
+rules mode --pane plan-execute off >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "plan-execute rejects --pane scope with exit code 2" || bad "plan-execute pane scope" "rc=$rc"
 
 echo
 echo "$pass passed, $fail failed"
