@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# test-autohandoff.sh: unit and CLI tests for lib/afc/autohandoff.py and bin/afc-handoff, the guard
+# that moves an agent's session on before its plan credits run out.
+# Touches no live pane: a temp XDG_RUNTIME_DIR and settings file, and stubs for tmux, agents --who,
+# claude-usage, agents --switch, collab.handoff, typing and notifications. One read-only dry run of
+# the real fleet at the end, when one is running.
+#
+#   bash _tools/test-autohandoff.sh
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+[[ $# -eq 0 ]] || { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+T="$(mktemp -d /tmp/acf-test-handoff.XXXXXX)"
+trap 'rm -rf "$T"' EXIT
+pass=0; fail=0
+ok()  { echo "  ok:   $1"; pass=$((pass + 1)); }
+bad() { echo "  FAIL: $1${2:+ ($2)}"; fail=$((fail + 1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1" "${3:-}"; fi; }
+
+echo "1. Syntax and CLI arguments"
+syn=$(python3 -I -m py_compile "$HERE/lib/afc/autohandoff.py" "$HERE/bin/afc-handoff" 2>&1); rc=$?
+check "py_compile passes" '[[ $rc -eq 0 ]]' "$syn"
+out=$(python3 -I "$HERE/bin/afc-handoff" --help 2>&1); rc=$?
+check "--help exits 0 and names both commands" '[[ $rc -eq 0 && "$out" == *"afc-handoff tick"* && "$out" == *"afc-handoff pane"* ]]' "rc=$rc"
+python3 -I "$HERE/bin/afc-handoff" >/dev/null 2>&1; rc=$?
+check "no argument: exit 2" '[[ $rc -eq 2 ]]' "rc=$rc"
+for a in "tick --bogus" "bogus" "pane" "pane 12" "pane %x" "pane %1 %2"; do
+  # shellcheck disable=SC2086
+  python3 -I "$HERE/bin/afc-handoff" $a >/dev/null 2>&1; rc=$?
+  check "rejects '$a' with exit 2" '[[ $rc -eq 2 ]]' "rc=$rc"
+done
+out=$(AFC_AUTO_HANDOFF=off python3 -I "$HERE/bin/afc-handoff" tick --dry-run 2>&1); rc=$?
+check "setting off: tick does nothing, exit 0" '[[ $rc -eq 0 && "$out" == *"off"* ]]' "rc=$rc $out"
+
+echo "2. Figures, setting, decisions and actions (stubbed fleet)"
+mkdir -p "$T/run" "$T/proj"
+printf 'nick ~/.claude\nothers ~/.claude-others\n# old ~/.x\ncompany ~/.claude-company\n' > "$T/accounts"
+printf 'notify-wait on\n' > "$T/settings"
+py=$(XDG_RUNTIME_DIR="$T/run" AGENTS_SOCK=test-handoff AGENTS_SETTINGS="$T/settings" AGENTS_ACCOUNTS="$T/accounts" \
+     PROJ="$T/proj" python3 -I -B - "$HERE/lib/afc" 2>&1 <<'PY'
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import autohandoff as ah, collab
+
+R = "─" * 30
+IDLE = f"● Done.\n{R}\n❯ \n{R}\n  ⏵⏵ bypass permissions on\n"
+HIT = f"● Working on it\nYou've hit your limit · resets 5pm\n{R}\n❯ \n{R}\n  ⏵⏵ bypass permissions on\n"
+DRAFT = f"● Done.\n{R}\n❯ half a prompt\n{R}\n"
+MODAL = "● Edit\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+FLOW = IDLE + "◯ qa-emu-work  ▰▰▰▰▱▱  2h22m · ↓ 1.6m\n"
+PROJ = os.environ["PROJ"]
+results = []
+def t(name, cond, info=""):
+    results.append((name, bool(cond), info))
+
+# ---- figures and setting
+t("parse S/W, scoped cap left out", ah.parse_top("S12% W30%! O5%") == 30)
+t("parse week only (Codex style)", ah.parse_top("W1%") == 1)
+t("parse an error line -> None", ah.parse_top("nick: HTTP 429") is None and ah.parse_top("") is None)
+t("parse a session figure", ah.parse_top("S96% W10%") == 96)
+os.environ.pop("AFC_AUTO_HANDOFF", None)
+t("setting missing -> default 95", ah.threshold() == 95)
+for raw, want in (("off", 0), ("0", 0), ("90", 90), ("40", 50), ("100", 99), ("abc", 95)):
+    os.environ["AFC_AUTO_HANDOFF"] = raw
+    t(f"setting {raw!r} -> {want}", ah.threshold() == want, ah.threshold())
+os.environ.pop("AFC_AUTO_HANDOFF")
+with open(os.environ["AGENTS_SETTINGS"], "a") as f:
+    f.write("auto-handoff 90   # from the file\n")
+t("setting read from the settings file", ah.threshold() == 90)
+t("accounts file: names in order, comments out", ah.claude_accounts() == ["nick", "others", "company"])
+
+panes_dir = os.path.join(os.environ["XDG_RUNTIME_DIR"], "afc-panes")
+os.makedirs(panes_dir, exist_ok=True)
+def status(num, figs, age=0):
+    path = os.path.join(panes_dir, str(num))
+    with open(path, "w") as f:
+        f.write(f"Opus 5.5|high|{figs}|81k 8%\n")
+    then = time.time() - age
+    os.utime(path, (then, then))
+now = time.time()
+status(1, "S96% W40%")
+t("status line: fresh figure read", ah.status_top("%1", now) == 96)
+status(2, "S96% W40%", age=ah.FRESH_SEC + 60)
+t("status line: stale figure ignored", ah.status_top("%2", now) is None)
+t("status line: missing file -> None", ah.status_top("%77", now) is None)
+with open(os.path.join(panes_dir, "3"), "w") as f:
+    f.write("garbage\n")
+t("status line: malformed -> None", ah.status_top("%3", now) is None)
+t("room: best below limit - margin", ah.best_room({"nick": 22, "company": 50}, 95) == "nick")
+t("room: 85 is not below 95 - 10 (boundary)", ah.best_room({"nick": 85}, 95) == "")
+t("room: 84 is", ah.best_room({"nick": 84}, 95) == "nick")
+
+# ---- stubs
+TOOLS, SCREENS, WHO, API, BG = {}, {}, {}, {}, {}
+calls = {"switch": [], "notify": [], "handoff": [], "typed": []}
+collab.agent_tool = lambda pid: TOOLS.get(pid, "agent")
+collab.asleep_spec = lambda pid: None
+ah.capture = lambda pane: SCREENS.get(pane, "")
+ah.who = lambda pid: WHO.get(pid, ("", ""))
+ah.api_top = lambda acct: API.get(acct)
+ah.bg_shell = lambda pid: BG.get(pid, False)
+ah.notify = lambda msg: calls["notify"].append(msg)
+SWITCH_OK = [True]
+def fake_switch(acct, p):
+    calls["switch"].append((acct, p["pane"], p["pid"]))
+    return (True, "") if SWITCH_OK[0] else (False, "pane not restarted")
+ah.run_switch = fake_switch
+def fake_handoff(caller, src, dst, note="", deliver=True, one_shot=False):
+    calls["handoff"].append((caller, src, dst, one_shot))
+    return {"brief_path": "/tmp/brief.md", "transferred": 0}
+collab.handoff = fake_handoff
+collab._type_into = lambda pane, payload, **kw: calls["typed"].append((pane["pane"], payload))
+
+def pane(num, agent, pid, **kw):
+    p = {"pane": f"%{num}", "agent": agent, "window": "@1", "project": "proj", "pid": str(pid), "path": PROJ,
+         "busy": "0", "bgshell": "", "in_mode": "0", "alt": "0", "state": "done", "c_chat": "", "c_member": ""}
+    p.update(kw)
+    return p
+def reset():
+    for k in calls: calls[k].clear()
+    for f in os.listdir(panes_dir):
+        if f.startswith("handoff-"):
+            os.remove(os.path.join(panes_dir, f))
+def claude(num, agent, pid, acct, figs, screen=IDLE, **kw):
+    TOOLS[str(pid)] = "Claude"; WHO[str(pid)] = ("claude", acct); SCREENS[f"%{num}"] = screen
+    if figs: status(num, figs)
+    return pane(num, agent, pid, **kw)
+
+THR = 95
+A = claude(11, "lynx", 1001, "others", "S96% W40%")
+N = claude(12, "duck", 1002, "nick", "S3% W22%")
+API.update({"others": 96, "company": None})
+P = [A, N]
+
+# ---- normal: close to the limit -> switch to the account with the most room
+reset()
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("96% used, nick at 22%: switch to nick", act == "switch" and calls["switch"] == [("nick", "%11", "1001")], (act, why, calls))
+t("switch: user told, same chat", calls["notify"] and "same chat" in calls["notify"][0], calls["notify"])
+st = ah._load("%11")
+t("switch recorded, no continue after a pre-emptive move", st.get("action") == "switch" and not st.get("cont_until"), st)
+act, _ = ah.evaluate(A, P, time.time(), THR)
+t("second look within the cooldown: no second move", act == "cooldown" and len(calls["switch"]) == 1, act)
+
+# ---- boundaries of the limit
+reset(); status(11, "S94% W40%"); API["others"] = 94
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("94% (one below the limit): nothing", act == "none" and not calls["switch"], (act, why))
+reset(); status(11, "S95% W40%"); API["others"] = 50
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("95% (at the limit, status line higher than claude-usage): switch", act == "switch", (act, why))
+reset(); status(11, "S10% W40%"); API["others"] = 97
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("status line low: the 30-s round trusts it (claude-usage not asked)", act == "none", (act, why))
+
+# ---- not idle: never restarted
+status(11, "S96% W40%"); API["others"] = 96
+for label, kw, screen in (("busy turn", {"busy": "1"}, IDLE), ("background shell mark", {"bgshell": "5"}, IDLE),
+                          ("asking you", {"state": "wait"}, IDLE), ("copy mode", {"in_mode": "1"}, IDLE),
+                          ("council pane", {"c_member": "x"}, IDLE), ("unsent draft", {}, DRAFT),
+                          ("dialog open", {}, MODAL), ("background workflow", {}, FLOW)):
+    reset(); SCREENS["%11"] = screen
+    act, why = ah.evaluate(dict(A, **kw), P, time.time(), THR)
+    t(f"not idle ({label}): skip, no move", act == "skip" and not calls["switch"], (act, why))
+SCREENS["%11"] = IDLE
+reset(); BG["1001"] = True
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("live background shell under Claude: skip", act == "skip" and not calls["switch"], (act, why))
+BG.clear()
+
+# ---- no room: alert once per account, never wake a peer before a cut-off
+reset(); status(12, "S3% W88%")
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("no account with room: alert, no move, no peer", act == "alert" and not calls["switch"] and not calls["handoff"], (act, why))
+B = claude(13, "mole", 1003, "others", "S96% W40%")
+act, why = ah.evaluate(B, P + [B], time.time(), THR)
+t("second pane on the same account: no second alert", act == "cooldown" and len(calls["notify"]) == 1, (act, why))
+status(12, "S3% W22%")
+
+# ---- failed switch
+reset(); SWITCH_OK[0] = False
+act, why = ah.evaluate(A, P, time.time(), THR)
+t("switch that leaves the pane as it was: failed, told", act == "failed" and "failed" in calls["notify"][0], (act, calls["notify"]))
+SWITCH_OK[0] = True
+
+# ---- cut off: switch, then continue once the chat is back
+reset(); SCREENS["%11"] = HIT
+act, why = ah.evaluate(dict(A, busy="1"), P, time.time(), THR)
+t("cut off (busy mark stale): switch", act == "switch", (act, why))
+st = ah._load("%11")
+t("cut off: continue is pending", st.get("cont_until", 0) > time.time(), st)
+A2 = dict(A, pid="2001"); TOOLS["2001"] = "Claude"; WHO["2001"] = ("claude", "nick"); SCREENS["%11"] = HIT
+act, why = ah.evaluate(A2, P, time.time(), THR, dry_run=True)
+t("dry run: would continue, types nothing", act == "would-continue" and not calls["typed"], (act, why))
+act, why = ah.evaluate(A2, P, time.time(), THR)
+t("chat back on nick: continue typed once", act == "continue" and calls["typed"] == [("%11", "continue")], (act, calls["typed"]))
+act, _ = ah.evaluate(A2, P, time.time(), THR)
+t("after continue: cooldown, nothing typed again", act == "cooldown" and len(calls["typed"]) == 1, act)
+reset()
+ah._save("%11", {"at": time.time(), "action": "switch", "to": "nick", "cont_until": time.time() - 1})
+act, why = ah.evaluate(A2, P, time.time(), THR)
+t("chat not back in time: told, nothing typed", act == "alert" and not calls["typed"] and calls["notify"], (act, why))
+reset()
+ah._save("%11", {"at": time.time(), "action": "switch", "to": "nick", "cont_until": time.time() + 60})
+act, why = ah.evaluate(dict(A2, busy="1"), P, time.time(), THR)
+t("chat back but busy: continue waits", act == "wait" and not calls["typed"], (act, why))
+
+# ---- cut off, no account with room: idle peer of the project takes over
+reset(); status(12, "S3% W88%"); SCREENS["%11"] = HIT
+Q = pane(14, "otter", 1004); TOOLS["1004"] = "Antigravity"; SCREENS["%14"] = IDLE
+act, why = ah.evaluate(A, [A, N, Q], time.time(), THR)
+t("cut off, no room: idle Antigravity peer takes over", act == "peer" and calls["handoff"] == [("%11", "@lynx", "@otter", True)], (act, why, calls["handoff"]))
+reset()
+act, why = ah.evaluate(A, [A, dict(N, busy="1"), Q, B], time.time(), THR, dry_run=True)
+t("same-account and busy peers are never picked", act == "would-peer" and "@otter" in why, (act, why))
+reset(); SCREENS["%14"] = DRAFT
+act, why = ah.evaluate(A, [A, Q, B], time.time(), THR)
+t("only peer has a draft: alert, no handoff", act == "alert" and not calls["handoff"], (act, why))
+reset(); SCREENS["%14"] = IDLE
+Qx = dict(Q, project="other")
+act, why = ah.evaluate(A, [A, Qx], time.time(), THR)
+t("a peer of another project is never picked", act == "alert" and not calls["handoff"], (act, why))
+
+# ---- other tools: act on a cut-off only
+reset()
+G = pane(15, "wren", 1005); TOOLS["1005"] = "Antigravity"; SCREENS["%15"] = IDLE
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("Antigravity not cut off: nothing", act == "none", (act, why))
+SCREENS["%15"] = HIT
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("Antigravity cut off: peer takes over", act == "peer" and calls["handoff"][0][2] == "@otter", (act, why))
+reset()
+act, why = ah.evaluate(pane(16, "", 1006), [], time.time(), THR)
+t("plain terminal: nothing", act == "none", (act, why))
+status(11, "S96% W40%"); status(12, "S3% W22%")
+
+# ---- dry run changes nothing; run() bounded to MAX_ACTIONS
+reset(); SCREENS["%11"] = IDLE
+act, why = ah.evaluate(A, P, time.time(), THR, dry_run=True)
+t("dry run: would switch, no call, no state", act == "would-switch" and not calls["switch"] and not ah._load("%11"), (act, why))
+many = [claude(20 + i, f"a{i}", 3000 + i, "others", "S97% W40%") for i in range(5)] + [N]
+ah.list_panes = lambda: many
+ah.threshold = lambda: 95
+reset()
+res = ah.run()
+moved = [r for r in res if r[1] == "switch"]
+t("one run moves at most MAX_ACTIONS panes", len(moved) == ah.MAX_ACTIONS and len(calls["switch"]) == ah.MAX_ACTIONS, [r[1] for r in res])
+res = ah.run(only="%24")
+t("pane mode looks at that pane only", [r[0]["pane"] for r in res] == ["%24"] and res[0][1] == "switch", res)
+
+for name, good, info in results:
+    print(("PASS " if good else "FAIL ") + name + ("" if good else f"   {info}"))
+PY
+)
+while IFS= read -r line; do
+  case "$line" in
+    "PASS "*) ok "${line#PASS }" ;;
+    "FAIL "*) bad "${line#FAIL }" ;;
+    *) [[ -n "$line" ]] && bad "python: $line" ;;
+  esac
+done <<< "$py"
+
+echo "3. Fleet wiring"
+check "agents runs it after each finished turn" 'grep -q "afc-handoff pane" "$HERE/bin/agents"'
+check "agents watcher runs it every 30 s" 'grep -q "afc-handoff\" tick" "$HERE/bin/agents"'
+check "settings file documents auto-handoff" 'grep -q "^#auto-handoff 95" "$HERE/config/agents/settings"'
+
+echo "4. This machine (read-only dry run)"
+if tmux -L "${AGENTS_SOCK:-agents}" has-session 2>/dev/null; then
+  out=$(python3 -I "$HERE/bin/afc-handoff" tick --dry-run 2>&1); rc=$?
+  check "dry run over the live fleet exits 0" '[[ $rc -eq 0 ]]' "rc=$rc $out"
+  check "dry run moves nothing" '[[ "$out" != *" switch "* && "$out" != *" peer "* ]]' "$out"
+else
+  echo "  skip  no fleet running"
+fi
+
+echo
+echo "afc-handoff: $pass passed, $fail failed"
+(( fail == 0 ))

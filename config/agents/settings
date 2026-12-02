@@ -10,6 +10,10 @@
 #token-guard 250k     # nudge runaway agents/workflows & alert you when output tokens hit this cap (150k, 250k,
                       # 500k) or a meterless turn runs >30m non-stop (afc-budget); off = disabled
 #limit-warn 90         # warn once the pane's account has used this share (percent) of a plan limit
+#auto-handoff 95      # an idle agent whose account has used this share of a plan limit, or that a limit
+                      # cut off, moves on: Claude restarts on the account with the most room in the same
+                      # chat; cut off with no account left, an idle agent of its project takes the work
+                      # over (afc-handoff); off = never
 #start-gap 2           # seconds between one agent's start and the next after a restart
 #start-agent claude   # what a new project tab starts: claude, or ask = a list to pick from (Claude,
                       # Gemini, Codex, Antigravity, Copilot, OpenCode, a terminal); a tab the saved layout brings back keeps its agent

@@ -102,9 +102,11 @@ else
     [[ -z "$f" ]] && continue
     case "$f" in
       bin/afc-budget|lib/afc/budget.py|_tools/test-budget.sh)
-        add_suite test-budget.sh ;;
+        add_suite test-budget.sh
+        add_suite test-autohandoff.sh ;;
       bin/afc-collab|lib/afc/collab.py|_tools/test-collab.sh)
-        add_suite test-collab.sh ;;
+        add_suite test-collab.sh
+        add_suite test-autohandoff.sh ;;
       bin/afc-logs|lib/afc/pb.py|_tools/test-logs.sh)
         add_suite test-logs.sh ;;
       bin/afc-menu|_tools/wt-profile.jq|_tools/test-menu.sh)
@@ -133,6 +135,8 @@ else
         add_suite test-tab-drag.sh ;;
       bin/afc-memlog|config/systemd/user/afc-memlog.service|_tools/test-memlog.sh)
         add_suite test-memlog.sh ;;
+      bin/afc-handoff|lib/afc/autohandoff.py|_tools/test-autohandoff.sh)
+        add_suite test-autohandoff.sh ;;
       bin/autonice|_tools/test-idle.sh|_tools/test-single.sh|_tools/test-turn.sh)
         add_suite test-idle.sh
         add_suite test-single.sh
@@ -145,6 +149,7 @@ else
         add_suite test-budget.sh
         add_suite test-collab.sh
         add_suite test-rules.sh
+        add_suite test-autohandoff.sh
         add_suite test-menu.sh ;;
       tmux/tmux.conf)
         add_suite test-collab.sh
@@ -153,6 +158,7 @@ else
         add_suite test-fleet.sh ;;
       bin/agents|config/agents/settings)
         add_suite test-budget.sh
+        add_suite test-autohandoff.sh
         add_suite test-menu.sh
         add_suite test-fleet.sh ;;
       _tools/test-fleet.sh)

@@ -237,6 +237,9 @@ BYPASS=--allow-dangerously-skip-permissions
 #   auto-sleep <hours>|off   a Claude split at rest this long goes to sleep: memory freed, chat
 #                            kept, Enter wakes it (agents --sleep); off or 0 = never              (4)
 #   limit-warn <percent>     warn once the pane's account has used this much of a plan limit  (90)
+#   auto-handoff <percent>|off  an idle agent whose account used this much of a plan limit, or
+#                            that a limit cut off, moves on: Claude to the account with the most
+#                            room, same chat; else an idle agent of its project (afc-handoff)  (95)
 #   start-gap <seconds>      pause between one agent's start and the next after a restart     (2)
 #   log-md on|off            chat log: also one readable .md file per thread (read by afc-logs) (off)
 #   mem-wall <percent>       no new agent once the fleet's real memory is this share of its
@@ -2051,6 +2054,12 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         win=""; since=0; was=idle
         read -r win since was < <(tmux display -p -t "$TMUX_PANE" '#{window_id} #{?#{@since},#{@since},0} #{?#{@state},#{@state},idle}') || true
         tmux set -p -t "$TMUX_PANE" @state "$2"
+        # A turn ended: if this pane's account is close to a plan limit, afc-handoff moves the chat to the
+        # account with the most room before the next turn (auto-handoff). 3 s on, for the status line's
+        # figures of this turn; a job of the fleet's own, so this hook returns at once.
+        if [[ "$2" == done && -x "$HOME/.local/bin/afc-handoff" ]]; then
+          tmux run-shell -b "sleep 3; $HOME/.local/bin/afc-handoff pane $TMUX_PANE >/dev/null 2>&1" 2>/dev/null || true
+        fi
         # Is anybody looking? shown: a window of the fleet has this tab in front. watched: and that
         # window is the one in focus on the desktop (tmux knows: focus-events on).
         shown=0; watched=0
@@ -2978,7 +2987,10 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     #                     hours goes to sleep (afc-sleep tick), which frees its memory and keeps its chat
     #   token-guard       every 30 seconds unless token-guard is off: nudges panes whose workflow or turn
     #                     exceeds the token-guard output cap (default 250k) or 30m meterless runtime
-    set +e; slp_at=0; bdg_at=0
+    #   auto-handoff      every 30 seconds unless auto-handoff is off: an idle pane close to a plan limit,
+    #                     or cut off by one, moves on (afc-handoff tick); in the background, so a move of
+    #                     some seconds never holds up this loop; afc-handoff's own lock keeps it one at a time
+    set +e; slp_at=0; bdg_at=0; hof_at=0
     mkdir -p "${LAYOUT%/*}"
     exec 9> "$LAYOUT.lock"; flock -n 9 || exit 0
     act=4; (( LAYOUT_EVERY < act )) && act=$LAYOUT_EVERY
@@ -3011,6 +3023,12 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       if (( EPOCHSECONDS - bdg_at >= 30 )) && [[ "$(setting token-guard 250k)" != off && -x "$HOME/.local/bin/afc-budget" ]]; then
         bdg_at=$EPOCHSECONDS
         AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-budget" tick >/dev/null 2>&1 || true
+      fi
+      if (( EPOCHSECONDS - hof_at >= 30 )) && [[ -x "$HOME/.local/bin/afc-handoff" ]]; then
+        hof_at=$EPOCHSECONDS; hof=$(setting auto-handoff 95)
+        if [[ "$hof" != off && "$hof" != 0 ]]; then
+          AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-handoff" tick >/dev/null 2>&1 9>&- &
+        fi
       fi
       if (( ${#TRK[@]} )); then
         activity "$LAYOUT.tick$((n % 2))" "$LAYOUT.tick$(((n + 1) % 2))"
