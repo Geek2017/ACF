@@ -40,3 +40,5 @@
 #search-hygiene off   # Search hygiene: built-in Grep + capped rg + Rule-of-3 helper promotion (on | off)
 #memory-summary off   # Hybrid memory: auto-inject compact <=50-line logs/acf/SUMMARY.md on turn 1 across providers (on | off)
 #sitrep off           # Reply footer: You: echo + SITREP · D:<doctrine> · M:<model> · <phase> · Done/Open/Next (on | off)
+#auto-commit on       # Git Ops: mandatory local git commit after verified task edits, enforced at turn end (on | off)
+#auto-push off        # Git Ops: fallback auto-push after commit when project inherits (off | on; override per-project in project-modes.json)

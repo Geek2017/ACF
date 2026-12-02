@@ -84,6 +84,8 @@ CONFIG_SCHEMA = [
     ("search-hygiene", "Search hygiene (Grep + capped rg + Rule of 3)", ["off", "on"], "off"),
     ("memory-summary", "Hybrid memory (turn-1 <=50-line SUMMARY.md)", ["off", "on"], "off"),
     ("sitrep", "Reply footer (You: + SITREP · D/M · phase · Done/Open/Next)", ["off", "on"], "off"),
+    ("auto-commit", "Mandatory local git commit after verified task edits", ["on", "off"], "on"),
+    ("auto-push", "Fallback auto-push after commit when project inherits", ["off", "on"], "off"),
     ("doctrine", "Fallback when pane & project inherit", DOCTRINE_CHOICES, "off"),
     ("mental-model", "Fallback when pane & project inherit", MODEL_CHOICES, "off"),
     ("view", "Chat UI mode", ["classic", "compact", "unified"], "classic"),
@@ -2551,12 +2553,14 @@ class MenuApp:
             "search-hygiene": self.settings.get("search-hygiene", "off"),
             "memory-summary": self.settings.get("memory-summary", "off"),
             "sitrep": self.settings.get("sitrep", "off"),
+            "auto-commit": self.settings.get("auto-commit", "on"),
+            "auto-push": pick("", self.proj_modes.get("auto-push"), self.settings.get("auto-push", "off")),
         }
 
     def _config_items(self):
         pane_tag = self.ctx.get("pane") or "pane"
-        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "doctrine", "mental-model"}
-        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model"}
+        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "doctrine", "mental-model"}
+        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model", "auto-push": "global-auto-push"}
         items = [
             {"scope": "pane", "section": "pane", "key": "pane-doctrine", "label": "Doctrine", "field": "doctrine",
              "desc": f"MDMP / F3EAD / OODA (pane {pane_tag} only)",
@@ -2570,6 +2574,9 @@ class MenuApp:
             {"scope": "project", "section": "project", "key": "proj-model", "label": "Mental Model", "field": "mental-model",
              "desc": "7 on-demand models (project default)",
              "choices": ["inherit"] + MODEL_CHOICES, "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-auto-push", "label": "Auto-Push", "field": "auto-push",
+             "desc": "Push local commit when task finishes (off disables for project)",
+             "choices": ["inherit", "on", "off"], "default": "inherit"},
             {"scope": "action", "section": "project", "key": "clear-modes", "label": "clear-modes", "field": "clear-modes",
              "desc": "Remove pane & project Doctrine/Model overrides (reset to inherit)",
              "choices": [], "default": ""},
@@ -2715,9 +2722,11 @@ class MenuApp:
         if not pkey:
             self.status_msg = "No project path found for this pane"
             return
-        clear_project_modes(pkey)
+        save_project_mode(pkey, "doctrine", "inherit")
+        save_project_mode(pkey, "mental-model", "inherit")
         if pkey == self.proj_key:
-            self.proj_modes = {}
+            self.proj_modes.pop("doctrine", None)
+            self.proj_modes.pop("mental-model", None)
         for other in self.inspect_agents:
             if (other.get("proj_key") or self.proj_key) == pkey:
                 other["proj_doctrine"] = "inherit"
@@ -2934,8 +2943,10 @@ class MenuApp:
                         save_pane_mode(self.ctx, "doctrine", "inherit")
                         save_pane_mode(self.ctx, "mental-model", "inherit")
                         self.pane_modes = {"doctrine": "inherit", "mental-model": "inherit"}
-                        clear_project_modes(self.proj_key)
-                        self.proj_modes = {}
+                        save_project_mode(self.proj_key, "doctrine", "inherit")
+                        save_project_mode(self.proj_key, "mental-model", "inherit")
+                        self.proj_modes.pop("doctrine", None)
+                        self.proj_modes.pop("mental-model", None)
                         self.status_msg = f"Cleared pane & project Doctrine/Model overrides for {self.proj_name}"
                     elif it["field"] == "reset-memory":
                         if not self.config_reset_confirm:
@@ -4234,13 +4245,14 @@ class MenuApp:
                 f"  Active ({self.proj_name}): "
                 f"D={eff['doctrine']} · M={eff['mental-model']} · "
                 f"STE={eff['style-ste']} · DO-178C={eff['code-do178c']} · "
+                f"Commit={eff['auto-commit']} · Push={eff['auto-push']} · "
                 f"Hyg={eff['search-hygiene']} · Mem={eff['memory-summary']} · Sit={eff['sitrep']}"
             )
         elif w >= 72:
             eff_line = (
                 f"  Active: D={eff['doctrine']} M={eff['mental-model']} "
                 f"STE={eff['style-ste']} DO-178C={eff['code-do178c']} "
-                f"Hyg={eff['search-hygiene']} Mem={eff['memory-summary']} Sit={eff['sitrep']}"
+                f"Commit={eff['auto-commit']} Push={eff['auto-push']}"
             )
         else:
             eff_line = (

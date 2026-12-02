@@ -327,10 +327,12 @@ else
     log="$(mktemp /tmp/acf-gate-suite.XXXXXX)"
     t0=$SECONDS
     if command -v timeout >/dev/null 2>&1; then
-      timeout "$SUITE_TIMEOUT" bash "$HERE/_tools/$s" >"$log" 2>&1
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+        timeout "$SUITE_TIMEOUT" bash "$HERE/_tools/$s" >"$log" 2>&1
       rc=$?
     else
-      bash "$HERE/_tools/$s" >"$log" 2>&1
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+        bash "$HERE/_tools/$s" >"$log" 2>&1
       rc=$?
     fi
     dt=$((SECONDS - t0))

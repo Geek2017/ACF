@@ -28,7 +28,7 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
 nodec() { [[ "$1" != *'"decision"'* ]]; }
-setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\n' "$1" > "$AGENTS_SETTINGS"; }
+setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\n' "$1" > "$AGENTS_SETTINGS"; }
 rules() { python3 -I "$RULES" "$@"; }
 hook() { local tool=$1 ev=$2 json=$3; printf '%s' "$json" | python3 -I "$RULES" hook "$tool" "$ev" 2>"$T/err"; }
 
@@ -108,7 +108,7 @@ out=$(hook claude stop "{\"session_id\":\"c2\",\"transcript_path\":\"$CL2\",\"cw
 nodec "$out" && ok "Claude: check-fixes.py --path before the edit: let through" || bad "blocked although checked" "$out"
 msg=$(j '["systemMessage"]' "$out")
 [[ "$msg" == "ACF rules △ · 1 file changed · index loaded by CLAUDE.md · fix check done for src/app.js · note: work not yet in _ai/UPDATES.md" ]] && ok "the recap under the reply: the verdict, what changed, index, fix check, notes" || bad "recap wording" "$msg"
-printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\n' > "$AGENTS_SETTINGS"
+printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"c2b\",\"transcript_path\":\"$CL2\",\"cwd\":\"$P\",\"stop_hook_active\":false}")
 [[ -z "$out" ]] && ok "rules-recap off: no recap line" || bad "recap shown although off" "$out"
 setmode enforce
@@ -246,8 +246,8 @@ out=$(rules memory "$P" 2>&1)
 echo "modes (Doctrine, Mental Model, STE-Lite, DO-178C-Lite, Search Hygiene, Memory Summary, SITREP)"
 rm -f "$AGENTS_SETTINGS"
 out=$(rules mode --cwd "$N" 2>&1)
-[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* ]] \
-  && ok "afc-rules mode defaults CLS (STE-Lite) and SAS (DO-178C-Lite) ON and the other 5 modes OFF" || bad "mode default status" "$out"
+[[ "$out" == *"Doctrine:"*"off"* && "$out" == *"Mental model:"*"off"* && "$out" == *"STE-Lite:"*"on"* && "$out" == *"DO-178C-Lite:"*"on"* && "$out" == *"Search hygiene:"*"off"* && "$out" == *"Memory summary:"*"off"* && "$out" == *"SITREP footer:"*"off"* && "$out" == *"Auto-commit:"*"on"* && "$out" == *"Auto-push:"*"off"* ]] \
+  && ok "afc-rules mode defaults CLS, SAS & Auto-commit ON and Auto-push + other modes OFF" || bad "mode default status" "$out"
 
 rules mode --global doctrine mdmp >/dev/null
 rules mode --global model rca >/dev/null
@@ -472,7 +472,7 @@ out=$(hook claude stop "{\"session_id\":\"sas2\",\"transcript_path\":\"$C_BADDIF
 [[ "$(j '["decision"]' "$out")" == block && "$out" == *"SAS silent error handling"* && "$out" == *"missing timeout="* ]] \
   && ok "SAS hard gate: diff catches bare except: and subprocess.run missing timeout=" || bad "sas-diff" "$out"
 
-# 7. SAS clean diff + explicit verification command -> passes with ✓ and verified
+# 7. SAS clean diff + explicit verification command (committed locally) -> passes with ✓, verified & committed
 cat > "$G/app.py" <<'EOF'
 import subprocess
 def ok():
@@ -482,11 +482,12 @@ def ok():
         raise RuntimeError(str(e))
     return 1
 EOF
+git -C "$G" add app.py && git -C "$G" commit -q -m "update app"
 C_GOODSAS="$T/sas-good.jsonl"
 mk_chat "$C_GOODSAS" "Updated app.py with timeout and explicit error handling." "$G/app.py" "python3 -m py_compile app.py"
 out=$(hook claude stop "{\"session_id\":\"sas3\",\"transcript_path\":\"$C_GOODSAS\",\"cwd\":\"$G\",\"stop_hook_active\":false}")
-nodec "$out" && [[ "$out" == *"ACF rules ✓"* && "$out" == *"verified"* ]] \
-  && ok "SAS clean diff + py_compile verification passes with ✓" || bad "sas-good" "$out"
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* && "$out" == *"verified"* && "$out" == *"committed"* ]] \
+  && ok "SAS clean diff + py_compile verification + local commit passes with ✓" || bad "sas-good" "$out"
 
 # 7b. Multi-line subprocess.run where only line 1 changes and timeout=5 is on an unchanged next line -> no false positive
 cat > "$G/multi.py" <<'EOF'
@@ -497,6 +498,7 @@ def run():
 EOF
 git -C "$G" add multi.py && git -C "$G" commit -q -m multi
 sed -i 's/"a"/"b"/' "$G/multi.py"
+git -C "$G" add multi.py && git -C "$G" commit -q -m "multi b"
 C_MULTI="$T/sas-multi.jsonl"
 mk_chat "$C_MULTI" "Updated multi.py arg." "$G/multi.py" "python3 -m py_compile multi.py"
 out=$(hook claude stop "{\"session_id\":\"sas3b\",\"transcript_path\":\"$C_MULTI\",\"cwd\":\"$G\",\"stop_hook_active\":false}")
@@ -524,14 +526,206 @@ chk_out=$(rules check claude "$C_UNVER" --cwd "$G" 2>&1)
   && ok "afc-rules check audits CLS/SAS on plain non-TokenOps repos too" || bad "check-plain" "$chk_out"
 
 # 9. Decoupled from TokenOps `rules off`: active CLS/SAS still enforce when `rules off`, non-blocking under `rules report`
-printf 'rules off\nstyle-ste on\ncode-do178c on\n' > "$AGENTS_SETTINGS"
+printf 'rules off\nstyle-ste on\ncode-do178c on\nauto-commit off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"dec1\",\"transcript_path\":\"$C_UNVER\",\"cwd\":\"$G\",\"stop_hook_active\":false}")
 [[ "$(j '["decision"]' "$out")" == block && "$out" == *"SAS unverified code edit"* ]] \
   && ok "rules off (TokenOps off) still enforces active CLS/SAS on Stop" || bad "decoupled rules off" "$out"
-printf 'rules report\nstyle-ste on\ncode-do178c on\n' > "$AGENTS_SETTINGS"
+printf 'rules report\nstyle-ste on\ncode-do178c on\nauto-commit off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"dec2\",\"transcript_path\":\"$C_UNVER\",\"cwd\":\"$G\",\"stop_hook_active\":false}")
 nodec "$out" && [[ "$out" == *"still open"* ]] \
   && ok "rules report makes CLS/SAS non-blocking (report-only)" || bad "decoupled rules report" "$out"
+
+echo "Git Ops (mandatory local commit + per-project disableable auto-push)"
+rm -f "$AGENTS_SETTINGS" "$AGENTS_PROJECT_MODES"
+REM="$T/ops-remote.git"; OG="$T/ops-repo"
+git init --bare -q "$REM"
+git init -q "$OG"
+git -C "$OG" config user.email test@example.com
+git -C "$OG" config user.name test
+git -C "$OG" remote add origin "$REM"
+printf 'def run():\n    return 1\n' > "$OG/work.py"
+printf 'other = 0\n' > "$OG/other.py"
+git -C "$OG" add work.py other.py && git -C "$OG" commit -q -m init
+git -C "$OG" push -q -u origin HEAD
+
+# 10a. Uncommitted edit in git repo -> blocked by ops-commit; prompt says auto-push=off by default
+out=$(hook claude prompt "{\"session_id\":\"ops0\",\"cwd\":\"$OG\",\"prompt\":\"fix work.py\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Git Ops [Mandatory Local Commit]"* && "$ctx" == *"auto-push=off"* ]] \
+  && ok "Git Ops prompt nudge enforces mandatory local commit with auto-push=off by default" || bad "ops prompt default" "$ctx"
+
+printf 'def run():\n    return 2\n' > "$OG/work.py"
+C_OPS1="$T/ops-uncommitted.jsonl"
+python3 - "$C_OPS1" "$OG" "$OG/work.py" <<'PY'
+import json, sys
+p, cwd, target = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-11-25T12:00:00.000Z", "message": {"role": "user", "content": "update work"}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:01.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": target, "old_string": "1", "new_string": "2"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:02.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "python3 -m py_compile work.py"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "Updated and checked work.py."}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY
+out=$(hook claude stop "{\"session_id\":\"ops1\",\"transcript_path\":\"$C_OPS1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"Git Ops uncommitted edit"* && "$out" == *"work.py"* ]] \
+  && ok "Git Ops hard gate: edited git file left uncommitted is sent back" || bad "ops uncommitted" "$out"
+
+# 10b. Commit own modified file while another agent's file (other.py) stays dirty -> passes with ✓ (no cross-agent false positive)
+printf 'other = 99\n' > "$OG/other.py"
+git -C "$OG" add work.py && git -C "$OG" commit -q -m "update work"
+out=$(hook claude stop "{\"session_id\":\"ops2\",\"transcript_path\":\"$C_OPS1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* && "$out" == *"committed"* ]] \
+  && ok "Git Ops passes when own edit is committed even if unrelated peer file is dirty (auto-push=off)" || bad "ops committed" "$out"
+
+# 10c. Enable auto-push per-project -> prompt says auto-push=on and Stop hook blocks unpushed commit ahead of upstream
+rules mode --cwd "$OG" --project auto-push on >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"ops3\",\"cwd\":\"$OG\",\"prompt\":\"next\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Git Ops [Mandatory Commit + Auto-Push]"* && "$ctx" == *"auto-push=on"* ]] \
+  && ok "per-project auto-push on injects Mandatory Commit + Auto-Push prompt directive" || bad "ops push prompt" "$ctx"
+
+out=$(hook claude stop "{\"session_id\":\"ops4\",\"transcript_path\":\"$C_OPS1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"Git Ops auto-push pending"* && "$out" == *"ahead of"* ]] \
+  && ok "per-project auto-push on blocks when verified local commit is still ahead of upstream" || bad "ops push block" "$out"
+
+# 10d. Push commit to upstream -> Stop hook passes with ✓ and pushed
+git -C "$OG" push -q
+C_OPS_PUSH="$T/ops-pushed.jsonl"
+python3 - "$C_OPS_PUSH" "$OG" "$OG/work.py" <<'PY'
+import json, sys
+p, cwd, target = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-11-25T12:00:00.000Z", "message": {"role": "user", "content": "update work"}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:01.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": target, "old_string": "1", "new_string": "2"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:02.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "python3 -m py_compile work.py && git add work.py && git commit -m ok && git push"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "Updated, committed, and pushed work.py."}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY
+out=$(hook claude stop "{\"session_id\":\"ops5\",\"transcript_path\":\"$C_OPS_PUSH\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* && "$out" == *"committed"* && "$out" == *"pushed"* ]] \
+  && ok "per-project auto-push on passes with ✓ once local commit is pushed" || bad "ops pushed" "$out"
+
+# 10e. Global auto-push on can be explicitly disabled per-project (--project auto-push off)
+rules mode --global auto-push on >/dev/null
+rules mode --cwd "$OG" --project auto-push off >/dev/null
+printf 'def run():\n    return 3\n' > "$OG/work.py"
+git -C "$OG" add work.py && git -C "$OG" commit -q -m "local only"
+out=$(hook claude stop "{\"session_id\":\"ops6\",\"transcript_path\":\"$C_OPS1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* ]] \
+  && ok "per-project auto-push off disables global auto-push cleanly" || bad "ops proj off" "$out"
+
+# 10f. Deleting project override falls back to global auto-push on; local repo with no upstream never false-positives
+rules mode --cwd "$OG" --project delete auto-push >/dev/null
+out=$(hook claude stop "{\"session_id\":\"ops7\",\"transcript_path\":\"$C_OPS1\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"Git Ops auto-push pending"* ]] \
+  && ok "delete auto-push restores inheritance from global auto-push=on" || bad "ops delete inherit" "$out"
+
+NOUP="$T/ops-no-upstream"; mkdir -p "$NOUP"
+git -C "$NOUP" init -q
+git -C "$NOUP" config user.email test@example.com
+git -C "$NOUP" config user.name test
+printf 'x = 1\n' > "$NOUP/local.py"
+git -C "$NOUP" add local.py && git -C "$NOUP" commit -q -m init
+C_NOUP="$T/ops-noup.jsonl"
+python3 - "$C_NOUP" "$NOUP" "$NOUP/local.py" <<'PY'
+import json, sys
+p, cwd, target = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-11-25T12:00:00.000Z", "message": {"role": "user", "content": "edit local"}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:01.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": target, "old_string": "1", "new_string": "2"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:02.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "python3 -m py_compile local.py"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "Committed local.py."}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY
+out=$(hook claude stop "{\"session_id\":\"ops8\",\"transcript_path\":\"$C_NOUP\",\"cwd\":\"$NOUP\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* ]] \
+  && ok "Git Ops auto-push skips cleanly when repo has no upstream remote (no false positive)" || bad "ops no upstream" "$out"
+
+# 10g. git commit without tests must NOT satisfy SAS verify check
+printf 'def run():\n    return 4\n' > "$OG/work.py"
+git -C "$OG" add work.py && git -C "$OG" commit -q -m "untested"
+C_NOTEST="$T/ops-notest.jsonl"
+python3 - "$C_NOTEST" "$OG" "$OG/work.py" <<'PY'
+import json, sys
+p, cwd, target = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-11-25T12:00:00.000Z", "message": {"role": "user", "content": "edit work"}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:01.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": target, "old_string": "3", "new_string": "4"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:02.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "git add work.py && git commit -m untested"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "Committed work.py."}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY
+rules mode --cwd "$OG" --project auto-push off >/dev/null
+out=$(hook claude stop "{\"session_id\":\"ops9\",\"transcript_path\":\"$C_NOTEST\",\"cwd\":\"$OG\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"SAS unverified code edit"* ]] \
+  && ok "git commit command naming edited file does not bypass SAS verification gate" || bad "ops commit bypass" "$out"
+
+# 10h. Start-of-project validation: non-git project folder warns on prompt and blocks code edits until git init + commit
+rules mode --global auto-push off >/dev/null
+NEWP="$T/brand-new-proj"; mkdir -p "$NEWP"
+out=$(hook claude prompt "{\"session_id\":\"ops10\",\"cwd\":\"$NEWP\",\"prompt\":\"build app\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"NO GIT REPO DETECTED"* && "$ctx" == *"git init"* && "$ctx" == *".gitignore"* ]] \
+  && ok "Git Ops prompt hook validates missing .git at start of new project" || bad "ops no-git prompt" "$ctx"
+
+out=$(rules mode --cwd "$NEWP" 2>&1)
+[[ "$out" == *"Git repo:"*"missing (no .git"* ]] \
+  && ok "afc-rules mode reports missing .git repository for uninitialized project" || bad "ops mode missing git" "$out"
+
+printf 'def main():\n    return 1\n' > "$NEWP/main.py"
+C_NOGIT="$T/ops-nogit.jsonl"
+python3 - "$C_NOGIT" "$NEWP" "$NEWP/main.py" <<'PY'
+import json, sys
+p, cwd, target = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-11-25T12:00:00.000Z", "message": {"role": "user", "content": "create main"}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:01.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": target, "content": "def main():\n    return 1\n"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:02.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": "python3 -m py_compile main.py"}}]}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "Created main.py."}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY
+out=$(hook claude stop "{\"session_id\":\"ops11\",\"transcript_path\":\"$C_NOGIT\",\"cwd\":\"$NEWP\",\"stop_hook_active\":false}")
+[[ "$(j '["decision"]' "$out")" == block && "$out" == *"Git Ops missing git repo"* && "$out" == *"git init"* ]] \
+  && ok "Git Ops Stop hook blocks code edits in project with no .git initialized" || bad "ops no-git stop" "$out"
+
+# 10i. Read-only Q&A turn in non-git project is NOT blocked on Stop
+C_NOGIT_RO="$T/ops-nogit-ro.jsonl"
+python3 - "$C_NOGIT_RO" "$NEWP" <<'PY'
+import json, sys
+p, cwd = sys.argv[1:]
+lines = [
+    {"type": "user", "cwd": cwd, "timestamp": "2026-11-25T12:00:00.000Z", "message": {"role": "user", "content": "what is here?"}},
+    {"type": "assistant", "timestamp": "2026-11-25T12:00:03.000Z", "message": {"role": "assistant", "model": "m", "content": [{"type": "text", "text": "Only main.py exists."}]}},
+]
+open(p, "w").write("\n".join(json.dumps(x) for x in lines) + "\n")
+PY
+out=$(hook claude stop "{\"session_id\":\"ops12\",\"transcript_path\":\"$C_NOGIT_RO\",\"cwd\":\"$NEWP\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* ]] \
+  && ok "Git Ops does not block read-only turns in non-git project folder" || bad "ops no-git ro" "$out"
+
+# 10j. After git init + commit in NEWP, prompt clears warning and Stop passes with ✓
+git -C "$NEWP" init -q
+git -C "$NEWP" config user.email test@example.com
+git -C "$NEWP" config user.name test
+git -C "$NEWP" add main.py && git -C "$NEWP" commit -q -m init
+out=$(hook claude prompt "{\"session_id\":\"ops13\",\"cwd\":\"$NEWP\",\"prompt\":\"next\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"NO GIT REPO DETECTED"* && "$ctx" == *"Git Ops [Mandatory Local Commit]"* ]] \
+  && ok "Git Ops prompt clears NO GIT REPO warning once git init is run" || bad "ops post-init prompt" "$ctx"
+out=$(hook claude stop "{\"session_id\":\"ops14\",\"transcript_path\":\"$C_NOGIT\",\"cwd\":\"$NEWP\",\"stop_hook_active\":false}")
+nodec "$out" && [[ "$out" == *"ACF rules ✓"* && "$out" == *"committed"* ]] \
+  && ok "Git Ops Stop hook passes once git init + local commit are complete" || bad "ops post-init stop" "$out"
+
+# 10k. Boundary safety: $HOME itself never triggers NO GIT REPO warning
+out=$(hook claude prompt "{\"session_id\":\"ops15\",\"cwd\":\"$HOME\",\"prompt\":\"hi\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"NO GIT REPO DETECTED"* ]] \
+  && ok "Git Ops excludes \$HOME from NO GIT REPO warning (prevents accidental git init ~)" || bad "ops home boundary" "$ctx"
 
 echo
 echo "$pass passed, $fail failed"
