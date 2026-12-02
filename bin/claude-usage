@@ -32,11 +32,18 @@ def accounts():
     return out
 
 def email(cfg):
-    try:
-        a = json.load(open(f"{cfg}/.claude.json")).get("oauthAccount", {})
-        return a.get("emailAddress") or a.get("organizationName") or "?"
-    except Exception:
-        return None
+    is_default = os.path.realpath(cfg) == os.path.realpath(f"{HOME}/.claude")
+    paths = [f"{HOME}/.claude.json", f"{cfg}/.claude.json"] if is_default else [f"{cfg}/.claude.json"]
+    for p in paths:
+        try:
+            with open(p, encoding="utf-8") as f:
+                a = json.load(f).get("oauthAccount") or {}
+            found = a.get("emailAddress") or a.get("organizationName")
+            if found:
+                return found
+        except (OSError, ValueError):
+            continue
+    return None
 
 # On a Mac Claude keeps its sign-in in the login Keychain, not in .credentials.json: "Claude
 # Code-credentials" for ~/.claude, "Claude Code-credentials-<first 8 hex of sha256(config dir)>" for
