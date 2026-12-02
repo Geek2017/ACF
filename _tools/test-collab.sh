@@ -964,6 +964,52 @@ for s in ("› 1. Yes, proceed (y)\n  2. Yes, and don't ask again (p)\n  3. No (
 for s in ("* one\n* two\n", "─" * 30 + "\n* one\n" + "─" * 30 + "\n", "* one\n" + TOP + "\n", TOP + "\n* one\n"):
     assert collab._inspect_prompt_box(s)[0] is False, s
 PY
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "Devin's ❭ box is read: empty, placeholder, draft, sent prompt, and dim suggestion" || bad "Devin box"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R = "─" * 60
+idle = {"busy": "0", "state": "wait"}
+busy = {"busy": "1", "state": "busy"}
+
+def devin(prompt="Ask Devin to build features, fix bugs, or work on your code", history=""):
+    return (history +
+            f"{R} Question about intelligence ─\n"
+            f"❭ {prompt}\n"
+            f"{R}\n"
+            "SWE-2 Flash Medium · bypass                83k / 262k (32%)\n")
+
+sent = "❭ how stupid are u\n\n My Liege, blunt answer.\n\n"
+empty = devin(history=sent)
+assert collab._inspect_prompt_box(empty) == (True, False, "", 1), collab._inspect_prompt_box(empty)
+assert collab._inspect_prompt(empty) == (True, False, "")
+assert collab._empty_input_box(empty)
+assert collab._can_deliver_now(idle, empty) and collab._can_deliver_now(busy, empty)
+assert collab._inspect_prompt_box(devin("Guide Devin while it works"))[:3] == (True, False, "")
+
+draft = devin("fix the login bug", history=sent)
+assert collab._inspect_prompt_box(draft)[:3] == (True, False, "fix the login bug"), collab._inspect_prompt_box(draft)
+assert not collab._empty_input_box(draft)
+assert not collab._can_deliver_now(idle, draft) and collab._can_deliver_now(busy, draft)
+
+multi = devin("one\n  two", history=sent)
+assert collab._inspect_prompt_box(multi)[:3] == (True, False, "one\ntwo"), collab._inspect_prompt_box(multi)
+assert collab._inspect_prompt_box(multi)[3] == 2, collab._inspect_prompt_box(multi)
+
+rows = [r.rstrip() for r in empty.splitlines() if r.strip()]
+marks = [i for i, r in enumerate(rows) if collab._is_prompt_row(rows, i) is not None]
+assert [collab._is_prompt_row(rows, i) for i in marks] == ["how stupid are u", "Ask Devin to build features, fix bugs, or work on your code"]
+assert [collab._is_open_box(rows, i) for i in marks] == [False, True], marks
+
+E = chr(27)
+raw = (R + " Question about intelligence ─\n"
+       "❭ fix " + E + "[2mthe login" + E + "[0m\n" + R + "\n")
+typed = collab.typed_screen(raw)
+assert collab._inspect_prompt_box(typed)[:3] == (True, False, "fix"), collab._inspect_prompt_box(typed)
+raw_empty = raw.replace("❭ fix " + E + "[2mthe login" + E + "[0m", "❭ " + E + "[2mAsk Devin" + E + "[0m")
+typed_empty = collab.typed_screen(raw_empty)
+assert collab._inspect_prompt_box(typed_empty)[:3] == (True, False, ""), collab._inspect_prompt_box(typed_empty)
+PY
 python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "every limit notice of Claude and Codex counts, and an old one does not, box or no box" || bad "limit wording and age"
 import sys
 sys.path.insert(0, sys.argv[1])

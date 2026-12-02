@@ -759,7 +759,7 @@ def _flat(text):
     return text
 
 
-PROMPT_LINE_RE = re.compile(r"^\s*([❯›])[ \t\u00a0]*(.*)$")
+PROMPT_LINE_RE = re.compile(r"^\s*([❯›❭])[ \t\u00a0]*(.*)$")
 BOX_PROMPT_RE = re.compile(r"^\s*>[ \t\u00a0]*(.*)$")
 RULE_LINE_RE = re.compile(r"^\s*(?:[─━═-]{10,}|▄{10,}|▀{10,})")
 # Gemini's box stands between ▄▄▄ and ▀▀▀. Its mark is > or, in YOLO mode, *, which is also a bullet.
@@ -775,7 +775,8 @@ MODAL_RE = re.compile(
 )
 PLACEHOLDER_RE = re.compile(
     r"^(?:Ask Codex\b.*|Type your message.*|Send a message.*|"
-    r'Try ".*|What can I help.*|/help.*|Press up to edit queued.*)$',
+    r'Try ".*|What can I help.*|/help.*|Press up to edit queued.*|'
+    r"Ask Devin\b.*|Guide Devin\b.*)$",
     re.I,
 )
 FOOTER_RE = re.compile(
