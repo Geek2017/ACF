@@ -247,6 +247,48 @@ wait; until_true 25 agy_busy 0 && ok "and going quiet clears it" || bad "and goi
 is "an estimated signal sends no notification" "$(wc -l < "$H/notify.log")" "$n0"
 tm set -pu -t "$cx" @state; tm set -pu -t "$pane" @state; tm set -pu -t "$ag" @state
 
+# ---------------------------------------------------------------------------------- Shift+Tab in Antigravity
+# agents --btab adds bypass to Antigravity's cycle: the split starts again on the same chat, with or
+# without --dangerously-skip-permissions. The stand-in draws no screen, so each check types the two lines
+# the real one ends its screen with (its prompt, then its mode line): the tty echoes them.
+echo "Shift+Tab in an Antigravity split"
+agy_runs() { grep -c '^agy ' "$H/started.log"; }
+agy_keys() { tm capture-pane -p -t "$ag" | grep -o '\^\[\[Z' | wc -l; }   # Shift+Tab as the tty echoes it
+agy_due() { tm display -p -t "$ag" '#{@btab_due}'; }
+agy_screen() { tm send-keys -t "$ag" Enter; tm send-keys -t "$ag" -l "$1"; tm send-keys -t "$ag" Enter; tm send-keys -t "$ag" -l "$2"; sleep 0.3; }
+agy_last() { grep '^agy ' "$H/started.log" | tail -n 1 | grep -qE -- "$1"; }
+agy_back() { until_true 10 agy_last "$1"; }   # its latest start is like that
+(( $(tm display -p -t "$ag" '#{pane_width}') >= 30 )) || bad "the Antigravity split is too narrow for the typed mode lines" "$(tm display -p -t "$ag" '#{pane_width}') columns"
+n=$(agy_runs); agy_screen '>' '? for shortcuts'
+sb "$A" --btab "$ag"; sleep 0.5
+is "default mode: the key goes on to Antigravity, which runs on" "$(agy_runs) $(agy_keys)" "$n 1"
+tm set -p -t "$ag" @busy 1; agy_screen '>' 'esc to cancel plan · N'
+sb "$A" --btab "$ag"; sleep 0.5
+is "plan mode, at work: not cut off, the switch to bypass waits, and the key takes it out of plan" "$(agy_runs) $(agy_due) $(agy_keys)" "$n bypass 2"
+mark "$ag" done; sleep 3
+is "an end that the mode line denies (its Stop hook still runs) is waited out, the switch waiting" "$(agy_runs) $(agy_due)" "$n bypass"
+sb "$A" --btab "$ag"; sleep 0.5
+is "the key again takes the waiting switch back, and types nothing" "$(agy_runs) [$(agy_due)] $(agy_keys)" "$n [] 2"
+tm set -p -t "$ag" @busy 1; agy_screen '>' 'esc to cancel plan · N'; sb "$A" --btab "$ag"; sleep 0.5
+agy_screen '>' '? for shortcuts'; mark "$ag" done
+agy_back '^agy --conversation conv-agy-1 --dangerously-skip-permissions \|' && ok "the turn ends on an empty prompt: it starts again in bypass, on the same chat" \
+  || bad "the turn ends on an empty prompt: it starts again in bypass, on the same chat" "$(tail -n 2 "$H/started.log")"
+is "and nothing is left waiting" "[$(agy_due)]" "[]"
+n=$(agy_runs); tm set -p -t "$ag" @busy 1; agy_screen '> draft' 'esc to cancel'; sb "$A" --btab "$ag"; sleep 0.5
+is "in bypass, at work: the switch back waits too, and no key is typed" "$(agy_runs) $(agy_due) $(agy_keys)" "$n off 0"
+agy_screen '>' '? for shortcuts 1 task(s)'; mark "$ag" done; sleep 3
+is "the turn ends with a command still running in the background: the switch waits for that too" "$(agy_runs) $(agy_due)" "$n off"
+agy_screen '> draft' '? for shortcuts'; mark "$ag" done; sleep 3
+is "the turn ends with a draft in the prompt: it is not started again, the draft stays" "$(agy_runs) [$(agy_due)]" "$n []"
+agy_screen '>' '? for shortcuts'; sb "$A" --btab "$ag"
+agy_back '^agy --conversation conv-agy-1 \|' && ok "in bypass, at rest: the key starts it again without, on the same chat" \
+  || bad "in bypass, at rest: the key starts it again without, on the same chat" "$(tail -n 2 "$H/started.log")"
+agy_screen '>' '? for shortcuts plan · N'; sb "$A" --btab "$ag"
+agy_back '^agy --conversation conv-agy-1 --dangerously-skip-permissions \|' && ok "plan mode, at rest: the key starts it again in bypass" \
+  || bad "plan mode, at rest: the key starts it again in bypass" "$(tail -n 2 "$H/started.log")"
+agy_screen '>' '? for shortcuts'; sb "$A" --btab "$ag"; agy_back '^agy --conversation conv-agy-1 \|' || true   # as it was, for the checks below
+sleep 1; tm set -pu -t "$ag" @state
+
 # ---------------------------------------------------------------------------------- stop and start again
 echo "Restart"
 until_true 10 saved 11 || true; cp "$L" "$SBX/layout.before"; geo > "$SBX/before.txt"
