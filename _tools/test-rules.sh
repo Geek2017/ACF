@@ -28,7 +28,7 @@ pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
 nodec() { [[ "$1" != *'"decision"'* ]]; }
-setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\nplan-execute off\n' "$1" > "$AGENTS_SETTINGS"; }
+setmode() { printf 'rules %s\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\nplan-execute off\nsecurity-fence off\n' "$1" > "$AGENTS_SETTINGS"; }
 rules() { python3 -I "$RULES" "$@"; }
 hook() { local tool=$1 ev=$2 json=$3; printf '%s' "$json" | python3 -I "$RULES" hook "$tool" "$ev" 2>"$T/err"; }
 
@@ -108,7 +108,7 @@ out=$(hook claude stop "{\"session_id\":\"c2\",\"transcript_path\":\"$CL2\",\"cw
 nodec "$out" && ok "Claude: check-fixes.py --path before the edit: let through" || bad "blocked although checked" "$out"
 msg=$(j '["systemMessage"]' "$out")
 [[ "$msg" == "ACF rules △ · 1 file changed · index loaded by CLAUDE.md · fix check done for src/app.js · note: work not yet in _ai/UPDATES.md" ]] && ok "the recap under the reply: the verdict, what changed, index, fix check, notes" || bad "recap wording" "$msg"
-printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\nplan-execute off\n' > "$AGENTS_SETTINGS"
+printf 'rules enforce\nrules-recap off\nstyle-ste off\ncode-do178c off\nauto-commit off\nhot-reload off\nlocal-first off\nplan-execute off\nsecurity-fence off\n' > "$AGENTS_SETTINGS"
 out=$(hook claude stop "{\"session_id\":\"c2b\",\"transcript_path\":\"$CL2\",\"cwd\":\"$P\",\"stop_hook_active\":false}")
 [[ -z "$out" ]] && ok "rules-recap off: no recap line" || bad "recap shown although off" "$out"
 setmode enforce
@@ -892,6 +892,38 @@ ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
 
 rules mode --pane plan-execute off >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "plan-execute rejects --pane scope with exit code 2" || bad "plan-execute pane scope" "rc=$rc"
+
+# 10o. Security Fence: default ON (no guessing, ask first, hard stop), per-project toggle, aliases & isolation
+out=$(hook claude prompt "{\"session_id\":\"sf1\",\"cwd\":\"$OG\",\"prompt\":\"deploy app\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Security Fence [on"* && "$ctx" == *"Never guess"* && "$ctx" == *"STOP work immediately"* ]] \
+  && ok "security-fence defaults ON and injects no-guess/ask-first/hard-stop directive" || bad "security-fence default" "$ctx"
+
+rules mode --cwd "$OG" --project no-guess off >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"sf2\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+out_other=$(hook claude prompt "{\"session_id\":\"sf3\",\"cwd\":\"$NEWP\",\"prompt\":\"edit\"}")
+ctx_other=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_other")
+[[ "$ctx" != *"Security Fence [on"* && "$ctx_other" == *"Security Fence [on"* ]] \
+  && ok "per-project security-fence off (via no-guess alias) disables that project only while others stay on" || bad "security-fence isolation" "$ctx | $ctx_other"
+
+rules mode --global security-fence off >/dev/null
+rules mode --cwd "$OG" --project ask-first on >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"sf4\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Security Fence [on"* ]] \
+  && ok "per-project security-fence on (via ask-first alias) overrides global off" || bad "security-fence proj on" "$ctx"
+
+rules mode --cwd "$OG" --project delete fence >/dev/null
+out=$(hook claude prompt "{\"session_id\":\"sf5\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"Security Fence [on"* ]] \
+  && ok "delete security-fence (via fence alias) restores inheritance from global off" || bad "security-fence delete" "$ctx"
+
+rules mode --pane security-fence off >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "security-fence rejects --pane scope with exit code 2" || bad "security-fence pane scope" "rc=$rc"
+rules mode --cwd "$OG" --project security-fence maybe >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "security-fence rejects invalid value with exit code 2" || bad "security-fence bad value" "rc=$rc"
 
 echo
 echo "$pass passed, $fail failed"

@@ -696,6 +696,22 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             check("Config tab has Plan-Execute (global on, project inherit), x disables, Del inherits, clear-modes preserves it",
                   pe_def and pe_off and pe_kept and pe_inh)
 
+            # Security-Fence: global default on, project override inherit; x disables for project, Del inherits, clear-modes preserves it
+            psf_idx = ckeys.index("proj-security-fence")
+            gsf_idx = ckeys.index("security-fence")
+            sf_def = citems[gsf_idx]["default"] == "on" and citems[psf_idx]["default"] == "inherit"
+            cfg_app.sel[mod.TAB_CONFIG] = psf_idx
+            cfg_app.handle_key("x")
+            sf_off = cfg_app.proj_modes.get("security-fence") == "off" and cfg_app._effective_modes().get("security-fence") == "off"
+            cfg_app.sel[mod.TAB_CONFIG] = ckeys.index("clear-modes")
+            cfg_app.handle_key("\r")
+            sf_kept = cfg_app.proj_modes.get("security-fence") == "off"
+            cfg_app.sel[mod.TAB_CONFIG] = psf_idx
+            cfg_app.handle_key("\x1b[3~")
+            sf_inh = "security-fence" not in cfg_app.proj_modes and cfg_app._effective_modes().get("security-fence") == "on"
+            check("Config tab has Security-Fence (global on, project inherit), x disables, Del inherits, clear-modes preserves it",
+                  sf_def and sf_off and sf_kept and sf_inh)
+
             # Core defaults: style-ste (CLS) and code-do178c (SAS) default ON; search-hygiene, memory-summary & sitrep default OFF
             ste_idx = ckeys.index("style-ste")
             do_idx = ckeys.index("code-do178c")
@@ -730,7 +746,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
                   off_ok and del_ok)
 
             cfg_app.sel[mod.TAB_CONFIG] = 0
-            with mock.patch.object(mod, "get_term_size", return_value=(84, 44)):
+            with mock.patch.object(mod, "get_term_size", return_value=(84, 48)):
                 buf = io.StringIO()
                 with mock.patch.object(sys, "stdout", buf):
                     cfg_app.render()
