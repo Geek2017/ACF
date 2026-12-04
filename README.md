@@ -267,6 +267,7 @@ Five pieces stand between the agents and the output, one per arrow that leaves t
 1. Claude hands its status-line data to `afc-statusline`, which saves model, effort, limits, tokens and cost for that pane.
 2. `afc-bar` works out which tool and account the pane runs from the pane's own processes, reads that saved line, and adds the plan limits from `claude-usage` or `llm-usage`. Both answer from a cache and refresh it in the background, so the bar never waits.
 3. Codex, Gemini and Antigravity have no status line: `afc-agent-info` reads the same facts from the chat records they keep on disk.
+4. An Antigravity split that runs with no asking shows `bypass` after its figures: Antigravity's own screen shows nothing for that start flag. While a Shift+Tab switch waits for the turn's end, the header says `bypass at turn end`, or `bypass off at turn end`.
 
 **The chat log** (`afc-logs`, every 15 minutes)
 

@@ -825,14 +825,24 @@ tool_share() {  # tool folder: an extra account gets the main one's settings (MC
     opencode|devin) return 0 ;;
   esac
 }
+bypass_tag() {  # 1 | 0: this split's header says "bypass", or no longer does (the pane option @bypass, see ~/.tmux.conf)
+  # @bypass holds the pane's process id, and the header shows the tag only while that is still the
+  # pane's process: a split started again as something else carries no tag of the one before it.
+  [[ -n "${TMUX_PANE:-}" ]] || return 0
+  if [[ "$1" == 1 ]]; then t set -p -F -t "$TMUX_PANE" @bypass '#{pane_pid}' 2>/dev/null || true
+  else t set -pu -t "$TMUX_PANE" @bypass 2>/dev/null || true; fi
+}
 tool_run() {  # tool account [args...]: that agent on that account
-  local tool="$1" dir var; dir=$(tool_dir "$tool" "$2") || { echo "Unknown $tool account: $2 (see: agents --accounts)" >&2; return 1; }
+  local tool="$1" dir var rc=0; dir=$(tool_dir "$tool" "$2") || { echo "Unknown $tool account: $2 (see: agents --accounts)" >&2; return 1; }
   shift 2; tool_share "$tool" "$dir"; var=$(tool_var "$tool")
   # Gemini's effort (afc-gemini-effort): put the level set last back, in case a Gemini dropped it
   if [[ "$tool" == gemini ]]; then "$HOME/.local/bin/afc-gemini-effort" --home "$dir" ensure >/dev/null 2>&1 || true; gemini_bypass; fi
   # Shift+Tab: the fleet adds bypass to Gemini's and Antigravity's mode cycle (agents --btab). An agent
   # that starts has no switch waiting for it (@btab_due is of the one this split ran before).
   if [[ ( "$tool" == gemini || "$tool" == agy ) && -n "${TMUX_PANE:-}" ]]; then t set -p -t "$TMUX_PANE" @btab "$tool" \; set -pu -t "$TMUX_PANE" @btab_due 2>/dev/null || true; fi
+  # Antigravity's own screen shows nothing for its start flag --dangerously-skip-permissions, so the
+  # split's header says "bypass" while it runs with it. No other agent that starts here keeps the tag.
+  if [[ "$tool" == agy && " $* " == *" --dangerously-skip-permissions "* ]]; then bypass_tag 1; else bypass_tag 0; fi
   unset GEMINI_FORCE_FILE_STORAGE AGY_CLI_FORCE_FILE_TOKEN_STORAGE
   if [[ "$tool" == agy && "$dir" != "$HOME" ]]; then
     env "HOME=$dir" GEMINI_FORCE_FILE_STORAGE=true AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true "$(tool_bin "$tool")" "$@"
@@ -840,7 +850,9 @@ tool_run() {  # tool account [args...]: that agent on that account
   elif [[ "$tool" == gemini && "$dir" != "$HOME" ]]; then env "$var=$dir" GEMINI_FORCE_FILE_STORAGE=true "$(tool_bin "$tool")" "$@"
   elif [[ "$tool" == opencode || "$tool" == devin ]]; then "$(tool_bin "$tool")" "$@"                        # no folder switch
   elif [[ "$dir" == "$(tool_default "$tool")" ]]; then env -u "$var" "$(tool_bin "$tool")" "$@"
-  else env "$var=$dir" "$(tool_bin "$tool")" "$@"; fi
+  else env "$var=$dir" "$(tool_bin "$tool")" "$@"; fi || rc=$?
+  bypass_tag 0   # the agent has ended: the shell that follows it is no bypass
+  return "$rc"
 }
 account_add() {  # tool name: put a new account on that tool's list (its folder is made when the tool starts)
   local tool="$1" name="$2" f dir
@@ -2622,11 +2634,13 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     want="on (no asking)"; mode=bypass; (( on )) && { want=off; mode=-; }
     # look: the split's last lines, its mark, and a switch that waits. At work = the fleet's mark, or
     # Antigravity's own mode line: it starts "esc to cancel" during a turn (a question to you included)
-    # and "? for shortcuts" at rest on an empty prompt. The mark alone can be late or missing.
+    # and "? for shortcuts" at rest on an empty prompt. The mark alone can be late or missing. With a
+    # message queued behind the turn the line starts "Press up to edit queued messages" instead, past
+    # the turn's end until the queued one begins: at work too, or the switch would not wait for it.
     look() {
       low=$(t capture-pane -p -t "$pane" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -8 || true); last=$(printf '%s\n' "$low" | tail -1)
       mk=0; due=""; read -r mk due < <(t display -p -t "$pane" '#{?#{==:#{@busy},1},1,0} #{@btab_due}' 2>/dev/null) || true
-      busy=0; if [[ "$mk" == 1 || "$last" == *"esc to cancel"* ]]; then busy=1; fi
+      busy=0; if [[ "$mk" == 1 || "$last" == *"esc to cancel"* || "$last" == *"queued messages"* ]]; then busy=1; fi
     }
     look
     if (( atend )); then

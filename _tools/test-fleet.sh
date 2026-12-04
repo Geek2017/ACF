@@ -258,24 +258,35 @@ agy_due() { tm display -p -t "$ag" '#{@btab_due}'; }
 agy_screen() { tm send-keys -t "$ag" Enter; tm send-keys -t "$ag" -l "$1"; tm send-keys -t "$ag" Enter; tm send-keys -t "$ag" -l "$2"; sleep 0.3; }
 agy_last() { grep '^agy ' "$H/started.log" | tail -n 1 | grep -qE -- "$1"; }
 agy_back() { until_true 10 agy_last "$1"; }   # its latest start is like that
+agy_tag() { tm display -p -t "$ag" '#{?#{==:#{@bypass},#{pane_pid}},1,}'; }   # 1: tagged as on bypass (@bypass is the pane's process)
+agy_hdr() { tm display -p -t "$ag" '#{E:pane-border-format}' | sed -E 's/#\[[^]]*\]//g'; }   # the header's text, styles off
 (( $(tm display -p -t "$ag" '#{pane_width}') >= 30 )) || bad "the Antigravity split is too narrow for the typed mode lines" "$(tm display -p -t "$ag" '#{pane_width}') columns"
 n=$(agy_runs); agy_screen '>' '? for shortcuts'
 sb "$A" --btab "$ag"; sleep 0.5
 is "default mode: the key goes on to Antigravity, which runs on" "$(agy_runs) $(agy_keys)" "$n 1"
+hasnt "... and its header says nothing of bypass" "tag=[$(agy_tag)] $(agy_hdr)" 'bypass|tag=\[1\]'
 tm set -p -t "$ag" @busy 1; agy_screen '>' 'esc to cancel plan · N'
 sb "$A" --btab "$ag"; sleep 0.5
 is "plan mode, at work: not cut off, the switch to bypass waits, and the key takes it out of plan" "$(agy_runs) $(agy_due) $(agy_keys)" "$n bypass 2"
+has "... and the header says that it waits" "$(agy_hdr)" ' bypass at turn end \['
 mark "$ag" done; sleep 3
 is "an end that the mode line denies (its Stop hook still runs) is waited out, the switch waiting" "$(agy_runs) $(agy_due)" "$n bypass"
 sb "$A" --btab "$ag"; sleep 0.5
 is "the key again takes the waiting switch back, and types nothing" "$(agy_runs) [$(agy_due)] $(agy_keys)" "$n [] 2"
-tm set -p -t "$ag" @busy 1; agy_screen '>' 'esc to cancel plan · N'; sb "$A" --btab "$ag"; sleep 0.5
+hasnt "... and the header says so no longer" "$(agy_hdr)" 'bypass'
+# A message queued behind the turn: the mode line starts "Press up to edit queued messages", not "esc to cancel"
+tm set -p -t "$ag" @busy 0; agy_screen '>' 'edit queued messages plan · N'; sb "$A" --btab "$ag"; sleep 0.5
+is "a message queued behind the turn, and no mark: at work all the same, the switch waits" "$(agy_runs) $(agy_due)" "$n bypass"
+agy_screen '>' 'edit queued messages'; mark "$ag" done; sleep 3
+is "the turn ends with that message still queued: the switch waits for the queued turn too" "$(agy_runs) $(agy_due)" "$n bypass"
 agy_screen '>' '? for shortcuts'; mark "$ag" done
 agy_back '^agy --conversation conv-agy-1 --dangerously-skip-permissions \|' && ok "the turn ends on an empty prompt: it starts again in bypass, on the same chat" \
   || bad "the turn ends on an empty prompt: it starts again in bypass, on the same chat" "$(tail -n 2 "$H/started.log")"
 is "and nothing is left waiting" "[$(agy_due)]" "[]"
+has "... and the header says bypass" "tag=[$(agy_tag)] $(agy_hdr)" '^tag=\[1\] .* bypass \['
 n=$(agy_runs); tm set -p -t "$ag" @busy 1; agy_screen '> draft' 'esc to cancel'; sb "$A" --btab "$ag"; sleep 0.5
 is "in bypass, at work: the switch back waits too, and no key is typed" "$(agy_runs) $(agy_due) $(agy_keys)" "$n off 0"
+has "... and the header says that it waits" "$(agy_hdr)" ' bypass off at turn end \['
 agy_screen '>' '? for shortcuts 1 task(s)'; mark "$ag" done; sleep 3
 is "the turn ends with a command still running in the background: the switch waits for that too" "$(agy_runs) $(agy_due)" "$n off"
 agy_screen '> draft' '? for shortcuts'; mark "$ag" done; sleep 3
@@ -283,10 +294,22 @@ is "the turn ends with a draft in the prompt: it is not started again, the draft
 agy_screen '>' '? for shortcuts'; sb "$A" --btab "$ag"
 agy_back '^agy --conversation conv-agy-1 \|' && ok "in bypass, at rest: the key starts it again without, on the same chat" \
   || bad "in bypass, at rest: the key starts it again without, on the same chat" "$(tail -n 2 "$H/started.log")"
+hasnt "... and the header says bypass no longer" "tag=[$(agy_tag)] $(agy_hdr)" 'bypass|tag=\[1\]'
 agy_screen '>' '? for shortcuts plan · N'; sb "$A" --btab "$ag"
 agy_back '^agy --conversation conv-agy-1 --dangerously-skip-permissions \|' && ok "plan mode, at rest: the key starts it again in bypass" \
   || bad "plan mode, at rest: the key starts it again in bypass" "$(tail -n 2 "$H/started.log")"
 agy_screen '>' '? for shortcuts'; sb "$A" --btab "$ag"; agy_back '^agy --conversation conv-agy-1 \|' || true   # as it was, for the checks below
+# The tag ends with the agent: one in a session of its own (not in the fleet's tabs), started in bypass, then stopped
+tm new-session -d -s tagx -c "$P1" "$A --pane restore 0 agy - - bypass 0"; tx=$(tm list-panes -t tagx -F '#{pane_id}')
+tagx() { [[ "$(tm display -p -t "$tx" '#{?#{==:#{@bypass},#{pane_pid}},1,}')" == "$1" ]]; }
+until_true 10 tagx 1 && ok "an Antigravity started in bypass carries the tag from its start" || bad "an Antigravity started in bypass carries the tag from its start" "@bypass=[$(tm display -p -t "$tx" '#{@bypass}')]"
+xc=$(pgrep -P "$(tm display -p -t "$tx" '#{pane_pid}')" -f 'bin/agy' | head -n 1)
+[[ -n "$xc" ]] && kill "$xc" $(pgrep -P "$xc") 2>/dev/null
+until_true 10 tagx '' && ok "the agent ends: the tag ends with it, in the shell that follows" || bad "the agent ends: the tag ends with it, in the shell that follows" "@bypass=[$(tm display -p -t "$tx" '#{@bypass}')] agy pid=[$xc]"
+tm respawn-pane -k -t "$tx" "$A --pane restore 0 agy - - bypass 0"; until_true 10 tagx 1 || bad "the split in bypass again, for the next check" "@bypass=[$(tm display -p -t "$tx" '#{@bypass}')]"
+tm respawn-pane -k -t "$tx" 'sleep 600'; sleep 0.5
+is "the split is started again as something else, nothing tidied: its header shows no tag of the one before" "[$(tm display -p -t "$tx" '#{?#{@bypass},left,gone}')] $(tm display -p -t "$tx" '#{E:pane-border-format}' | grep -c 'bypass')" "[left] 0"
+tm kill-session -t tagx 2>/dev/null
 sleep 1; tm set -pu -t "$ag" @state
 
 # ---------------------------------------------------------------------------------- stop and start again
