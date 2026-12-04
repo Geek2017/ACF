@@ -2608,6 +2608,8 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     # A working Antigravity is not cut off, and its Shift+Tab is not left dead on plan: the switch waits
     # (@btab_due, bypass | off), the turn goes on in default mode, and --mark runs the switch when the
     # turn ends (agents --btab <pane-id> due). Until then one more Shift+Tab takes it back.
+    # One that asks you does no work (its permission question is on the screen), and a turn that asks
+    # at each step may not end for hours: there the key starts bypass at once, a waiting switch included.
     # Any other split gets its Shift+Tab as it is. Usage: agents --btab <pane-id> [due]
     pane="${2:-}"
     [[ "$pane" =~ ^%[0-9]+$ ]] || { echo "Usage: agents --btab <pane-id> [due]" >&2; exit 2; }
@@ -2642,7 +2644,13 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       mk=0; due=""; read -r mk due < <(t display -p -t "$pane" '#{?#{==:#{@busy},1},1,0} #{@btab_due}' 2>/dev/null) || true
       busy=0; if [[ "$mk" == 1 || "$last" == *"esc to cancel"* || "$last" == *"queued messages"* ]]; then busy=1; fi
     }
-    look
+    # Its permission question is on the screen: the first choice ("1. Yes, run command", "1. Yes, accept
+    # this change") over the line of keys ("↑/↓ Navigate"). Its choices can wrap over many lines.
+    asks() {
+      local scr; scr=$(t capture-pane -p -t "$pane" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -24 || true)
+      grep -qE '^[> ] *1\. Yes, ' <<< "$scr" && grep -qF '↑/↓ Navigate' <<< "$scr"
+    }
+    look; now=0
     if (( atend )); then
       # The end of a turn, and a switch waited for it. One such job for a split at a time.
       [[ -n "$due" ]] || exit 0
@@ -2671,17 +2679,24 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       if [[ "$last" != *"for shortcuts"* || ! "$prompt" =~ ^\>[[:space:]]*$ ]]; then
         say "Antigravity is done, but its prompt is not empty: bypass $want did not start"; exit 0
       fi
+    elif [[ "$due" == bypass ]] && (( ! on )) && asks; then
+      now=1   # the key again, and it asks you: the switch that waited starts at once
     elif [[ -n "$due" ]]; then   # the key again: the switch that waits is taken back
       t set -pu -t "$pane" @btab_due 2>/dev/null || true
       if (( on )); then say "Antigravity: bypass stays on"; else say "Antigravity: bypass stays off"; fi
       exit 0
     else
       (( on )) || [[ "$last" == *" plan · "* ]] || pass
-      if (( busy )); then
+      if (( busy && ! on )) && asks; then
+        now=1   # it asks you: bypass starts at once
+      elif (( busy )); then
         # Out of plan (its own next step), so that this turn goes on in default mode and not in plan
-        if (( on )); then due=off; else due=bypass; t send-keys -t "$pane" BTab 2>/dev/null || true; fi
-        t set -p -t "$pane" @btab_due "$due" 2>/dev/null || true
-        say "Antigravity is working: bypass $want starts when this turn ends, same chat. Shift+Tab again takes it back"; exit 0
+        if (( on )); then due=off; say "Antigravity is working: bypass off starts when this turn ends, same chat. Shift+Tab again takes it back"
+        else
+          due=bypass; t send-keys -t "$pane" BTab 2>/dev/null || true
+          say "Antigravity is working: bypass on starts when this turn ends, same chat. Shift+Tab: when it asks you, starts it at once; else takes it back"
+        fi
+        t set -p -t "$pane" @btab_due "$due" 2>/dev/null || true; exit 0
       fi
     fi
     pane_spec "$p" agy "$pid" || { say "Antigravity: its folder is gone, so it cannot start again"; exit 0; }
@@ -2689,8 +2704,11 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
     chat=$(t show -pv -t "$pane" @agy_chat 2>/dev/null || true)
     if [[ ! "$chat" =~ ^[A-Za-z0-9_.-]+$ ]]; then arg_after "$p" --conversation; chat=$PV; fi
     [[ "$chat" =~ ^[A-Za-z0-9_.-]+$ ]] || chat=$RS_CHAT
+    # now: the turn it was in is over (cut off at its question), so its mark goes too
+    if (( now )); then t set -pu -t "$pane" @state \; set -pu -t "$pane" @btab_due 2>/dev/null || true; fi
     t set -p -t "$pane" @busy 0 \; respawn-pane -k -t "$pane" -c "$RS_CWD" "$HOME/.local/bin/agents --pane restore 0 agy ${RS_ACCT:--} $chat $mode 0"
-    say "Antigravity: bypass $want, same chat"
+    if (( now )); then say "Antigravity: bypass on (no asking), same chat. It was cut off at its question: tell it to go on"
+    else say "Antigravity: bypass $want, same chat"; fi
     ;;
   --new-chat)
     # The + in a split's header, or Alt+W: a new split (where the tab's 3 x 2 grid has room) with the same agent on

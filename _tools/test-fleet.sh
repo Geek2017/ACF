@@ -274,6 +274,24 @@ is "an end that the mode line denies (its Stop hook still runs) is waited out, t
 sb "$A" --btab "$ag"; sleep 0.5
 is "the key again takes the waiting switch back, and types nothing" "$(agy_runs) [$(agy_due)] $(agy_keys)" "$n [] 2"
 hasnt "... and the header says so no longer" "$(agy_hdr)" 'bypass'
+# It asks you (its permission question is on the screen): no work is cut off there, so bypass starts at once
+tm set -p -t "$ag" @busy 1; tm set -p -t "$ag" @state busy; agy_screen '> 1. Yes, run ↑/↓ Navigate' 'esc to cancel plan · N'; sb "$A" --btab "$ag"
+agy_back '^agy --conversation conv-agy-1 --dangerously-skip-permissions \|' && ok "plan mode, and it asks you: bypass starts at once, on the same chat" \
+  || bad "plan mode, and it asks you: bypass starts at once, on the same chat" "$(tail -n 2 "$H/started.log")"
+is "... with nothing left waiting, and the turn that was cut off marked as over" "$(agy_runs) [$(agy_due)] [$(tm display -p -t "$ag" '#{@state}')]" "$((n + 1)) [] []"
+agy_screen '>' '? for shortcuts'; sb "$A" --btab "$ag"; agy_back '^agy --conversation conv-agy-1 \|' || bad "out of bypass again, for the next checks" "$(tail -n 2 "$H/started.log")"
+n=$(agy_runs); tm set -p -t "$ag" @busy 1; agy_screen '>' 'esc to cancel plan · N'; sb "$A" --btab "$ag"; sleep 0.5
+is "(at work with no question: the switch waits, as above)" "$(agy_runs) $(agy_due)" "$n bypass"
+agy_screen '  1. Yes, accept ↑/↓ Navigate' 'esc to cancel'; sb "$A" --btab "$ag"
+agy_back '^agy --conversation conv-agy-1 --dangerously-skip-permissions \|' && ok "the switch waits, then it asks you: the key starts bypass at once, and does not take it back" \
+  || bad "the switch waits, then it asks you: the key starts bypass at once, and does not take it back" "runs $(agy_runs)/$n due=[$(agy_due)] $(tail -n 2 "$H/started.log")"
+is "... once" "$(agy_runs) [$(agy_due)]" "$((n + 1)) []"
+n=$(agy_runs); tm set -p -t "$ag" @busy 1; agy_screen '> 1. Yes, go on ↑/↓ Navigate' 'esc to cancel'; sb "$A" --btab "$ag"; sleep 0.5
+is "in bypass it has no such question (that one is the agent's own): the switch back waits, as at any work" "$(agy_runs) $(agy_due)" "$n off"
+sb "$A" --btab "$ag"; sleep 0.5
+is "... and the key again takes it back" "$(agy_runs) [$(agy_due)]" "$n []"
+tm set -p -t "$ag" @busy 0; agy_screen '>' '? for shortcuts'; sb "$A" --btab "$ag"; agy_back '^agy --conversation conv-agy-1 \|' || bad "out of bypass again, for the next checks" "$(tail -n 2 "$H/started.log")"
+n=$(agy_runs)
 # A message queued behind the turn: the mode line starts "Press up to edit queued messages", not "esc to cancel"
 tm set -p -t "$ag" @busy 0; agy_screen '>' 'edit queued messages plan · N'; sb "$A" --btab "$ag"; sleep 0.5
 is "a message queued behind the turn, and no mark: at work all the same, the switch waits" "$(agy_runs) $(agy_due)" "$n bypass"
