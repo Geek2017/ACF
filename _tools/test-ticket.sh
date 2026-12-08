@@ -461,11 +461,15 @@ rs = tickets.set_pane_role('$REPO', '%2', 'lead', agent='@swe_promoted', actor='
 assert rs['cleared_panes'] == ['%1'] and panes[0]['role'] == '' and panes[1]['role'] == 'lead'
 assert tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_agent'] == '@swe_promoted'
 
-# Alt+R role-menu and Alt+B board-menu build valid display-menu argv
+# Alt+R role-menu and Alt+B board-menu build valid display-menu argv and silence run-shell stdout (no tmux view-mode hijack)
 rm = tickets.build_role_menu_args('c1', '%2', '$REPO', current_role='lead', agent='@swe_promoted', db='$AFC_TICKETS_DB')
 bm = tickets.build_board_menu_args('c1', '%2', '$REPO', db='$AFC_TICKETS_DB')
 assert rm[0] == 'display-menu' and any('Assign QA / White-Hat' in x for x in rm) and any('Spawn SWE + QA/Sec' in x for x in rm)
 assert bm[0] == 'display-menu' and any('Jump to oldest waiting' in x for x in bm)
+for menu_argv in (rm, bm):
+    for item in menu_argv:
+        if item.startswith('run-shell '):
+            assert '>/dev/null 2>&1' in item, f'unsilenced run-shell: {item}'
 print('OK')
 " 2>&1)
 [[ "$sp_ok" == "OK" ]] \

@@ -1707,18 +1707,18 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     return [
         "display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title,
         "Assign Lead (auto-handoff from prev Lead)", "l",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} lead{ag_flag}\"",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} lead{ag_flag} >/dev/null 2>&1\"",
         "Assign SWE (execution only — no re-plan)", "s",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} swe\"",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} swe >/dev/null 2>&1\"",
         "Assign QA / White-Hat SecOps", "q",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} qa\"",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} qa >/dev/null 2>&1\"",
         "Clear role (solo agent)", "c",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} clear\"",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} clear >/dev/null 2>&1\"",
         "",
         "Spawn SWE + QA/Sec splits (2 workers)", "w",
-        f"run-shell -b \"{base} spawn --pane {_sh_quote(pane_id)} --role user\"",
+        f"run-shell -b \"{base} spawn --pane {_sh_quote(pane_id)} --role user >/dev/null 2>&1\"",
         toggle_lbl, "t",
-        f"run-shell -b \"{base} {toggle_cmd}\"",
+        f"run-shell -b \"{base} {toggle_cmd} >/dev/null 2>&1\"",
     ]
 
 
@@ -1764,5 +1764,5 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
 
     toggle_cmd = "off" if wf_on else "on"
     toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
-    args += ["", toggle_lbl, "t", f"run-shell -b \"{base} {toggle_cmd}\""]
+    args += ["", toggle_lbl, "t", f"run-shell -b \"{base} {toggle_cmd} >/dev/null 2>&1\""]
     return args
