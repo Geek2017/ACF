@@ -483,9 +483,9 @@ print('OK')
 [[ "$sp_ok" == "OK" ]] \
   && ok "Lead spawner creates 2 splits (SWE+QA/Sec) with zero duplicates, role-set syncs/clears Lead, Alt+R/Alt+B menus valid" || bad "spawn/menus" "$sp_ok"
 
-# Regression: paths containing '$$' (like $$AFocus) and '#' must survive tmux bindings, resolve_pane_cwd, and display-menu run-shell intact
+# Regression: paths containing '$$' (like $$AFocus) and '#' must survive tmux bindings, resolve_pane_cwd, and REAL tmux display-menu execution intact
 dollar_ok=$(HERE_DIR="$HERE" T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" python3 -I - <<'PY' 2>&1
-import os, sqlite3, subprocess, sys
+import fcntl, os, pty, shutil, sqlite3, struct, subprocess, sys, termios, time
 sys.path.insert(0, os.environ["LIB_DIR"])
 import tickets
 
@@ -493,11 +493,17 @@ here = os.environ["HERE_DIR"]
 tdir = os.environ["T_DIR"]
 tbin = os.environ["TICKET_BIN"]
 
-# 1. tmux.conf must never pass double-quoted #{pane_current_path} to afc-ticket role-menu / board-menu
+# 1. tmux.conf must bind M-r & M-b in root + copy-mode and never pass pane_current_path
 tconf = open(os.path.join(here, "tmux", "tmux.conf"), encoding="utf-8").read()
+cm_r = cm_b = False
 for line in tconf.splitlines():
     if "afc-ticket role-menu" in line or "afc-ticket board-menu" in line:
         assert "pane_current_path" not in line, f"unsafe pane_current_path in tmux.conf: {line}"
+    if "bind -T copy-mode" in line and "M-r" in line and "afc-ticket role-menu" in line:
+        cm_r = True
+    if "bind -T copy-mode" in line and "M-b" in line and "afc-ticket board-menu" in line:
+        cm_b = True
+assert cm_r and cm_b, "M-r / M-b missing copy-mode bindings in tmux.conf"
 
 # 2. Real dir containing literal $$AFocus and #hash
 drepo = os.path.join(tdir, "$$AFocus", "sub#1")
@@ -513,27 +519,82 @@ def fake_tmux_dollar(args, timeout=5):
 assert tickets.resolve_pane_cwd("%99", tmux_runner=fake_tmux_dollar) == drepo
 assert tickets.resolve_pane_cwd("", pane_pid="", fallback_cwd=drepo) == drepo
 
-# 3. build_role_menu_args / build_board_menu_args produce tmux+sh-safe run-shell command that executes against exact $$AFocus repo
+# 3. Menu label escaping: #(...) in ticket title must be escaped as ##(...) so tmux never executes it
+pwn_file = os.path.join(tdir, "pwned")
+tickets.add_ticket(drepo, f"Fix #(touch {pwn_file})", size="normal", lane="ui", accept="ok", actor="user", role="user", db=ddb)
 rm = tickets.build_role_menu_args("c1", "%99", drepo, current_role="lead", agent="@goat", db=ddb)
 bm = tickets.build_board_menu_args("c1", "%99", drepo, db=ddb)
+assert any("##(" in x for x in bm), f"ticket title '#' not tmux-escaped: {bm}"
 toggle_item = bm[-1]
 assert toggle_item.startswith('run-shell -b "') and toggle_item.endswith('"')
+assert "\\$\\$AFocus" in toggle_item, f"$$ not tmux-escaped as \\$\\$: {toggle_item}"
 assert "##" in toggle_item, f"hash not tmux-escaped: {toggle_item}"
-# Simulate tmux unescaping of "..." then /bin/sh -c execution
-inner = toggle_item[len('run-shell -b "'):-1]
-inner = inner.replace("##", "#").replace('\\"', '"').replace("\\\\", "\\")
-inner = inner.replace(os.path.join(tickets.real_home(), ".local", "bin", "afc-ticket"), tbin)
-r = subprocess.run(["/bin/sh", "-c", inner], capture_output=True, text=True)
-assert r.returncode == 0, f"shell exec failed: {r.returncode} {r.stderr}"
+
+# 4. REAL sandboxed tmux PTY test: open actual display-menu and press 't' against $$AFocus/sub#1
+tmux_bin = shutil.which("tmux")
+if tmux_bin:
+    sock = f"afc-ticket-pty-{os.getpid()}"
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    attach = None
+    try:
+        env = dict(os.environ, TERM="xterm-256color")
+        env.pop("TMUX", None)
+        env.pop("TMUX_PANE", None)
+        subprocess.run([tmux_bin, "-L", sock, "new-session", "-d", "-s", "s1", "-c", drepo], env=env, check=True)
+        pid = subprocess.check_output([tmux_bin, "-L", sock, "display-message", "-p", "-t", "s1", "#{pane_id}"], env=env, text=True).strip()
+        attach = subprocess.Popen(
+            [tmux_bin, "-L", sock, "attach-session", "-t", "s1"],
+            stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
+        )
+        client = ""
+        for _ in range(30):
+            out = subprocess.check_output([tmux_bin, "-L", sock, "list-clients", "-F", "#{client_name}"], env=env, text=True).strip()
+            if out:
+                client = out.splitlines()[0]
+                break
+            time.sleep(0.1)
+        assert client, "sandbox tmux client failed to attach"
+        bm_live = tickets.build_board_menu_args(client, pid, drepo, db=ddb)
+        # Point menu action at repo bin/afc-ticket (tmux-escaped too, since repo path itself may contain $$)
+        tk_installed = tickets._tmux_dq_escape(os.path.join(tickets.real_home(), ".local", "bin", "afc-ticket"))
+        bm_live = [x.replace(tk_installed, tickets._tmux_dq_escape(tbin)) for x in bm_live]
+        r = subprocess.run([tmux_bin, "-L", sock] + bm_live, env=env, capture_output=True, text=True)
+        assert r.returncode == 0, f"display-menu failed: {r.stderr}"
+        time.sleep(0.25)
+        os.write(master, b"t")
+        for _ in range(30):
+            if tickets.get_project_config(drepo, db=ddb)["enabled"] is False:
+                break
+            time.sleep(0.1)
+    finally:
+        if attach:
+            attach.terminate()
+            try: attach.wait(timeout=2)
+            except Exception: attach.kill()
+        os.close(master); os.close(slave)
+        subprocess.run([tmux_bin, "-L", sock, "kill-server"], capture_output=True)
+
 cfg = tickets.get_project_config(drepo, db=ddb)
 assert cfg["project"] == os.path.realpath(drepo) and cfg["enabled"] is False, f"wrong project or state: {cfg}"
 rows = [x[0] for x in sqlite3.connect(ddb).execute("SELECT project FROM project_config").fetchall()]
 assert rows == [os.path.realpath(drepo)], f"phantom rows created: {rows}"
+assert not os.path.exists(pwn_file), "unescaped #(...) in ticket title executed!"
+
+# 5. Lead pane auto-actor inference: Lead's own TMUX_PANE succeeds without --actor; other pane fails closed
+tickets.set_enabled(drepo, True, actor="user", db=ddb)
+tickets.assign_lead(drepo, "@goat", pane="%77", actor="user", db=ddb)
+env_ok = dict(os.environ, TMUX_PANE="%77", AFC_TICKETS_DB=ddb)
+r_ok = subprocess.run([tbin, "--cwd", drepo, "add", "Lead auto-actor test", "--accept", "ok"], env=env_ok, capture_output=True, text=True)
+assert r_ok.returncode == 0, f"Lead own-pane add failed: {r_ok.stderr}"
+env_bad = dict(os.environ, TMUX_PANE="%88", AFC_TICKETS_DB=ddb)
+r_bad = subprocess.run([tbin, "--cwd", drepo, "add", "Non-lead blocked", "--accept", "ok"], env=env_bad, capture_output=True, text=True)
+assert r_bad.returncode != 0 and "requires --actor" in r_bad.stderr, f"Non-lead was not refused: {r_bad.returncode} {r_bad.stderr}"
 print("OK")
 PY
 )
 [[ "$dollar_ok" == "OK" ]] \
-  && ok "paths with literal \$\$AFocus and # survive tmux.conf, resolve_pane_cwd, and display-menu execution with zero phantom rows" || bad "dollar-path regression" "$dollar_ok"
+  && ok "real tmux PTY display-menu preserves \$\$AFocus and #, blocks #(cmd), copy-mode bound, and infers Lead pane actor" || bad "dollar-path regression" "$dollar_ok"
 
 # Test v1 -> v2 schema migration on an existing v1 DB
 mig_ok=$(python3 -I -c "

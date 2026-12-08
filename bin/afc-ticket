@@ -270,6 +270,22 @@ def _notify_tmux(msg, duration_ms=3500):
     tickets._default_tmux_run(["display-message", "-d", str(int(duration_ms)), str(msg)], timeout=3)
 
 
+def _infer_lead_actor(cwd, actor, role, db=None):
+    """If actor is omitted on a lead-role command from the assigned Lead's own tmux pane, infer lead_agent."""
+    if actor or (role or "").strip().lower() != "lead":
+        return actor
+    cur_pane = (os.environ.get("TMUX_PANE") or "").strip()
+    if not cur_pane:
+        return actor
+    try:
+        cfg = tickets.get_project_config(cwd, db=db)
+        if cfg["lead_pane"] and cfg["lead_pane"] == cur_pane and cfg["lead_agent"]:
+            return cfg["lead_agent"]
+    except tickets.TicketError:
+        pass
+    return actor
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
@@ -312,9 +328,10 @@ def main(argv):
             res = tickets.sec_check(cwd, ns.id, target=ns.target, note=ns.note, actor=ns.actor, role=ns.role, db=db)
             _out(res, as_json, lambda d: print(f"#{d['id']} sec_checked=True {d['sec_notes']}"))
         elif cmd == "spawn":
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
             res = tickets.spawn_workers(
                 cwd, lead_pane=ns.pane, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
-                actor=ns.actor, role=ns.role, dry_run=ns.dry_run, db=db,
+                actor=act, role=ns.role, dry_run=ns.dry_run, db=db,
             )
             _out(res, as_json, lambda d: print(
                 f"Lead={d['lead_pane']}  SWE={d['swe_pane'] or '-'}  QA/Sec={d['qa_pane'] or '-'}"
@@ -386,9 +403,10 @@ def main(argv):
                 )
                 _out(res, as_json, _print_handoff)
         elif cmd == "add":
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
             res = tickets.add_ticket(
                 cwd, ns.title, size=ns.size, lane=ns.lane, accept=ns.accept,
-                depends_on=_parse_deps(ns.depends_on), actor=ns.actor, role=ns.role, db=db,
+                depends_on=_parse_deps(ns.depends_on), actor=act, role=ns.role, db=db,
             )
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "list":
@@ -419,13 +437,16 @@ def main(argv):
             res = tickets.release_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, reason=ns.reason, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "reclaim":
-            res = tickets.reclaim_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            res = tickets.reclaim_ticket(cwd, ns.id, actor=act, role=ns.role, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "ready-qa":
-            res = tickets.ready_qa(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            res = tickets.ready_qa(cwd, ns.id, actor=act, role=ns.role, workdir=ns.workdir, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "inline-fix":
-            res = tickets.inline_fix(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            res = tickets.inline_fix(cwd, ns.id, actor=act, role=ns.role, workdir=ns.workdir, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "qa-pass":
             res = tickets.qa_pass(
@@ -437,16 +458,19 @@ def main(argv):
             res = tickets.qa_fail(cwd, ns.id, repro=ns.repro, actor=ns.actor, role=ns.role, is_sec=ns.is_sec, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "approve":
-            res = tickets.approve_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, note=ns.note, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            res = tickets.approve_ticket(cwd, ns.id, actor=act, role=ns.role, workdir=ns.workdir, note=ns.note, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "reject":
-            res = tickets.reject_ticket(cwd, ns.id, note=ns.note, actor=ns.actor, role=ns.role, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            res = tickets.reject_ticket(cwd, ns.id, note=ns.note, actor=act, role=ns.role, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "unblock":
             res = tickets.unblock_ticket(cwd, ns.id, note=ns.note, actor=ns.actor, role=ns.role, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "cancel":
-            res = tickets.cancel_ticket(cwd, ns.id, reason=ns.reason, actor=ns.actor, role=ns.role, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            res = tickets.cancel_ticket(cwd, ns.id, reason=ns.reason, actor=act, role=ns.role, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         else:
             print(f"afc-ticket: unknown command '{cmd}'", file=sys.stderr)

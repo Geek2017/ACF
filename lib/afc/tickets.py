@@ -1750,7 +1750,18 @@ def _sh_quote(s):
 
 def _tmux_dq_escape(s):
     """Escape a shell command string for embedding inside tmux double-quoted run-shell -b \"...\"."""
-    return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("#", "##")
+    return (
+        str(s)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("#", "##")
+    )
+
+
+def _tmux_fmt_escape(s):
+    """Escape '#' in tmux display-menu titles/labels so dynamic text cannot trigger tmux formats or #(...)."""
+    return str(s).replace("#", "##")
 
 
 def _menu_run_shell(sh_cmd):
@@ -1762,7 +1773,7 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     """Build tmux display-menu argv for Alt+R role picker & workflow toggle."""
     cfg = get_project_config(cwd, db=db)
     cur_r = (current_role or "").strip().lower() or "solo"
-    lead_lbl = cfg["lead_agent"] or "none"
+    lead_lbl = _tmux_fmt_escape(cfg["lead_agent"] or "none")
     wf_on = bool(cfg["enabled"])
     tk_bin = os.path.join(real_home(), ".local", "bin", "afc-ticket")
     db_flag = f" --db {_sh_quote(db)}" if db else ""
@@ -1815,8 +1826,9 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
         w0 = waiting[0]
         jump_pane = w0.get("owner_pane") or st.get("lead_pane") or ""
         if jump_pane:
+            wtitle = _tmux_fmt_escape(w0["title"][:34])
             args += [
-                f"Jump to oldest waiting: #{w0['id']} [{w0['status']}] {w0['title'][:34]}", "j",
+                f"Jump to oldest waiting: ##{w0['id']} [{w0['status']}] {wtitle}", "j",
                 f"select-pane -t {_sh_quote(jump_pane)}",
                 "",
             ]
@@ -1826,7 +1838,8 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
     else:
         for idx, t in enumerate(open_rows[:12]):
             key = str(idx + 1) if idx < 9 else ""
-            lbl = f"#{t['id']} [{t['status']}] {t['lane']}/{t['size']} {t['title'][:36]}"
+            ttitle = _tmux_fmt_escape(t["title"][:36])
+            lbl = f"##{t['id']} [{t['status']}] {t['lane']}/{t['size']} {ttitle}"
             tpane = t.get("owner_pane") or (st.get("lead_pane") if t["status"] == "wait_user" else "")
             cmd = f"select-pane -t {_sh_quote(tpane)}" if tpane else ""
             args += [lbl, key, cmd]
