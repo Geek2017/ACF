@@ -1535,8 +1535,66 @@ def _list_window_panes(pane_id, tmux_runner=None):
     return panes
 
 
+def clear_lead(cwd, pane_id="", actor="user", db=None):
+    """Clear assigned Lead in tickets.db (when pane_id is set, only if it matches current lead_pane)."""
+    proj = project_root(cwd)
+    pid_filter = (pane_id or "").strip()
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            prev_lead = (cfg["lead_agent"] or "").strip()
+            prev_pane = (cfg["lead_pane"] or "").strip()
+            if not prev_lead and not prev_pane:
+                conn.execute("COMMIT")
+                return False
+            if pid_filter and prev_pane and prev_pane != pid_filter:
+                conn.execute("COMMIT")
+                return False
+            conn.execute(
+                """
+                UPDATE project_config
+                SET lead_agent = '', lead_pane = '', lead_assigned_at = 0,
+                    lead_handoff_note = '', updated_at = ?
+                WHERE project = ?
+                """,
+                (now, proj),
+            )
+            _log_event(
+                conn, proj, None, "lead_clear",
+                from_status=prev_lead, to_status="",
+                actor=actor or "user", role="user",
+                detail=f"{prev_lead or '(none)'} -> (unassigned)", now=now,
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def resolve_pane_cwd(pane_id="", pane_pid="", fallback_cwd="", tmux_runner=None):
+    """Resolve pane working directory without shell expansion (safe for paths containing '$$' like $$AFocus)."""
+    pid_str = (pane_id or "").strip()
+    if pid_str:
+        run = tmux_runner or _default_tmux_run
+        rc, out, _ = run(["display-message", "-p", "-t", pid_str, "#{pane_current_path}"])
+        if rc == 0 and out and os.path.isdir(out):
+            return out
+    ppid = str(pane_pid or "").strip()
+    if ppid.isdigit():
+        try:
+            p = os.readlink(f"/proc/{ppid}/cwd")
+            if p and os.path.isdir(p):
+                return p
+        except OSError:
+            pass
+    return fallback_cwd or os.getcwd()
+
+
 def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runner=None, db=None):
-    """Set or clear tmux @role on pane_id; when setting 'lead', clears prior Lead pane and syncs tickets.db."""
+    """Set or clear tmux @role on pane_id; when setting/clearing 'lead', syncs tickets.db."""
     rv = (role_val or "").strip().lower()
     if rv not in ("lead", "swe", "qa", "clear"):
         raise TicketError(f"invalid pane role '{role_val}' (valid: lead, swe, qa, clear)")
@@ -1552,7 +1610,8 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
         rc, _, err = run(["set", "-pu", "-t", pid_str, "@role"])
         if rc != 0:
             raise TicketError(f"failed to clear @role on {pid_str}: {err}")
-        return {"pane_id": pid_str, "role": "", "cleared_panes": [], "handoff": None}
+        cleared_lead = clear_lead(cwd, pane_id=pid_str, actor=actor or "user", db=db)
+        return {"pane_id": pid_str, "role": "", "cleared_panes": [], "cleared_lead": cleared_lead, "handoff": None}
 
     resolved_agent = (agent or "").strip()
     if rv == "lead":
@@ -1689,6 +1748,16 @@ def _sh_quote(s):
     return "'" + str(s).replace("'", "'\"'\"'") + "'"
 
 
+def _tmux_dq_escape(s):
+    """Escape a shell command string for embedding inside tmux double-quoted run-shell -b \"...\"."""
+    return str(s).replace("\\", "\\\\").replace('"', '\\"').replace("#", "##")
+
+
+def _menu_run_shell(sh_cmd):
+    """Build a display-menu run-shell -b action that preserves literal $$ / # / quotes and suppresses stdout."""
+    return f'run-shell -b "{_tmux_dq_escape(sh_cmd)} >/dev/null 2>&1"'
+
+
 def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=None):
     """Build tmux display-menu argv for Alt+R role picker & workflow toggle."""
     cfg = get_project_config(cwd, db=db)
@@ -1697,7 +1766,7 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     wf_on = bool(cfg["enabled"])
     tk_bin = os.path.join(real_home(), ".local", "bin", "afc-ticket")
     db_flag = f" --db {_sh_quote(db)}" if db else ""
-    base = f"{_sh_quote(tk_bin)} --cwd {_sh_quote(cwd)}{db_flag}"
+    base = f"{_sh_quote(tk_bin)} --notify --cwd {_sh_quote(cwd)}{db_flag}"
     ag_flag = f" --agent {_sh_quote(agent)}" if agent else ""
 
     title = f"#[align=centre] Role: {cur_r.upper()} · Lead: {lead_lbl} · Ticket: {'ON' if wf_on else 'OFF'} "
@@ -1707,18 +1776,18 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     return [
         "display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title,
         "Assign Lead (auto-handoff from prev Lead)", "l",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} lead{ag_flag} >/dev/null 2>&1\"",
+        _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} lead{ag_flag}"),
         "Assign SWE (execution only — no re-plan)", "s",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} swe >/dev/null 2>&1\"",
+        _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} swe"),
         "Assign QA / White-Hat SecOps", "q",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} qa >/dev/null 2>&1\"",
+        _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} qa"),
         "Clear role (solo agent)", "c",
-        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} clear >/dev/null 2>&1\"",
+        _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} clear"),
         "",
         "Spawn SWE + QA/Sec splits (2 workers)", "w",
-        f"run-shell -b \"{base} spawn --pane {_sh_quote(pane_id)} --role user >/dev/null 2>&1\"",
+        _menu_run_shell(f"{base} spawn --pane {_sh_quote(pane_id)} --role user"),
         toggle_lbl, "t",
-        f"run-shell -b \"{base} {toggle_cmd} >/dev/null 2>&1\"",
+        _menu_run_shell(f"{base} {toggle_cmd}"),
     ]
 
 
@@ -1728,7 +1797,7 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
     c = st["counts"]
     tk_bin = os.path.join(real_home(), ".local", "bin", "afc-ticket")
     db_flag = f" --db {_sh_quote(db)}" if db else ""
-    base = f"{_sh_quote(tk_bin)} --cwd {_sh_quote(cwd)}{db_flag}"
+    base = f"{_sh_quote(tk_bin)} --notify --cwd {_sh_quote(cwd)}{db_flag}"
     wf_on = bool(st["enabled"])
 
     title = (
@@ -1764,5 +1833,5 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
 
     toggle_cmd = "off" if wf_on else "on"
     toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
-    args += ["", toggle_lbl, "t", f"run-shell -b \"{base} {toggle_cmd} >/dev/null 2>&1\""]
+    args += ["", toggle_lbl, "t", _menu_run_shell(f"{base} {toggle_cmd}")]
     return args

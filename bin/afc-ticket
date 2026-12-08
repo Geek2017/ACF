@@ -110,6 +110,7 @@ def _build_parser():
     common.add_argument("--cwd", default=argparse.SUPPRESS)
     common.add_argument("--db", default=argparse.SUPPRESS)
     common.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    common.add_argument("--notify", action="store_true", dest="notify", default=argparse.SUPPRESS)
 
     p = argparse.ArgumentParser(prog="afc-ticket", add_help=True, parents=[common])
     sub = p.add_subparsers(dest="cmd")
@@ -153,6 +154,7 @@ def _build_parser():
     sp_bmenu = sub.add_parser("board-menu", parents=[common])
     sp_bmenu.add_argument("client")
     sp_bmenu.add_argument("pane_id")
+    sp_bmenu.add_argument("pane_pid_or_cwd", nargs="?", default="")
     sp_bmenu.add_argument("menu_cwd", nargs="?", default="")
 
     sp_sec = sub.add_parser("sec-check", parents=[common])
@@ -264,6 +266,10 @@ def _build_parser():
     return p
 
 
+def _notify_tmux(msg, duration_ms=3500):
+    tickets._default_tmux_run(["display-message", "-d", str(int(duration_ms)), str(msg)], timeout=3)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip())
@@ -282,15 +288,20 @@ def main(argv):
     cwd = getattr(ns, "cwd", None) or os.getcwd()
     db = getattr(ns, "db", None)
     as_json = bool(getattr(ns, "as_json", False))
+    notify = bool(getattr(ns, "notify", False))
 
     try:
         cmd = ns.cmd
         if cmd in ("on", "enable"):
             res = tickets.set_enabled(cwd, True, actor=ns.actor, db=db)
             _out(res, as_json, lambda d: print(f"ticket workflow ON ({d['project']})"))
+            if notify:
+                _notify_tmux(f"Ticket workflow ON ({os.path.basename(res['project'])})", 2500)
         elif cmd in ("off", "disable"):
             res = tickets.set_enabled(cwd, False, actor=ns.actor, db=db)
             _out(res, as_json, lambda d: print(f"ticket workflow OFF ({d['project']})"))
+            if notify:
+                _notify_tmux(f"Ticket workflow OFF ({os.path.basename(res['project'])})", 2500)
         elif cmd == "set-gate":
             res = tickets.set_gate(cwd, ns.gate_cmd, actor=ns.actor, db=db)
             _out(res, as_json, lambda d: print(f"gate_cmd = {d['gate_cmd'] or '(cleared)'}"))
@@ -309,13 +320,18 @@ def main(argv):
                 f"Lead={d['lead_pane']}  SWE={d['swe_pane'] or '-'}  QA/Sec={d['qa_pane'] or '-'}"
                 + (" (dry-run)" if d.get("dry_run") else "")
             ))
+            if notify and not res.get("dry_run"):
+                _notify_tmux(f"Splits ready: SWE={res['swe_pane'] or '-'} QA/Sec={res['qa_pane'] or '-'}", 3000)
         elif cmd == "role-set":
             res = tickets.set_pane_role(
                 cwd, ns.pane_id, ns.role_val, agent=ns.agent, actor=ns.actor, note=ns.note, db=db,
             )
             _out(res, as_json, lambda d: print(f"{d['pane_id']} @role = {d['role'] or '(cleared)'}"))
+            if notify:
+                lbl = res["role"].upper() if res["role"] else "SOLO (cleared)"
+                _notify_tmux(f"Pane {res['pane_id']} role: {lbl}", 2500)
         elif cmd == "role-menu":
-            mcwd = ns.menu_cwd or cwd
+            mcwd = ns.menu_cwd or tickets.resolve_pane_cwd(ns.pane_id, pane_pid=ns.pane_pid, fallback_cwd=cwd)
             cur_role = ns.role
             cur_agent = ns.agent
             if not cur_role or not cur_agent:
@@ -333,14 +349,21 @@ def main(argv):
             )
             rc, _, err = tickets._default_tmux_run(argv_menu, timeout=10)
             if rc != 0:
-                print(f"afc-ticket: {err or 'display-menu failed'}", file=sys.stderr)
+                msg = f"afc-ticket: {err or 'display-menu failed'}"
+                print(msg, file=sys.stderr)
+                _notify_tmux(msg, 4000)
                 return 1
         elif cmd == "board-menu":
-            mcwd = ns.menu_cwd or cwd
+            p3 = (ns.pane_pid_or_cwd or "").strip()
+            pane_pid = p3 if p3.isdigit() else ""
+            explicit_cwd = ns.menu_cwd or ("" if p3.isdigit() else p3)
+            mcwd = explicit_cwd or tickets.resolve_pane_cwd(ns.pane_id, pane_pid=pane_pid, fallback_cwd=cwd)
             argv_menu = tickets.build_board_menu_args(ns.client, ns.pane_id, mcwd, db=db)
             rc, _, err = tickets._default_tmux_run(argv_menu, timeout=10)
             if rc != 0:
-                print(f"afc-ticket: {err or 'display-menu failed'}", file=sys.stderr)
+                msg = f"afc-ticket: {err or 'display-menu failed'}"
+                print(msg, file=sys.stderr)
+                _notify_tmux(msg, 4000)
                 return 1
         elif cmd == "lead":
             if ns.lead_action == "show":
@@ -430,6 +453,8 @@ def main(argv):
             return 2
     except tickets.TicketError as e:
         print(f"afc-ticket: {e}", file=sys.stderr)
+        if notify:
+            _notify_tmux(f"afc-ticket error: {e}", 5000)
         return 1
     return 0
 

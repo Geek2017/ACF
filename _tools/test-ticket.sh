@@ -470,10 +470,70 @@ for menu_argv in (rm, bm):
     for item in menu_argv:
         if item.startswith('run-shell '):
             assert '>/dev/null 2>&1' in item, f'unsilenced run-shell: {item}'
+            assert '--notify' in item, f'missing --notify: {item}'
+
+# role-set clear on non-Lead pane (%3) leaves Lead intact; clear on Lead pane (%2) clears Lead in tickets.db
+rc_qa = tickets.set_pane_role('$REPO', '%3', 'clear', actor='user', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert rc_qa['cleared_lead'] is False and tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_agent'] == '@swe_promoted'
+rc_lead = tickets.set_pane_role('$REPO', '%2', 'clear', actor='user', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert rc_lead['cleared_lead'] is True and tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_agent'] == ''
+assert tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_pane'] == ''
 print('OK')
 " 2>&1)
 [[ "$sp_ok" == "OK" ]] \
-  && ok "Lead spawner creates 2 splits (SWE+QA/Sec) with zero duplicates, role-set syncs Lead, Alt+R/Alt+B menus valid" || bad "spawn/menus" "$sp_ok"
+  && ok "Lead spawner creates 2 splits (SWE+QA/Sec) with zero duplicates, role-set syncs/clears Lead, Alt+R/Alt+B menus valid" || bad "spawn/menus" "$sp_ok"
+
+# Regression: paths containing '$$' (like $$AFocus) and '#' must survive tmux bindings, resolve_pane_cwd, and display-menu run-shell intact
+dollar_ok=$(HERE_DIR="$HERE" T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" python3 -I - <<'PY' 2>&1
+import os, sqlite3, subprocess, sys
+sys.path.insert(0, os.environ["LIB_DIR"])
+import tickets
+
+here = os.environ["HERE_DIR"]
+tdir = os.environ["T_DIR"]
+tbin = os.environ["TICKET_BIN"]
+
+# 1. tmux.conf must never pass double-quoted #{pane_current_path} to afc-ticket role-menu / board-menu
+tconf = open(os.path.join(here, "tmux", "tmux.conf"), encoding="utf-8").read()
+for line in tconf.splitlines():
+    if "afc-ticket role-menu" in line or "afc-ticket board-menu" in line:
+        assert "pane_current_path" not in line, f"unsafe pane_current_path in tmux.conf: {line}"
+
+# 2. Real dir containing literal $$AFocus and #hash
+drepo = os.path.join(tdir, "$$AFocus", "sub#1")
+os.makedirs(drepo, exist_ok=True)
+subprocess.run(["git", "init", "-q", drepo], check=True)
+ddb = os.path.join(tdir, "dollar.db")
+
+# resolve_pane_cwd returns exact $$AFocus path without shell expansion
+def fake_tmux_dollar(args, timeout=5):
+    if args[0] == "display-message":
+        return 0, drepo, ""
+    return 1, "", "err"
+assert tickets.resolve_pane_cwd("%99", tmux_runner=fake_tmux_dollar) == drepo
+assert tickets.resolve_pane_cwd("", pane_pid="", fallback_cwd=drepo) == drepo
+
+# 3. build_role_menu_args / build_board_menu_args produce tmux+sh-safe run-shell command that executes against exact $$AFocus repo
+rm = tickets.build_role_menu_args("c1", "%99", drepo, current_role="lead", agent="@goat", db=ddb)
+bm = tickets.build_board_menu_args("c1", "%99", drepo, db=ddb)
+toggle_item = bm[-1]
+assert toggle_item.startswith('run-shell -b "') and toggle_item.endswith('"')
+assert "##" in toggle_item, f"hash not tmux-escaped: {toggle_item}"
+# Simulate tmux unescaping of "..." then /bin/sh -c execution
+inner = toggle_item[len('run-shell -b "'):-1]
+inner = inner.replace("##", "#").replace('\\"', '"').replace("\\\\", "\\")
+inner = inner.replace(os.path.join(tickets.real_home(), ".local", "bin", "afc-ticket"), tbin)
+r = subprocess.run(["/bin/sh", "-c", inner], capture_output=True, text=True)
+assert r.returncode == 0, f"shell exec failed: {r.returncode} {r.stderr}"
+cfg = tickets.get_project_config(drepo, db=ddb)
+assert cfg["project"] == os.path.realpath(drepo) and cfg["enabled"] is False, f"wrong project or state: {cfg}"
+rows = [x[0] for x in sqlite3.connect(ddb).execute("SELECT project FROM project_config").fetchall()]
+assert rows == [os.path.realpath(drepo)], f"phantom rows created: {rows}"
+print("OK")
+PY
+)
+[[ "$dollar_ok" == "OK" ]] \
+  && ok "paths with literal \$\$AFocus and # survive tmux.conf, resolve_pane_cwd, and display-menu execution with zero phantom rows" || bad "dollar-path regression" "$dollar_ok"
 
 # Test v1 -> v2 schema migration on an existing v1 DB
 mig_ok=$(python3 -I -c "
