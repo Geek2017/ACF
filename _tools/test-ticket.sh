@@ -464,20 +464,71 @@ st_file = '$T/global-settings'
 _os.environ['AGENTS_PROJECT_MODES'] = pm_file
 _os.environ['AGENTS_SETTINGS'] = st_file
 with open(st_file, 'w') as _f:
-    _f.write('lead-model neon\nlead-effort xhigh\nswe-model carbon\nswe-effort medium\nqa-model argon\nqa-effort high\n')
+    _f.write('lead-model agy:neon\nlead-effort xhigh\nswe-model agy:carbon\nswe-effort medium\nqa-model gemini:argon\nqa-effort high\n')
 with open(pm_file, 'w') as _f:
-    _json.dump({'$REPO': {'swe-model': 'carbon', 'swe-effort': 'medium', 'qa-model': 'gpt-6.2-astra', 'qa-effort': 'xhigh'}}, _f)
+    _json.dump({'$REPO': {'swe-model': 'agy:carbon', 'swe-effort': 'medium', 'qa-model': 'codex:6.2-astra', 'qa-effort': 'xhigh'}}, _f)
 rm_cfg = tickets.resolve_role_models('$REPO')
-assert rm_cfg['lead']['spec'] == 'neon' and rm_cfg['lead']['pane_what'] == 'agy-bypass' and rm_cfg['lead']['model'] == 'gemini-4-neon-xhigh' and rm_cfg['lead']['cli_effort'] == '' and rm_cfg['lead']['effort'] == 'xhigh'
-assert rm_cfg['swe']['spec'] == 'carbon' and rm_cfg['swe']['pane_what'] == 'agy-bypass' and rm_cfg['swe']['model'] == 'gemini-4-carbon-medium' and rm_cfg['swe']['cli_effort'] == '' and rm_cfg['swe']['effort'] == 'medium'
-assert rm_cfg['qa']['spec'] == 'gpt-6.2-astra' and rm_cfg['qa']['pane_what'] == 'codex-bypass' and rm_cfg['qa']['model'] == 'gpt-6.2-astra' and rm_cfg['qa']['cli_effort'] == 'xhigh'
-# Direct model aliases & effort rules (agy suffix-swap + carbon clamp, claude --effort, codex max->xhigh)
-assert tickets.parse_role_model_spec('neon') == ('agy-bypass', 'gemini-4-neon-high', 'neon')
-assert tickets.parse_role_model_spec('argon') == ('gemini-bypass', 'gemini-4-argon', 'argon')
-assert tickets.parse_role_model_spec('opus') == ('claude', 'claude-opus-5-5', 'opus')
+assert rm_cfg['lead']['spec'] == 'agy:neon' and rm_cfg['lead']['pane_what'] == 'agy-bypass' and rm_cfg['lead']['model'] == 'gemini-4-neon-xhigh' and rm_cfg['lead']['cli_effort'] == '' and rm_cfg['lead']['effort'] == 'xhigh'
+assert rm_cfg['swe']['spec'] == 'agy:carbon' and rm_cfg['swe']['pane_what'] == 'agy-bypass' and rm_cfg['swe']['model'] == 'gemini-4-carbon-medium' and rm_cfg['swe']['cli_effort'] == '' and rm_cfg['swe']['effort'] == 'medium'
+assert rm_cfg['qa']['spec'] == 'codex:astra' and rm_cfg['qa']['pane_what'] == 'codex-bypass' and rm_cfg['qa']['model'] == 'gpt-6.2-astra' and rm_cfg['qa']['cli_effort'] == 'xhigh'
+# Provider-qualified specs + bare aliases + GitHub Copilot + Claude rolling latest aliases
+assert tickets.parse_role_model_spec('neon') == ('agy-bypass', 'gemini-4-neon-high', 'agy:neon')
+assert tickets.parse_role_model_spec('gemini:argon') == ('gemini-bypass', 'gemini-4-argon', 'gemini:argon')
+assert tickets.parse_role_model_spec('claude:opus') == ('claude', 'opus', 'claude:opus')
+assert tickets.parse_role_model_spec('copilot:opus') == ('copilot-bypass', 'claude-opus-5.5', 'copilot:opus')
+assert tickets.parse_role_model_spec('copilot:neon') == ('copilot-bypass', 'gemini-4-neon', 'copilot:neon')
 assert tickets.apply_role_effort('agy-bypass', 'gemini-4-carbon-high', 'xhigh') == ('gemini-4-carbon-high', '')
-assert tickets.apply_role_effort('claude', 'claude-opus-5-5', 'max') == ('claude-opus-5-5', 'max')
+assert tickets.apply_role_effort('claude', 'opus', 'max') == ('opus', 'max')
 assert tickets.apply_role_effort('codex-bypass', 'gpt-6.2-astra', 'max') == ('gpt-6.2-astra', 'xhigh')
+assert tickets.apply_role_effort('copilot-bypass', 'claude-opus-5.5', 'high') == ('claude-opus-5.5', '')
+# Dynamic always-latest test: newer versions in provider catalogs auto-promote without code changes
+_dyn_dir = _os.path.join('$T', 'dyn_models')
+_os.makedirs(_dyn_dir, exist_ok=True)
+_cj = _os.path.join(_dyn_dir, 'claude.json')
+_cx = _os.path.join(_dyn_dir, 'codex.json')
+_mc = _os.path.join(_dyn_dir, 'models.json')
+open(_cj, 'w').write(_json.dumps({'additionalModelCostsCache': {
+    'claude-opus-4-8': {}, 'claude-opus-5-5': {}, 'claude-opus-6-0': {}, 'claude-opus-6-0[1m]': {}, 'claude-sonnet-6-0': {},
+}}))
+open(_cx, 'w').write(_json.dumps({'models': [
+    {'slug': 'gpt-6-astra', 'visibility': 'list'},
+    {'slug': 'gpt-6.2-astra', 'visibility': 'list'},
+    {'slug': 'gpt-7.0-astra', 'visibility': 'list'},
+    {'slug': 'gpt-7.1-sol', 'visibility': 'list'},
+]}))
+open(_mc, 'w').write(_json.dumps({
+    'agy': ['gemini-4-neon-high', 'gemini-5-neon-high', 'gemini-5-neon-xhigh', 'gemini-5-carbon-high', 'gemini-5-carbon-xhigh', 'claude-opus-6-0-high'],
+    'gemini': ['gemini-3.8-flash', 'gemini-5-flash', 'gemini-5-flash-preview'],
+    'copilot': ['claude-opus-5.5', 'claude-opus-6.0', 'claude-opus-6.0-fast', 'gpt-7.0-astra', 'grok-5.1'],
+}))
+_os.environ['AFC_CLAUDE_JSON'] = _cj
+_os.environ['AFC_CODEX_MODELS_CACHE'] = _cx
+_os.environ['AFC_MODEL_CACHE'] = _mc
+_os.environ['AFC_NO_MODEL_REFRESH'] = '1'
+try:
+    d_cl = tickets.describe_role_model_spec('claude:opus', effort='high')
+    assert d_cl['model'] == 'opus' and d_cl['rolling_alias'] is True and d_cl['latest_id'] == 'claude-opus-6-0' and d_cl['cli_effort'] == 'high'
+    d_pin = tickets.describe_role_model_spec('claude:claude-opus-4-8', effort='high')
+    assert d_pin['model'] == 'claude-opus-4-8' and d_pin['rolling_alias'] is False
+    d_an = tickets.describe_role_model_spec('agy:neon', effort='xhigh')
+    assert d_an['model'] == 'gemini-5-neon-xhigh' and d_an['cli_effort'] == ''
+    d_ac = tickets.describe_role_model_spec('agy:carbon', effort='xhigh')
+    assert d_ac['model'] == 'gemini-5-carbon-xhigh' and d_ac['cli_effort'] == ''
+    d_ao = tickets.describe_role_model_spec('agy:opus', effort='high')
+    assert d_ao['model'] == 'claude-opus-6-0-high'
+    d_cx = tickets.describe_role_model_spec('codex:astra', effort='max')
+    assert d_cx['model'] == 'gpt-7.0-astra' and d_cx['cli_effort'] == 'xhigh'
+    d_cs = tickets.describe_role_model_spec('codex:sol', effort='high')
+    assert d_cs['model'] == 'gpt-7.1-sol'
+    d_cp = tickets.describe_role_model_spec('copilot:opus', effort='high')
+    assert d_cp['model'] == 'claude-opus-6.0' and d_cp['cli_effort'] == ''
+    d_gk = tickets.describe_role_model_spec('copilot:grok', effort='high')
+    assert d_gk['model'] == 'grok-5.1'
+    d_gm = tickets.describe_role_model_spec('gemini:flash', effort='high')
+    assert d_gm['model'] == 'gemini-5-flash' and d_gm['cli_effort'] == ''
+finally:
+    for _ek in ('AFC_CLAUDE_JSON', 'AFC_CODEX_MODELS_CACHE', 'AFC_MODEL_CACHE', 'AFC_NO_MODEL_REFRESH'):
+        _os.environ.pop(_ek, None)
 # Invalid tool / model / effort refused fail-closed
 for bad_sp in ('bogus', 'claude:bad;rm'):
     try:

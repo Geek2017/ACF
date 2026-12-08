@@ -32,6 +32,10 @@ for _lib in (os.path.join(REPO_ROOT, "lib", "afc"), os.path.join(HOME, ".local",
     if _lib not in sys.path:
         sys.path.insert(0, _lib)
 import state as afc_state  # noqa: E402
+try:
+    import tickets as afc_tickets  # noqa: E402
+except Exception:
+    afc_tickets = None
 
 TMUX_BIN = afc_state.find_tmux_bin()
 
@@ -73,11 +77,46 @@ TAB_ABOUT = 4
 DOCTRINE_CHOICES = ["off", "mdmp", "f3ead", "ooda"]
 MODEL_CHOICES = ["off", "ooda", "first-principles", "six-hats", "80-20", "rca", "occam", "5x5"]
 ROLE_MODEL_CHOICES = [
-    "neon", "neon-xhigh", "carbon", "carbon-med", "hydrogen", "argon", "flash",
-    "opus", "sonnet", "fable", "haiku", "opus-4.8",
-    "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra",
-    "agy-opus", "agy-sonnet",
+    "agy:neon", "agy:carbon", "agy:hydrogen", "agy:opus", "agy:sonnet",
+    "claude:opus", "claude:sonnet", "claude:fable", "claude:haiku",
+    "codex:astra", "codex:sol", "codex:terra",
+    "gemini:neon", "gemini:carbon", "gemini:argon", "gemini:hydrogen", "gemini:flash",
+    "copilot:opus", "copilot:sonnet", "copilot:fable", "copilot:astra", "copilot:sol",
+    "copilot:neon", "copilot:carbon", "copilot:grok",
+    "opencode:default", "devin:default",
 ]
+ROLE_MODEL_NORM = {
+    "neon": "agy:neon", "neon-xhigh": "agy:neon", "carbon": "agy:carbon", "carbon-med": "agy:carbon",
+    "hydrogen": "agy:hydrogen", "argon": "gemini:argon", "flash": "gemini:flash",
+    "opus": "claude:opus", "sonnet": "claude:sonnet", "fable": "claude:fable",
+    "haiku": "claude:haiku",
+    "sol": "codex:sol", "astra": "codex:astra", "terra": "codex:terra",
+    "codex:6.2-sol": "codex:sol", "codex:6.2-astra": "codex:astra", "codex:6-astra": "codex:astra",
+    "gpt-6.2-sol": "codex:sol", "gpt-6.2-astra": "codex:astra", "gpt-6-astra": "codex:astra",
+    "agy-opus": "agy:opus", "agy-sonnet": "agy:sonnet",
+}
+_ROLE_EFFORT_PAIR = {
+    "lead-model": "lead-effort",
+    "swe-model": "swe-effort",
+    "qa-model": "qa-effort",
+}
+
+
+def _describe_role_model_hint(spec, effort="default", inherited=False):
+    """Return compact live-latest hint for Alt+M Config rows (e.g. '-> opus · latest: claude-opus-5-5')."""
+    if not afc_tickets or not spec:
+        return ""
+    try:
+        d = afc_tickets.describe_role_model_spec(spec, effort=effort, refresh=False)
+    except Exception:
+        return ""
+    prefix = f"inherits {d['spec']} -> " if inherited else "-> "
+    if d.get("rolling_alias"):
+        lid = d.get("latest_id") or d.get("model") or ""
+        return f"{prefix}{d['model']} (latest: {lid})"
+    if d.get("model"):
+        return f"{prefix}{d['model']} (latest)"
+    return f"{prefix}{d['pane_what']} (default)"
 ROLE_EFFORT_CHOICES = ["default", "low", "medium", "high", "xhigh", "max"]
 MODEL_SHORT = {
     "off": "off", "ooda": "ooda", "first-principles": "1st-pr",
@@ -97,11 +136,11 @@ CONFIG_SCHEMA = [
     ("local-first", "Fallback: show changes on localhost, commit/push after your OK", ["on", "off"], "on"),
     ("plan-execute", "Fallback: plan/analyze then auto-execute without approval stalls", ["on", "off"], "on"),
     ("security-fence", "Fallback: no guessing — ask first and hard-stop if unclear", ["on", "off"], "on"),
-    ("lead-model", "Fallback default LEAD model (neon/carbon/opus/sonnet/gpt-6.2-astra...)", ROLE_MODEL_CHOICES, "neon"),
+    ("lead-model", "Fallback default LEAD provider:model (agy/claude/codex/gemini/copilot)", ROLE_MODEL_CHOICES, "agy:neon"),
     ("lead-effort", "Fallback default LEAD reasoning effort (default/low/medium/high/xhigh/max)", ROLE_EFFORT_CHOICES, "xhigh"),
-    ("swe-model", "Fallback default SWE split model auto-spawned on execute", ROLE_MODEL_CHOICES, "carbon"),
+    ("swe-model", "Fallback default SWE split provider:model auto-spawned on execute", ROLE_MODEL_CHOICES, "agy:carbon"),
     ("swe-effort", "Fallback default SWE split reasoning effort on spawn", ROLE_EFFORT_CHOICES, "high"),
-    ("qa-model", "Fallback default QA/SEC split model auto-spawned on execute", ROLE_MODEL_CHOICES, "opus"),
+    ("qa-model", "Fallback default QA/SEC split provider:model auto-spawned on execute", ROLE_MODEL_CHOICES, "claude:opus"),
     ("qa-effort", "Fallback default QA/SEC split reasoning effort on spawn", ROLE_EFFORT_CHOICES, "high"),
     ("doctrine", "Fallback when pane & project inherit", DOCTRINE_CHOICES, "off"),
     ("mental-model", "Fallback when pane & project inherit", MODEL_CHOICES, "off"),
@@ -2578,11 +2617,11 @@ class MenuApp:
             "local-first": pick("", self.proj_modes.get("local-first"), self.settings.get("local-first", "on")),
             "plan-execute": pick("", self.proj_modes.get("plan-execute"), self.settings.get("plan-execute", "on")),
             "security-fence": pick("", self.proj_modes.get("security-fence"), self.settings.get("security-fence", "on")),
-            "lead-model": pick("", self.proj_modes.get("lead-model"), self.settings.get("lead-model", "neon")),
+            "lead-model": ROLE_MODEL_NORM.get(pick("", self.proj_modes.get("lead-model"), self.settings.get("lead-model", "agy:neon")), pick("", self.proj_modes.get("lead-model"), self.settings.get("lead-model", "agy:neon"))),
             "lead-effort": pick("", self.proj_modes.get("lead-effort"), self.settings.get("lead-effort", "xhigh")),
-            "swe-model": pick("", self.proj_modes.get("swe-model"), self.settings.get("swe-model", "carbon")),
+            "swe-model": ROLE_MODEL_NORM.get(pick("", self.proj_modes.get("swe-model"), self.settings.get("swe-model", "agy:carbon")), pick("", self.proj_modes.get("swe-model"), self.settings.get("swe-model", "agy:carbon"))),
             "swe-effort": pick("", self.proj_modes.get("swe-effort"), self.settings.get("swe-effort", "high")),
-            "qa-model": pick("", self.proj_modes.get("qa-model"), self.settings.get("qa-model", "opus")),
+            "qa-model": ROLE_MODEL_NORM.get(pick("", self.proj_modes.get("qa-model"), self.settings.get("qa-model", "claude:opus")), pick("", self.proj_modes.get("qa-model"), self.settings.get("qa-model", "claude:opus"))),
             "qa-effort": pick("", self.proj_modes.get("qa-effort"), self.settings.get("qa-effort", "high")),
         }
 
@@ -2632,19 +2671,19 @@ class MenuApp:
              "desc": "No guessing: ask first and hard-stop work whenever unclear",
              "choices": ["inherit", "on", "off"], "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-lead-model", "label": "LEAD Model", "field": "lead-model",
-             "desc": "Default LEAD model (neon, carbon, opus, sonnet, gpt-6.2-astra...)",
+             "desc": "Default LEAD provider:model (agy/claude/codex/gemini/copilot)",
              "choices": ["inherit"] + ROLE_MODEL_CHOICES, "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-lead-effort", "label": "LEAD Effort", "field": "lead-effort",
              "desc": "Default LEAD reasoning effort (low / medium / high / xhigh / max)",
              "choices": ["inherit"] + ROLE_EFFORT_CHOICES, "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-swe-model", "label": "SWE Model", "field": "swe-model",
-             "desc": "Default SWE split model auto-spawned on execute",
+             "desc": "Default SWE provider:model auto-spawned on execute",
              "choices": ["inherit"] + ROLE_MODEL_CHOICES, "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-swe-effort", "label": "SWE Effort", "field": "swe-effort",
              "desc": "Default SWE split reasoning effort auto-applied on spawn",
              "choices": ["inherit"] + ROLE_EFFORT_CHOICES, "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-qa-model", "label": "QA/SEC Model", "field": "qa-model",
-             "desc": "Default QA/SEC split model auto-spawned on execute",
+             "desc": "Default QA/SEC provider:model auto-spawned on execute",
              "choices": ["inherit"] + ROLE_MODEL_CHOICES, "default": "inherit"},
             {"scope": "project", "section": "project", "key": "proj-qa-effort", "label": "QA/SEC Effort", "field": "qa-effort",
              "desc": "Default QA/SEC split reasoning effort auto-applied on spawn",
@@ -2701,9 +2740,11 @@ class MenuApp:
         if sc == "pane":
             return self.pane_modes.get(it["field"], "inherit") or "inherit"
         if sc == "project":
-            return self.proj_modes.get(it["field"], "inherit") or "inherit"
+            val = self.proj_modes.get(it["field"], "inherit") or "inherit"
+            return ROLE_MODEL_NORM.get(val, val) if it["field"] in ("lead-model", "swe-model", "qa-model") else val
         if sc == "global":
-            return self.settings.get(it["field"], it["default"])
+            val = self.settings.get(it["field"], it["default"])
+            return ROLE_MODEL_NORM.get(val, val) if it["field"] in ("lead-model", "swe-model", "qa-model") else val
         return ""
 
     def _set_config_val(self, it, val):
@@ -4302,7 +4343,20 @@ class MenuApp:
                 desc_w = max(0, cw - 2 - key_w - val_w - 2)
                 key_s = trunc(it.get("label") or it["key"], key_w).ljust(key_w)
                 val_s = trunc(f"[{cur}]", val_w).ljust(val_w)
-                desc_s = trunc(it["desc"], desc_w).ljust(desc_w)
+                desc_txt = it["desc"]
+                if it["field"] in _ROLE_EFFORT_PAIR:
+                    ef_field = _ROLE_EFFORT_PAIR[it["field"]]
+                    eff_m = self._effective_modes()
+                    if it["scope"] == "project":
+                        eff_spec = eff_m.get(it["field"], cur) if cur == "inherit" else cur
+                        eff_ef = eff_m.get(ef_field, "high")
+                        hint = _describe_role_model_hint(eff_spec, effort=eff_ef, inherited=(cur == "inherit"))
+                    else:
+                        g_ef = self.settings.get(ef_field, "high")
+                        hint = _describe_role_model_hint(cur, effort=g_ef, inherited=False)
+                    if hint:
+                        desc_txt = f"{hint} · {desc_txt}"
+                desc_s = trunc(desc_txt, desc_w).ljust(desc_w)
                 kcol = f"{FG_WHITE}{BOLD}" if selected else (FG_CYAN if it["scope"] == "pane" else (FG_PURPLE if it["scope"] == "project" else FG_TEXT))
                 out.append(
                     f"\x1b[{y};1H{bg}{ptr}{kcol}{key_s}{RESET}{bg}"
@@ -5212,15 +5266,35 @@ class MenuApp:
             spawn_deferred(self.pending_cmd)
 
 
+def _resolve_live_pane_cwd(sock, pane, pid, raw_cwd):
+    """Recover true pane cwd when tmux run-shell double-quotes expanded '$$' (e.g. $$AFocus -> <pid>AFocus)."""
+    if raw_cwd and os.path.isdir(raw_cwd):
+        return raw_cwd
+    if pane:
+        live = run_out(tmux_cmd(sock, "display-message", "-p", "-t", pane, "#{pane_current_path}"))
+        if live and os.path.isdir(live):
+            return live
+    if str(pid or "").isdigit():
+        try:
+            live = os.readlink(f"/proc/{pid}/cwd")
+            if live and os.path.isdir(live):
+                return live
+        except OSError:
+            pass
+    return raw_cwd or os.getcwd()
+
+
 def main():
     args = sys.argv[1:]
     if "--help" in args or "-h" in args:
         print("Usage: afc-menu [--open] [socket_path] [client_name] [window_id] [pane_id] [pane_pid] [pane_path] [session_name]")
         return 0
     if args and args[0] == "--open":
-        rest = args[1:]
+        rest = list(args[1:])
         sock = rest[0] if len(rest) > 0 else ""
         client = rest[1] if len(rest) > 1 else ""
+        if len(rest) > 5:
+            rest[5] = _resolve_live_pane_cwd(sock, rest[3], rest[4], rest[5])
         inner = " ".join(shlex.quote(x) for x in [os.path.join(LOCAL_BIN, "afc-menu"), *rest])
         cmd = tmux_cmd(
             sock,
@@ -5232,13 +5306,17 @@ def main():
         )
         # Interactive popup blocks until the user closes the menu (no short timeout).
         return subprocess.run(cmd, timeout=None).returncode
+    raw_cwd = args[5] if len(args) > 5 else os.getcwd()
+    sock = args[0] if len(args) > 0 else ""
+    pane = args[3] if len(args) > 3 else ""
+    pid = args[4] if len(args) > 4 else ""
     ctx = {
-        "sock": args[0] if len(args) > 0 else "",
+        "sock": sock,
         "client": args[1] if len(args) > 1 else "",
         "win": args[2] if len(args) > 2 else "",
-        "pane": args[3] if len(args) > 3 else "",
-        "pid": args[4] if len(args) > 4 else "",
-        "cwd": args[5] if len(args) > 5 else os.getcwd(),
+        "pane": pane,
+        "pid": pid,
+        "cwd": _resolve_live_pane_cwd(sock, pane, pid, raw_cwd),
         "session": args[6] if len(args) > 6 else "agents",
     }
     if not sys.stdin.isatty():

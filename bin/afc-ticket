@@ -12,7 +12,7 @@ Usage:
                                                                    spawn missing SWE + QA/Sec splits using configured default models (and optionally dispatch ticket)
   afc-ticket dispatch <id> [--to swe|qa|lead] [--pane %ID] [--note "..."] [--no-spawn]
                                                                    deliver ticket brief via collab (auto-spawns missing SWE/QA split using configured default models)
-  afc-ticket models                                                show effective LEAD / SWE / QA/Sec default models (project -> global)
+  afc-ticket models [--refresh]                                    show effective LEAD / SWE / QA/Sec latest resolved models (project -> global)
   afc-ticket role-set <pane_id> <lead|swe|qa|clear> [--agent A]    set/clear tmux @role & sync Lead
   afc-ticket role-menu <client> <pane_id> <pane_pid> <cwd>         open Alt+R role popup menu
   afc-ticket board-menu <client> <pane_id> <cwd>                   open Alt+B ticket board / jump popup
@@ -154,7 +154,8 @@ def _build_parser():
     sp_disp.add_argument("--actor", default="")
     sp_disp.add_argument("--role", default="lead")
 
-    sub.add_parser("models", parents=[common])
+    sp_models = sub.add_parser("models", parents=[common])
+    sp_models.add_argument("--refresh", action="store_true", help="refresh live provider model catalogs before resolving")
 
     sp_rset = sub.add_parser("role-set", parents=[common])
     sp_rset.add_argument("pane_id")
@@ -380,14 +381,20 @@ def main(argv):
             if notify:
                 _notify_tmux(f"Dispatched #{res['ticket_id']} -> {res['target_role'].upper()} {res['target_agent']}", 3000)
         elif cmd == "models":
-            res = tickets.resolve_role_models(cwd)
-            _out(res, as_json, lambda d: print("\n".join(
-                f"{rl.upper():<4}  {info['spec']:<14} effort={info['effort']:<7} "
-                f"-> {info['pane_what']} {info['model'] or '(default)'}"
-                + (f" --effort {info['cli_effort']}" if info.get("cli_effort") else "")
-                + f"  (model:{info['source']}, effort:{info['effort_source']})"
-                for rl, info in d.items()
-            )))
+            if getattr(ns, "refresh", False):
+                tickets.refresh_provider_models(force=True)
+            res = tickets.resolve_role_models(cwd, refresh=False)
+            def _fmt_model_row(rl, info):
+                if info.get("rolling_alias"):
+                    m_txt = f"{info['model']} (latest: {info.get('latest_id') or info['model']})"
+                else:
+                    m_txt = f"{info['model'] or '(default)'}"
+                ef_txt = f" --effort {info['cli_effort']}" if info.get("cli_effort") else ""
+                return (
+                    f"{rl.upper():<4}  {info['spec']:<14} effort={info['effort']:<7} "
+                    f"-> {info['pane_what']} {m_txt}{ef_txt}  (model:{info['source']}, effort:{info['effort_source']})"
+                )
+            _out(res, as_json, lambda d: print("\n".join(_fmt_model_row(rl, info) for rl, info in d.items())))
         elif cmd == "role-set":
             res = tickets.set_pane_role(
                 cwd, ns.pane_id, ns.role_val, agent=ns.agent, actor=ns.actor, note=ns.note, db=db,

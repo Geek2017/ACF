@@ -2567,7 +2567,7 @@ ROLE_MODEL_FIELDS = {
     "swe-model": "swe-model", "swe": "swe-model",
     "qa-model": "qa-model", "qa": "qa-model", "qa-sec-model": "qa-model",
 }
-ROLE_MODEL_DEFAULTS = {"lead-model": "neon", "swe-model": "carbon", "qa-model": "opus"}
+ROLE_MODEL_DEFAULTS = {"lead-model": "agy:neon", "swe-model": "agy:carbon", "qa-model": "claude:opus"}
 ROLE_EFFORT_FIELDS = {
     "lead-effort": "lead-effort",
     "swe-effort": "swe-effort",
@@ -2650,7 +2650,17 @@ def cmd_modes(args):
             pe = (pm or {}).get(ef, "inherit")
             ge = setting(ef, ROLE_EFFORT_DEFAULTS[ef])
             ee = pe if pe not in ("", "inherit") else ge
-            print(f"{rlbl + ':':<16}{ev} / effort={ee}  (model={pv}/{gv}, effort={pe}/{ge})")
+            resolved_hint = ""
+            try:
+                import tickets as _afc_tickets  # noqa: PLC0415
+                _d = _afc_tickets.describe_role_model_spec(ev, effort=ee, refresh=False)
+                if _d.get("rolling_alias"):
+                    resolved_hint = f" -> {_d['model']} (latest: {_d['latest_id']})"
+                elif _d.get("model"):
+                    resolved_hint = f" -> {_d['model']} (latest)"
+            except Exception:
+                pass
+            print(f"{rlbl + ':':<16}{ev} / effort={ee}{resolved_hint}  (model={pv}/{gv}, effort={pe}/{ge})")
         if _git_repo_root(pkey):
             git_st = f"ok ({pkey})"
         elif _is_project_dir_candidate(pkey):
@@ -2702,7 +2712,7 @@ def cmd_modes(args):
             val = "inherit" if scope != "global" else ROLE_MODEL_DEFAULTS[field]
             low = val
         if not val:
-            print(f"usage: afc-rules mode [--project|--global] {field} <neon|carbon|argon|opus|sonnet|gpt-6.2-astra|...|inherit|delete>", file=sys.stderr); return 2
+            print(f"usage: afc-rules mode [--project|--global] {field} <agy:neon|agy:carbon|claude:opus|codex:6.2-astra|gemini:argon|copilot:opus|...|inherit|delete>", file=sys.stderr); return 2
         use_scope = scope or "project"
         if use_scope == "pane":
             print(f"{field} is scoped per project or global (use --project or --global)", file=sys.stderr); return 2

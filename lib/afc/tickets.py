@@ -9,6 +9,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -21,7 +22,7 @@ VALID_STATUSES = ("ready", "doing", "qa", "passed", "wait_user", "blocked", "don
 VALID_ROLES = ("lead", "swe", "qa", "user")
 VALID_PANE_ROLES = ("lead", "swe", "qa")
 VALID_SPAWN_TOOLS = ("claude", "codex", "agy", "gemini", "copilot", "opencode", "devin")
-DEFAULT_ROLE_MODELS = {"lead": "neon", "swe": "carbon", "qa": "opus"}
+DEFAULT_ROLE_MODELS = {"lead": "agy:neon", "swe": "agy:carbon", "qa": "claude:opus"}
 DEFAULT_ROLE_EFFORTS = {"lead": "xhigh", "swe": "high", "qa": "high"}
 VALID_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
 ROLE_MODEL_FIELDS = {"lead": "lead-model", "swe": "swe-model", "qa": "qa-model"}
@@ -29,50 +30,107 @@ ROLE_EFFORT_FIELDS = {"lead": "lead-effort", "swe": "swe-effort", "qa": "qa-effo
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SPAWN_SUFFIXES = ("-bypass", "-plan")
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
-_AGY_NO_XHIGH_PREFIXES = ("gemini-4-carbon-", "claude-opus-5-5-", "claude-sonnet-5-5-")
+_AGY_NO_XHIGH_RE = re.compile(r"(?:^|-)(?:carbon|opus|sonnet)-", re.I)
 
-# Direct model-name -> (agents --pane <what>, --model <id>, canonical display name)
-ROLE_MODEL_ALIASES = {
-    "neon": ("agy-bypass", "gemini-4-neon-high", "neon"),
-    "gemini-4-neon": ("agy-bypass", "gemini-4-neon-high", "neon"),
-    "gemini-4-neon-high": ("agy-bypass", "gemini-4-neon-high", "neon"),
-    "neon-xhigh": ("agy-bypass", "gemini-4-neon-xhigh", "neon-xhigh"),
-    "gemini-4-neon-xhigh": ("agy-bypass", "gemini-4-neon-xhigh", "neon-xhigh"),
-    "neon-med": ("agy-bypass", "gemini-4-neon-medium", "neon-med"),
-    "gemini-4-neon-medium": ("agy-bypass", "gemini-4-neon-medium", "neon-med"),
-    "carbon": ("agy-bypass", "gemini-4-carbon-high", "carbon"),
-    "gemini-4-carbon": ("agy-bypass", "gemini-4-carbon-high", "carbon"),
-    "gemini-4-carbon-high": ("agy-bypass", "gemini-4-carbon-high", "carbon"),
-    "carbon-med": ("agy-bypass", "gemini-4-carbon-medium", "carbon-med"),
-    "gemini-4-carbon-medium": ("agy-bypass", "gemini-4-carbon-medium", "carbon-med"),
-    "hydrogen": ("agy-bypass", "gemini-4-hydrogen-high", "hydrogen"),
-    "gemini-4-hydrogen": ("agy-bypass", "gemini-4-hydrogen-high", "hydrogen"),
-    "gemini-4-hydrogen-high": ("agy-bypass", "gemini-4-hydrogen-high", "hydrogen"),
-    "hydrogen-xhigh": ("agy-bypass", "gemini-4-hydrogen-xhigh", "hydrogen-xhigh"),
-    "gemini-4-hydrogen-xhigh": ("agy-bypass", "gemini-4-hydrogen-xhigh", "hydrogen-xhigh"),
-    "argon": ("gemini-bypass", "gemini-4-argon", "argon"),
-    "gemini-4-argon": ("gemini-bypass", "gemini-4-argon", "argon"),
-    "flash": ("gemini-bypass", "gemini-3.8-flash", "flash"),
-    "gemini-3.8-flash": ("gemini-bypass", "gemini-3.8-flash", "flash"),
-    "opus": ("claude", "claude-opus-5-5", "opus"),
-    "claude-opus-5-5": ("claude", "claude-opus-5-5", "opus"),
-    "sonnet": ("claude", "claude-sonnet-5-5", "sonnet"),
-    "claude-sonnet-5-5": ("claude", "claude-sonnet-5-5", "sonnet"),
-    "fable": ("claude", "claude-fable-5-2", "fable"),
-    "claude-fable-5-2": ("claude", "claude-fable-5-2", "fable"),
-    "haiku": ("claude", "claude-haiku-5-5", "haiku"),
-    "claude-haiku-5-5": ("claude", "claude-haiku-5-5", "haiku"),
-    "opus-4.8": ("claude", "claude-opus-4-8", "opus-4.8"),
-    "claude-opus-4-8": ("claude", "claude-opus-4-8", "opus-4.8"),
-    "agy-opus": ("agy-bypass", "claude-opus-5-5-high", "agy-opus"),
-    "agy-sonnet": ("agy-bypass", "claude-sonnet-5-5-high", "agy-sonnet"),
-    "sol": ("codex-bypass", "gpt-6.2-sol", "gpt-6.2-sol"),
-    "gpt-6.2-sol": ("codex-bypass", "gpt-6.2-sol", "gpt-6.2-sol"),
-    "astra": ("codex-bypass", "gpt-6.2-astra", "gpt-6.2-astra"),
-    "gpt-6.2-astra": ("codex-bypass", "gpt-6.2-astra", "gpt-6.2-astra"),
-    "gpt-6.1-sol": ("codex-bypass", "gpt-6.1-sol", "gpt-6.1-sol"),
-    "gpt-6-astra": ("codex-bypass", "gpt-6-astra", "gpt-6-astra"),
+# Claude Code supports native server-side rolling aliases (`--model opus` always selects Anthropic's latest Opus).
+_CLAUDE_ROLLING_ALIASES = frozenset(("opus", "sonnet", "fable", "haiku"))
+
+# Canonical provider:family specs (plus legacy bare/versioned aliases) -> (agents --pane <what>, family_key, canonical_spec, fallback_model)
+# Non-pinned families ALWAYS resolve dynamically to the latest version from live provider catalogs (or rolling CLI alias).
+ROLE_MODEL_FAMILIES = {
+    # Antigravity (agy) — live from `agy models` / ~/.cache/afc-council/models.json["agy"]
+    "agy:neon": ("agy-bypass", "agy", "neon", "agy:neon", "gemini-4-neon-high"),
+    "agy:carbon": ("agy-bypass", "agy", "carbon", "agy:carbon", "gemini-4-carbon-high"),
+    "agy:hydrogen": ("agy-bypass", "agy", "hydrogen", "agy:hydrogen", "gemini-4-hydrogen-high"),
+    "agy:opus": ("agy-bypass", "agy", "opus", "agy:opus", "claude-opus-5-5-high"),
+    "agy:sonnet": ("agy-bypass", "agy", "sonnet", "agy:sonnet", "claude-sonnet-5-5-high"),
+    # Claude Code (claude) — rolling CLI alias (`opus`/`sonnet`/`fable`/`haiku`) + live latest ID from ~/.claude.json
+    "claude:opus": ("claude", "claude", "opus", "claude:opus", "claude-opus-5-5"),
+    "claude:sonnet": ("claude", "claude", "sonnet", "claude:sonnet", "claude-sonnet-5-5"),
+    "claude:fable": ("claude", "claude", "fable", "claude:fable", "claude-fable-5-2"),
+    "claude:haiku": ("claude", "claude", "haiku", "claude:haiku", "claude-haiku-5-5"),
+    # Codex (codex) — live from ~/.codex/models_cache.json
+    "codex:sol": ("codex-bypass", "codex", "sol", "codex:sol", "gpt-6.2-sol"),
+    "codex:astra": ("codex-bypass", "codex", "astra", "codex:astra", "gpt-6.2-astra"),
+    "codex:terra": ("codex-bypass", "codex", "terra", "codex:terra", "gpt-6.1-terra"),
+    "codex:luna": ("codex-bypass", "codex", "luna", "codex:luna", "gpt-6-luna"),
+    # Gemini CLI (gemini) — live from gemini bundle / ~/.cache/afc-council/models.json["gemini"]
+    "gemini:neon": ("gemini-bypass", "gemini", "neon", "gemini:neon", "gemini-4-neon"),
+    "gemini:carbon": ("gemini-bypass", "gemini", "carbon", "gemini:carbon", "gemini-4-carbon"),
+    "gemini:argon": ("gemini-bypass", "gemini", "argon", "gemini:argon", "gemini-4-argon"),
+    "gemini:hydrogen": ("gemini-bypass", "gemini", "hydrogen", "gemini:hydrogen", "gemini-4-hydrogen"),
+    "gemini:flash": ("gemini-bypass", "gemini", "flash", "gemini:flash", "gemini-3.8-flash"),
+    "gemini:pro": ("gemini-bypass", "gemini", "pro", "gemini:pro", "gemini-3.1-pro"),
+    # GitHub Copilot (copilot / gh) — live from `copilot help config` + ~/.copilot/config.json
+    "copilot:opus": ("copilot-bypass", "copilot", "opus", "copilot:opus", "claude-opus-5.5"),
+    "copilot:sonnet": ("copilot-bypass", "copilot", "sonnet", "copilot:sonnet", "claude-sonnet-5.5"),
+    "copilot:fable": ("copilot-bypass", "copilot", "fable", "copilot:fable", "claude-fable-5.2"),
+    "copilot:haiku": ("copilot-bypass", "copilot", "haiku", "copilot:haiku", "claude-haiku-5.5"),
+    "copilot:astra": ("copilot-bypass", "copilot", "astra", "copilot:astra", "gpt-6.2-astra"),
+    "copilot:sol": ("copilot-bypass", "copilot", "sol", "copilot:sol", "gpt-6.2-sol"),
+    "copilot:neon": ("copilot-bypass", "copilot", "neon", "copilot:neon", "gemini-4-neon"),
+    "copilot:carbon": ("copilot-bypass", "copilot", "carbon", "copilot:carbon", "gemini-4-carbon"),
+    "copilot:grok": ("copilot-bypass", "copilot", "grok", "copilot:grok", "grok-4.7"),
+    # OpenCode & Devin
+    "opencode:default": ("opencode-bypass", "opencode", "default", "opencode:default", ""),
+    "devin:default": ("devin-bypass", "devin", "default", "devin:default", ""),
 }
+
+# Short/legacy/provider-shorthand aliases -> canonical family key in ROLE_MODEL_FAMILIES
+ROLE_MODEL_SHORTCUTS = {
+    "neon": "agy:neon",
+    "neon-xhigh": "agy:neon",
+    "carbon": "agy:carbon",
+    "carbon-med": "agy:carbon",
+    "hydrogen": "agy:hydrogen",
+    "agy-opus": "agy:opus",
+    "agy-sonnet": "agy:sonnet",
+    "opus": "claude:opus",
+    "sonnet": "claude:sonnet",
+    "fable": "claude:fable",
+    "haiku": "claude:haiku",
+    "sol": "codex:sol",
+    "astra": "codex:astra",
+    "terra": "codex:terra",
+    "luna": "codex:luna",
+    "codex:6.2-sol": "codex:sol",
+    "codex:6.2-astra": "codex:astra",
+    "codex:6-astra": "codex:astra",
+    "argon": "gemini:argon",
+    "flash": "gemini:flash",
+    "gh:opus": "copilot:opus",
+    "gh:sonnet": "copilot:sonnet",
+    "gh:fable": "copilot:fable",
+    "gh:haiku": "copilot:haiku",
+    "gh:astra": "copilot:astra",
+    "gh:sol": "copilot:sol",
+    "gh:neon": "copilot:neon",
+    "gh:carbon": "copilot:carbon",
+    "gh:grok": "copilot:grok",
+    "github:opus": "copilot:opus",
+    "github:sonnet": "copilot:sonnet",
+    "github:astra": "copilot:astra",
+    "github:neon": "copilot:neon",
+}
+
+# Explicit pinned legacy specs that bypass latest-family resolution when named verbatim
+ROLE_MODEL_PINNED = {
+    "claude:opus-4.8": ("claude", "claude-opus-4-8", "claude:opus-4.8"),
+    "opus-4.8": ("claude", "claude-opus-4-8", "claude:opus-4.8"),
+    "claude-opus-4-8": ("claude", "claude-opus-4-8", "claude:opus-4.8"),
+    "gpt-6.2-sol": ("codex-bypass", "gpt-6.2-sol", "codex:gpt-6.2-sol"),
+    "gpt-6.2-astra": ("codex-bypass", "gpt-6.2-astra", "codex:gpt-6.2-astra"),
+    "gpt-6-astra": ("codex-bypass", "gpt-6-astra", "codex:gpt-6-astra"),
+}
+
+# Back-compat export: maps every canonical spec + shortcut to its fallback tuple
+ROLE_MODEL_ALIASES = {
+    k: (pw, fb, canon)
+    for k, (pw, _prov, _fam, canon, fb) in ROLE_MODEL_FAMILIES.items()
+}
+for _alias, _target in ROLE_MODEL_SHORTCUTS.items():
+    ROLE_MODEL_ALIASES[_alias] = ROLE_MODEL_ALIASES[_target]
+ROLE_MODEL_ALIASES.update(ROLE_MODEL_PINNED)
 
 ACTIVE_UI_STATUSES = ("doing", "qa", "wait_user")
 TERMINAL_STATUSES = ("done", "cancelled")
@@ -1705,28 +1763,312 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
     }
 
 
-def parse_role_model_spec(spec):
-    """Parse a model name ('neon', 'carbon', 'opus', 'gpt-6.2-astra', ...) or '<tool>[-bypass|-plan][:<model>]'.
+def _model_cache_path():
+    env_p = (os.environ.get("AFC_MODEL_CACHE") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = os.path.expanduser(xdg) if xdg else os.path.join(real_home(), ".cache")
+    return os.path.join(base, "afc-council", "models.json")
 
-    Returns (pane_what, model_id, canonical_spec).
-    Examples:
-      'neon'                     -> ('agy-bypass', 'gemini-4-neon-high', 'neon')
-      'carbon'                   -> ('agy-bypass', 'gemini-4-carbon-high', 'carbon')
-      'opus'                     -> ('claude', 'claude-opus-5-5', 'opus')
-      'gpt-6.2-astra'            -> ('codex-bypass', 'gpt-6.2-astra', 'gpt-6.2-astra')
-      'gemini:gemini-4-carbon'   -> ('gemini', 'gemini-4-carbon', 'gemini:gemini-4-carbon')
+
+def _read_json_safe(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json_atomic(path, data):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+
+def _model_version_key(model_id):
+    """Sort key placing the highest numeric version first (strips trailing -YYYYMMDD date stamps)."""
+    cleaned = re.sub(r"-\d{8}$", "", str(model_id or ""))
+    nums = [int(n) for n in re.findall(r"\d+", cleaned) if len(n) < 5]
+    return [-n for n in nums] + [0] * max(0, 4 - len(nums))
+
+
+def _copilot_recent_models():
+    cfg_path = (os.environ.get("AFC_COPILOT_CONFIG") or "").strip()
+    if cfg_path:
+        paths = [os.path.expanduser(cfg_path)]
+    else:
+        paths = [os.path.join(real_home(), ".copilot", "config.json")]
+    for p in paths:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                raw = "".join(ln for ln in fh if not ln.lstrip().startswith("//"))
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        ids = data.get("recentModelIds") if isinstance(data, dict) else None
+        if isinstance(ids, list):
+            return [m for m in ids if isinstance(m, str) and m.strip()]
+    return []
+
+
+def _parse_copilot_help_models(text):
+    out, inside = [], False
+    for line in (text or "").splitlines():
+        if re.match(r"\s*`model`:", line):
+            inside = True
+        elif inside and re.match(r"\s*`[\w.]+`:", line):
+            break
+        elif inside:
+            m = re.match(r'\s*-\s*"([^"\s]+)"\s*$', line)
+            if m and m.group(1) not in out:
+                out.append(m.group(1))
+    return out
+
+
+def refresh_provider_models(providers=None, force=False, timeout=15):
+    """Refresh stale provider model catalogs in ~/.cache/afc-council/models.json (bounded, atomic).
+
+    Claude (~/.claude.json) and Codex (~/.codex/models_cache.json) are maintained live by their CLIs;
+    Antigravity (`agy models`), Gemini (bundle scan), and Copilot (`copilot help config`) are cached
+    by binary mtime/size (+ daily date for Copilot).
+    """
+    if os.environ.get("AFC_NO_MODEL_REFRESH") == "1" or os.environ.get("AFC_COUNCIL_NO_REFRESH") == "1":
+        return {"refreshed": [], "skipped": True}
+    targets = set(providers) if providers else {"agy", "gemini", "copilot"}
+    cache_path = _model_cache_path()
+    data = _read_json_safe(cache_path)
+    changed = False
+    refreshed = []
+    cap_t = max(2, min(int(timeout or 15), 30))
+    day = time.strftime("%Y-%m-%d")
+
+    if "agy" in targets:
+        agy_bin = shutil.which("agy") or os.path.join(real_home(), ".local", "bin", "agy")
+        try:
+            st = os.stat(os.path.realpath(agy_bin)) if agy_bin and os.path.exists(agy_bin) else None
+            stamp = f"{st.st_mtime_ns}-{st.st_size}" if st else ""
+        except OSError:
+            stamp = ""
+        if stamp and (force or data.get("agy_stamp") != stamp or not data.get("agy")):
+            try:
+                proc = subprocess.run(
+                    [agy_bin, "models"],
+                    capture_output=True, text=True, timeout=cap_t, stdin=subprocess.DEVNULL,
+                )
+                ids = [
+                    ln.split("\t")[0].strip()
+                    for ln in (proc.stdout or "").splitlines()
+                    if "\t" in ln and ln.split("\t")[0].strip()
+                ]
+                if ids:
+                    data["agy"], data["agy_stamp"], changed = ids, stamp, True
+                    refreshed.append("agy")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    if "gemini" in targets:
+        gem_bin = shutil.which("gemini")
+        bundle = os.path.dirname(os.path.realpath(gem_bin)) if gem_bin else ""
+        try:
+            stamp = str(os.stat(os.path.join(bundle, "gemini.js")).st_mtime_ns) if bundle else ""
+        except OSError:
+            stamp = ""
+        if stamp and (force or data.get("gemini_stamp") != stamp or not data.get("gemini")):
+            names = set()
+            try:
+                for fn in os.listdir(bundle):
+                    if fn.endswith(".js"):
+                        with open(os.path.join(bundle, fn), "r", encoding="utf-8", errors="replace") as fh:
+                            names |= set(
+                                re.findall(
+                                    r'"(gemini-\d+(?:\.\d+)?-(?:pro|flash|flash-lite|neon|carbon|argon|hydrogen)(?:-preview)?)"',
+                                    fh.read(),
+                                )
+                            )
+            except OSError:
+                pass
+            if names:
+                data["gemini"], data["gemini_stamp"], changed = sorted(names), stamp, True
+                refreshed.append("gemini")
+
+    if "copilot" in targets:
+        cop_bin = shutil.which("copilot")
+        try:
+            st = os.stat(os.path.realpath(cop_bin)) if cop_bin else None
+            stamp = f"{st.st_mtime_ns}-{st.st_size}-{day}" if st else ""
+        except OSError:
+            stamp = ""
+        if stamp and (force or data.get("copilot_stamp") != stamp or not data.get("copilot")):
+            try:
+                proc = subprocess.run(
+                    [cop_bin, "help", "config"],
+                    capture_output=True, text=True, timeout=cap_t, stdin=subprocess.DEVNULL,
+                )
+                ids = _parse_copilot_help_models(proc.stdout)
+                if ids:
+                    data["copilot"], data["copilot_stamp"], changed = ids, stamp, True
+                    refreshed.append("copilot")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    if changed:
+        try:
+            _write_json_atomic(cache_path, data)
+        except OSError:
+            pass
+    return {"refreshed": refreshed, "cache_path": cache_path}
+
+
+def provider_model_catalog(provider, refresh=False):
+    """Return available concrete model IDs for a provider from its live local catalog."""
+    prov = (provider or "").strip().lower()
+    if prov in ("gh", "github"):
+        prov = "copilot"
+    if refresh and prov in ("agy", "gemini", "copilot"):
+        refresh_provider_models(providers=(prov,), force=False, timeout=8)
+
+    if prov == "claude":
+        cj = (os.environ.get("AFC_CLAUDE_JSON") or "").strip()
+        path = os.path.expanduser(cj) if cj else os.path.join(real_home(), ".claude.json")
+        costs = _read_json_safe(path).get("additionalModelCostsCache")
+        if isinstance(costs, dict):
+            return [k for k in costs if isinstance(k, str) and k.startswith("claude-") and "[" not in k]
+        return []
+
+    if prov == "codex":
+        cx = (os.environ.get("AFC_CODEX_MODELS_CACHE") or "").strip()
+        path = os.path.expanduser(cx) if cx else os.path.join(real_home(), ".codex", "models_cache.json")
+        models = _read_json_safe(path).get("models")
+        if isinstance(models, list):
+            return [
+                m["slug"] for m in models
+                if isinstance(m, dict) and isinstance(m.get("slug"), str) and m.get("slug")
+                and m.get("visibility", "list") == "list"
+            ]
+        return []
+
+    cache = _read_json_safe(_model_cache_path())
+    ids = [m for m in (cache.get(prov) or []) if isinstance(m, str) and m.strip()]
+    if prov == "copilot":
+        for m in _copilot_recent_models():
+            if m not in ids:
+                ids.append(m)
+    return ids
+
+
+def _family_pattern(provider, family):
+    fam = re.escape((family or "").strip().lower())
+    if not fam:
+        return None
+    if provider == "claude":
+        return re.compile(rf"^claude-{fam}-\d+(?:[.-]\d+)*(?:-\d{{8}})?$", re.I)
+    if provider == "agy":
+        if fam in ("opus", "sonnet", "fable", "haiku"):
+            return re.compile(rf"^claude-{fam}-\d+(?:[.-]\d+)*(?:-(?:minimal|low|medium|high|xhigh|max))?$", re.I)
+        return re.compile(rf"^gemini-\d+(?:\.\d+)?-{fam}(?:-(?:minimal|low|medium|high|xhigh|max))?$", re.I)
+    if provider == "codex":
+        return re.compile(rf"^gpt-\d+(?:\.\d+)?-{fam}$", re.I)
+    if provider == "gemini":
+        return re.compile(rf"^gemini-\d+(?:\.\d+)?-{fam}(?:-preview)?$", re.I)
+    if provider == "copilot":
+        if fam in ("opus", "sonnet", "fable", "haiku"):
+            return re.compile(rf"^claude-{fam}-\d+(?:\.\d+)?$", re.I)
+        if fam in ("astra", "sol", "terra", "luna", "codex"):
+            return re.compile(rf"^gpt-\d+(?:\.\d+)?-{fam}$", re.I)
+        if fam in ("neon", "carbon", "argon", "hydrogen", "flash", "pro"):
+            return re.compile(rf"^gemini-\d+(?:\.\d+)?-{fam}$", re.I)
+        if fam == "grok":
+            return re.compile(r"^grok-\d+(?:\.\d+)?$", re.I)
+        return re.compile(rf"(?:^|-){fam}(?:$|-|\d)", re.I)
+    return None
+
+
+def latest_model_for_family(provider, family, fallback="", refresh=False):
+    """Pick the newest concrete model ID matching (provider, family) from the provider's live catalog."""
+    pat = _family_pattern(provider, family)
+    if pat is None:
+        return fallback
+    catalog = provider_model_catalog(provider, refresh=refresh)
+    matches = [m for m in catalog if pat.match(m)]
+    if not matches:
+        return fallback
+
+    def rank(m):
+        low = m.lower()
+        date_pen = 1 if re.search(r"-\d{8}$", low) else 0
+        preview_pen = 1 if ("-preview" in low or "-fast" in low or "-lite" in low) else 0
+        effort_pen = 0 if (provider != "agy" or low.endswith("-high")) else (1 if low.endswith("-xhigh") else 2)
+        return _model_version_key(m) + [preview_pen, date_pen, effort_pen, len(m), m]
+
+    matches.sort(key=rank)
+    return matches[0]
+
+
+def describe_role_model_spec(spec, effort="default", refresh=False):
+    """Resolve a provider:family or explicit model spec dynamically to its latest CLI model + effort.
+
+    - Claude families (`claude:opus`, `claude:sonnet`, `claude:fable`, `claude:haiku`) pass Claude's
+      native rolling alias (`--model opus`) so Anthropic's CLI always picks the newest release live,
+      while `latest_id` reports the concrete latest version cached in ~/.claude.json.
+    - Antigravity / Codex / Gemini / Copilot families resolve dynamically to the newest version in
+      that provider's live catalog (sorted by numeric version descending).
     """
     raw = (spec or "").strip()
     if not raw:
-        return ROLE_MODEL_ALIASES["carbon"]
+        raw = "agy:carbon"
     low = raw.lower()
-    if low in ROLE_MODEL_ALIASES:
-        return ROLE_MODEL_ALIASES[low]
+    if low in ROLE_MODEL_SHORTCUTS:
+        low = ROLE_MODEL_SHORTCUTS[low]
+
+    if low in ROLE_MODEL_FAMILIES:
+        pane_what, provider, family, canon, fallback = ROLE_MODEL_FAMILIES[low]
+        latest_id = latest_model_for_family(provider, family, fallback=fallback, refresh=refresh) if family != "default" else ""
+        rolling = provider == "claude" and family in _CLAUDE_ROLLING_ALIASES
+        base_model = family if rolling else latest_id
+        eff_model, cli_effort = apply_role_effort(pane_what, base_model, effort)
+        eff_latest = latest_id
+        if not rolling and eff_model:
+            eff_latest = eff_model
+        return {
+            "spec": canon,
+            "provider": provider,
+            "family": family,
+            "pane_what": pane_what,
+            "base_model": base_model,
+            "model": eff_model,
+            "latest_id": eff_latest,
+            "rolling_alias": rolling,
+            "cli_effort": cli_effort,
+        }
+
+    if low in ROLE_MODEL_PINNED:
+        pane_what, pinned_id, canon = ROLE_MODEL_PINNED[low]
+        eff_model, cli_effort = apply_role_effort(pane_what, pinned_id, effort)
+        return {
+            "spec": canon,
+            "provider": pane_what.split("-", 1)[0],
+            "family": "",
+            "pane_what": pane_what,
+            "base_model": pinned_id,
+            "model": eff_model,
+            "latest_id": eff_model,
+            "rolling_alias": False,
+            "cli_effort": cli_effort,
+        }
+
     if ":" in raw:
         tool_part, model_part = raw.split(":", 1)
     else:
         tool_part, model_part = raw, ""
     tp = tool_part.strip().lower()
+    if tp in ("gh", "github"):
+        tp = "copilot"
     mp = model_part.strip()
 
     base_tool = tp
@@ -1737,9 +2079,9 @@ def parse_role_model_spec(spec):
             suffix = sfx
             break
     if base_tool not in VALID_SPAWN_TOOLS:
-        known_models = "neon, neon-xhigh, carbon, hydrogen, argon, flash, opus, sonnet, fable, haiku, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra"
+        known_models = "agy:neon, agy:carbon, claude:opus, claude:sonnet, codex:astra, codex:sol, gemini:argon, copilot:opus"
         raise TicketError(
-            f"unknown role model '{raw}' (use a model like {known_models}, or <tool>:<model>)"
+            f"unknown role model '{raw}' (use <provider>:<model> like {known_models})"
         )
     if mp and not _MODEL_ID_RE.match(mp):
         raise TicketError(f"invalid model id '{mp}' (allowed: letters, digits, . _ : / -)")
@@ -1750,7 +2092,33 @@ def parse_role_model_spec(spec):
     else:
         pane_what = f"{base_tool}{suffix}"
     canon = f"{base_tool}{suffix}:{mp}" if mp else f"{base_tool}{suffix}"
-    return pane_what, mp, canon
+    rolling = base_tool == "claude" and mp.lower() in _CLAUDE_ROLLING_ALIASES
+    latest_id = latest_model_for_family("claude", mp.lower(), fallback=mp, refresh=refresh) if rolling else mp
+    eff_model, cli_effort = apply_role_effort(pane_what, mp, effort)
+    return {
+        "spec": canon,
+        "provider": base_tool,
+        "family": mp.lower() if rolling else "",
+        "pane_what": pane_what,
+        "base_model": mp,
+        "model": eff_model,
+        "latest_id": latest_id if rolling else eff_model,
+        "rolling_alias": rolling,
+        "cli_effort": cli_effort,
+    }
+
+
+def parse_role_model_spec(spec, refresh=False):
+    """Parse a provider:family or explicit model spec -> (pane_what, model_id, canonical_spec).
+
+    Examples:
+      'agy:neon'       -> ('agy-bypass', '<latest gemini-*-neon-high>', 'agy:neon')
+      'claude:opus'    -> ('claude', 'opus', 'claude:opus')   # native Claude rolling latest alias
+      'codex:astra'    -> ('codex-bypass', '<latest gpt-*-astra>', 'codex:astra')
+      'copilot:opus'   -> ('copilot-bypass', '<latest claude-opus-*>', 'copilot:opus')
+    """
+    info = describe_role_model_spec(spec, effort="default", refresh=refresh)
+    return info["pane_what"], info["base_model"], info["spec"]
 
 
 def parse_role_effort(val):
@@ -1763,13 +2131,28 @@ def parse_role_effort(val):
     return ef
 
 
+def _agy_supported_efforts(model_id):
+    """Return effort suffixes actually supported by this Antigravity model from the live catalog."""
+    base = _AGY_EFFORT_SUFFIX_RE.sub("", model_id or "")
+    if not base:
+        return set()
+    prefix = f"{base}-"
+    supported = set()
+    for mid in provider_model_catalog("agy", refresh=False):
+        if mid.startswith(prefix):
+            sfx = mid[len(prefix):].lower()
+            if sfx in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                supported.add(sfx)
+    return supported
+
+
 def apply_role_effort(pane_what, model_id, effort):
     """Apply effort to (pane_what, model_id) respecting provider rules.
 
     - Antigravity models carrying an effort suffix (e.g. gemini-4-neon-high) refuse --effort as well;
-      swap their suffix (clamping unsupported xhigh/max to high on carbon/claude-in-agy) and emit cli_effort=''.
+      swap their suffix using live catalog effort support (clamping unsupported xhigh/max to high) and emit cli_effort=''.
     - Codex clamps 'max' -> 'xhigh'.
-    - Gemini CLI has no per-pane --effort flag -> cli_effort=''.
+    - Gemini CLI and GitHub Copilot have no per-pane --effort flag -> cli_effort=''.
     Returns (effective_model_id, cli_effort).
     """
     ef = parse_role_effort(effort)
@@ -1778,17 +2161,30 @@ def apply_role_effort(pane_what, model_id, effort):
     pw = (pane_what or "").lower()
     if pw.startswith("agy"):
         if model_id and _AGY_EFFORT_SUFFIX_RE.search(model_id):
-            mapped = "high" if (ef in ("xhigh", "max") and model_id.startswith(_AGY_NO_XHIGH_PREFIXES)) else ("xhigh" if ef == "max" else ef)
+            avail = _agy_supported_efforts(model_id)
+            if avail:
+                if ef in avail:
+                    mapped = ef
+                elif ef == "max" and "xhigh" in avail:
+                    mapped = "xhigh"
+                elif ef in ("xhigh", "max") and "high" in avail:
+                    mapped = "high"
+                elif "high" in avail:
+                    mapped = "high"
+                else:
+                    mapped = sorted(avail)[0]
+            else:
+                mapped = "high" if (ef in ("xhigh", "max") and _AGY_NO_XHIGH_RE.search(model_id)) else ("xhigh" if ef == "max" else ef)
             return _AGY_EFFORT_SUFFIX_RE.sub(f"-{mapped}", model_id), ""
         return model_id, ef
     if pw.startswith("codex"):
         return model_id, ("xhigh" if ef == "max" else ef)
-    if pw.startswith("gemini"):
+    if pw.startswith("gemini") or pw.startswith("copilot"):
         return model_id, ""
     return model_id, ef
 
 
-def resolve_role_models(cwd):
+def resolve_role_models(cwd, refresh=False):
     """Resolve effective default LEAD / SWE / QA/SEC tool+model+effort specs (project -> global -> default)."""
     proj = project_root(cwd)
     try:
@@ -1809,11 +2205,6 @@ def resolve_role_models(cwd):
             chosen, src = g_val, "global"
         else:
             chosen, src = DEFAULT_ROLE_MODELS[role], "default"
-        try:
-            pane_what, model_id, canon = parse_role_model_spec(chosen)
-        except TicketError:
-            pane_what, model_id, canon = parse_role_model_spec(DEFAULT_ROLE_MODELS[role])
-            src = "default"
 
         ef_field = ROLE_EFFORT_FIELDS[role]
         p_ef = (pm.get(ef_field) or "").strip().lower() if isinstance(pm, dict) else ""
@@ -1829,13 +2220,20 @@ def resolve_role_models(cwd):
         except TicketError:
             ef_canon, ef_src = DEFAULT_ROLE_EFFORTS[role], "default"
 
-        eff_model, cli_effort = apply_role_effort(pane_what, model_id, ef_canon)
+        try:
+            desc = describe_role_model_spec(chosen, effort=ef_canon, refresh=refresh)
+        except TicketError:
+            desc = describe_role_model_spec(DEFAULT_ROLE_MODELS[role], effort=ef_canon, refresh=refresh)
+            src = "default"
+
         out[role] = {
-            "spec": canon,
-            "pane_what": pane_what,
-            "model": eff_model,
+            "spec": desc["spec"],
+            "pane_what": desc["pane_what"],
+            "model": desc["model"],
+            "latest_id": desc["latest_id"],
+            "rolling_alias": desc["rolling_alias"],
             "effort": ef_canon,
-            "cli_effort": cli_effort,
+            "cli_effort": desc["cli_effort"],
             "source": src,
             "effort_source": ef_src,
             "project_raw": p_val or "inherit",
@@ -2005,15 +2403,20 @@ def spawn_workers(
     """From Lead pane, spawn up to 2 worker splits (SWE + QA/Sec) using configured per-project/global default models & efforts."""
     proj = project_root(cwd)
     r = _require_role(role, ("lead", "user"))
-    defaults = resolve_role_models(cwd)
+    do_refresh = (not dry_run) and (tmux_runner is None)
+    defaults = resolve_role_models(cwd, refresh=do_refresh)
     swe_raw = (swe_tool or "").strip() or defaults["swe"]["spec"]
     qa_raw = (qa_tool or "").strip() or defaults["qa"]["spec"]
-    swe_what, swe_base_model, swe_canon = parse_role_model_spec(swe_raw)
-    qa_what, qa_base_model, qa_canon = parse_role_model_spec(qa_raw)
     swe_ef = parse_role_effort(swe_effort) if (swe_effort or "").strip() else defaults["swe"]["effort"]
     qa_ef = parse_role_effort(qa_effort) if (qa_effort or "").strip() else defaults["qa"]["effort"]
-    swe_model, swe_cli_ef = apply_role_effort(swe_what, swe_base_model, swe_ef)
-    qa_model, qa_cli_ef = apply_role_effort(qa_what, qa_base_model, qa_ef)
+    swe_desc = describe_role_model_spec(swe_raw, effort=swe_ef, refresh=do_refresh)
+    qa_desc = describe_role_model_spec(qa_raw, effort=qa_ef, refresh=do_refresh)
+    swe_what, swe_model, swe_cli_ef, swe_canon, swe_latest = (
+        swe_desc["pane_what"], swe_desc["model"], swe_desc["cli_effort"], swe_desc["spec"], swe_desc["latest_id"]
+    )
+    qa_what, qa_model, qa_cli_ef, qa_canon, qa_latest = (
+        qa_desc["pane_what"], qa_desc["model"], qa_desc["cli_effort"], qa_desc["spec"], qa_desc["latest_id"]
+    )
 
     lp = (lead_pane or os.environ.get("TMUX_PANE") or "").strip()
     if not lp:
@@ -2036,9 +2439,9 @@ def spawn_workers(
 
     to_spawn = []
     if not swe_existing:
-        to_spawn.append(("swe", swe_what, swe_model, swe_cli_ef, swe_ef, swe_canon))
+        to_spawn.append(("swe", swe_what, swe_model, swe_cli_ef, swe_ef, swe_canon, swe_latest))
     if not qa_existing:
-        to_spawn.append(("qa", qa_what, qa_model, qa_cli_ef, qa_ef, qa_canon))
+        to_spawn.append(("qa", qa_what, qa_model, qa_cli_ef, qa_ef, qa_canon, qa_latest))
 
     if dry_run:
         return {
@@ -2054,8 +2457,8 @@ def spawn_workers(
             "qa_spec": qa_canon,
             "qa_effort": qa_ef,
             "would_spawn": [
-                {"role": rl, "tool": pw, "model": md, "effort": ef, "cli_effort": cef, "spec": sp}
-                for rl, pw, md, cef, ef, sp in to_spawn
+                {"role": rl, "tool": pw, "model": md, "latest_id": lid, "effort": ef, "cli_effort": cef, "spec": sp}
+                for rl, pw, md, cef, ef, sp, lid in to_spawn
             ],
             "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
             "dry_run": True,
@@ -2073,7 +2476,7 @@ def spawn_workers(
     spawned = {}
     last_target = lp
 
-    for rl, pw, md, cef, ef, sp in to_spawn:
+    for rl, pw, md, cef, ef, sp, _lid in to_spawn:
         env_parts = []
         if md:
             env_parts.append(f"AFC_PANE_MODEL={_sh_quote(md)}")

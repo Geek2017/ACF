@@ -726,19 +726,20 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             gqm_idx = ckeys.index("qa-model")
             gqe_idx = ckeys.index("qa-effort")
             rm_def = (
-                citems[glm_idx]["default"] == "neon" and citems[gsm_idx]["default"] == "carbon" and citems[gqm_idx]["default"] == "opus"
+                citems[glm_idx]["default"] == "agy:neon" and citems[gsm_idx]["default"] == "agy:carbon" and citems[gqm_idx]["default"] == "claude:opus"
                 and citems[gle_idx]["default"] == "xhigh" and citems[gse_idx]["default"] == "high" and citems[gqe_idx]["default"] == "high"
                 and all(citems[k]["default"] == "inherit" for k in (plm_idx, ple_idx, psm_idx, pse_idx, pqm_idx, pqe_idx))
-                and "neon" in citems[psm_idx]["choices"] and "carbon" in citems[psm_idx]["choices"] and "opus" in citems[psm_idx]["choices"]
+                and "agy:neon" in citems[psm_idx]["choices"] and "claude:opus" in citems[psm_idx]["choices"]
+                and "copilot:opus" in citems[psm_idx]["choices"] and "codex:astra" in citems[psm_idx]["choices"]
+                and "latest:" in mod._describe_role_model_hint("claude:opus", "high")
                 and "xhigh" in citems[pse_idx]["choices"] and "medium" in citems[pse_idx]["choices"]
             )
             cfg_app.sel[mod.TAB_CONFIG] = psm_idx
-            cfg_app.handle_key("\r")  # inherit -> neon
-            cfg_app.handle_key("\r")  # neon -> neon-xhigh
-            cfg_app.handle_key("\r")  # neon-xhigh -> carbon
-            rm_set = cfg_app.proj_modes.get("swe-model") == "carbon" and cfg_app._effective_modes().get("swe-model") == "carbon"
+            cfg_app.handle_key("\r")  # inherit -> agy:neon
+            cfg_app.handle_key("\r")  # agy:neon -> agy:carbon
+            rm_set = cfg_app.proj_modes.get("swe-model") == "agy:carbon" and cfg_app._effective_modes().get("swe-model") == "agy:carbon"
             cfg_app.handle_key("\x1b[3~")  # Del -> inherit
-            rm_inh = "swe-model" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-model") == "carbon"
+            rm_inh = "swe-model" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-model") == "agy:carbon"
             cfg_app.sel[mod.TAB_CONFIG] = pse_idx
             cfg_app.handle_key("\r")  # inherit -> default
             cfg_app.handle_key("\r")  # default -> low
@@ -748,6 +749,13 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             re_inh = "swe-effort" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-effort") == "high"
             check("Config tab exposes per-project & global LEAD/SWE/QA models & efforts, Enter cycles, Del restores inherit",
                   rm_def and rm_set and rm_inh and re_set and re_inh)
+
+            # _resolve_live_pane_cwd recovers real $$AFocus path when run-shell expanded $$ -> PID
+            real_dollar = os.path.join(tmp, "$$AFocus", "proj")
+            os.makedirs(real_dollar, exist_ok=True)
+            with mock.patch.object(mod, "run_out", return_value=real_dollar):
+                rec = mod._resolve_live_pane_cwd("/tmp/sock", "%99", "0", os.path.join(tmp, "987346AFocus", "proj"))
+            check("afc-menu recovers real $$AFocus pane cwd when run-shell expanded $$ to PID", rec == real_dollar)
 
             # Core defaults: style-ste (CLS) and code-do178c (SAS) default ON; search-hygiene, memory-summary & sitrep default OFF
             ste_idx = ckeys.index("style-ste")
