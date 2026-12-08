@@ -925,6 +925,30 @@ rules mode --pane security-fence off >/dev/null 2>&1; rc=$?
 rules mode --cwd "$OG" --project security-fence maybe >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "security-fence rejects invalid value with exit code 2" || bad "security-fence bad value" "rc=$rc"
 
+# 10p. Ticket @role hooks (lead / swe / qa+White-Hat) + SWE suppresses Plan-Execute + afc-ticket off suppresses roles
+TKDB="$T/role-tickets.db"
+rules mode --global plan-execute on >/dev/null
+out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* ]] \
+  && ok "role=lead injects LEAD thinking/scoping/spawn directive" || bad "role lead" "$ctx"
+
+out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl2\",\"cwd\":\"$OG\",\"prompt\":\"implement ticket\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Role [SWE — Execution Only]"* && "$ctx" == *"Do NOT re-plan"* && "$ctx" != *"Plan-Execute [on]"* ]] \
+  && ok "role=swe injects execution-only directive and suppresses Plan-Execute re-planning" || bad "role swe" "$ctx"
+
+out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=qa hook claude prompt "{\"session_id\":\"rl3\",\"cwd\":\"$OG\",\"prompt\":\"verify ticket\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" == *"Role [QA + White-Hat SecOps]"* && "$ctx" == *"allowlisted sec_targets"* ]] \
+  && ok "role=qa injects QA + White-Hat SecOps directive" || bad "role qa" "$ctx"
+
+AFC_TICKETS_DB="$TKDB" python3 -I "$HERE/bin/afc-ticket" --cwd "$OG" off >/dev/null
+out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl4\",\"cwd\":\"$OG\",\"prompt\":\"solo work\"}")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$ctx" != *"Role [SWE"* && "$ctx" == *"Plan-Execute [on]"* ]] \
+  && ok "afc-ticket off suppresses @role directives and restores solo Plan-Execute" || bad "role off" "$ctx"
+
 echo
 echo "$pass passed, $fail failed"
 (( KEEP )) && echo "kept: $T"

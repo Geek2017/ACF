@@ -71,8 +71,8 @@ ver = c.execute('PRAGMA user_version').fetchone()[0]
 jm = c.execute('PRAGMA journal_mode').fetchone()[0]
 print(f'ok ver={ver} jm={jm}')
 ")
-[[ "$out" == *"ok ver=1 jm=wal"* ]] \
-  && ok "schema user_version=1, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+[[ "$out" == *"ok ver=2 jm=wal"* ]] \
+  && ok "schema user_version=2, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
 
 echo "2. Project ON/OFF toggle"
 tk off >/dev/null
@@ -326,13 +326,44 @@ st_tu=$(tk ready-qa "$t_ui2" --actor @swe2 --role swe --json | python3 -c "impor
   && ok "trivial+ui skips QA but still routes through wait_user (local-first)" || bad "trivial ui" "$st_tu"
 tk approve "$t_ui2" --actor user --role user >/dev/null
 
-# risky + auto routes through qa -> wait_user
+# risky + auto requires QA White-Hat sec-check before qa-pass -> wait_user
 t_risk=$(tk add "Auth token tweak" --size risky --lane auto --accept "Security tests pass" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 tk claim "$t_risk" --owner @swe1 --pane %31 --role swe >/dev/null
 tk ready-qa "$t_risk" --actor @swe1 --role swe --workdir "$WT" >/dev/null
+out=$(tk qa-pass "$t_risk" --actor @qa1 --role qa 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"requires White-Hat security check"* ]] \
+  && ok "risky ticket blocks qa-pass until QA White-Hat sec-check is recorded" || bad "risky needs sec-check" "rc=$rc $out"
+
+# sec-check refuses unallowlisted external host fail-closed
+out=$(tk sec-check "$t_risk" --target "https://evil.example.com" --note "probe" --actor @qa1 --role qa 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"NOT in project sec_targets allowlist"* ]] \
+  && ok "QA White-Hat sec-check refuses unallowlisted external host fail-closed" || bad "sec unallowlisted" "rc=$rc $out"
+
+# set-targets rejects wildcard, accepts owned domain; sec-check succeeds & unblocks qa-pass -> wait_user
+out=$(tk set-targets "*.kingcaller.ai" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"no spaces or wildcards"* ]] \
+  && ok "set-targets rejects wildcard host" || bad "wildcard target" "rc=$rc $out"
+
+tk set-targets "https://staging.kingcaller.ai" "10.0.0.5" >/dev/null
+tk sec-check "$t_risk" --target "https://staging.kingcaller.ai/login" --note "IDOR/UFW/SSH/.env verified" --actor @qa1 --role qa >/dev/null
 st_rw=$(tk qa-pass "$t_risk" --actor @qa1 --role qa --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
 [[ "$st_rw" == "wait_user" ]] \
-  && ok "risky+auto routes qa -> wait_user before done" || bad "risky wait_user" "$st_rw"
+  && ok "risky+auto with White-Hat sec-check on allowlisted host routes qa -> wait_user" || bad "risky wait_user" "$st_rw"
+
+# qa-fail --sec tags [SEC] and clears sec_checked
+t_secf=$(tk add "API auth check" --size risky --lane auto --accept "IDOR fixed" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+tk claim "$t_secf" --owner @swe1 --pane %31 --role swe >/dev/null
+tk ready-qa "$t_secf" --actor @swe1 --role swe --workdir "$WT" >/dev/null
+tk sec-check "$t_secf" --target "localhost:3000" --note "initial check" --actor @qa1 --role qa >/dev/null
+sec_f=$(tk qa-fail "$t_secf" --sec --repro "GET /api/orders/2 as user 1 leaked data" --actor @qa1 --role qa --json)
+sf_ok=$(python3 -c "
+import sys, json
+d = json.loads(sys.argv[1])
+assert d['status'] == 'ready' and d['sec_checked'] is False and d['repro'].startswith('[SEC] ')
+print('OK')
+" "$sec_f" 2>&1)
+[[ "$sf_ok" == "OK" ]] \
+  && ok "qa-fail --sec marks [SEC] finding and resets sec_checked=False" || bad "qa-fail sec" "$sf_ok $sec_f"
 
 echo "8. Bounded Lead inline-fix (E2a)"
 git -C "$REPO" checkout -q -- app.py
@@ -379,6 +410,89 @@ st_in=$(tk inline-fix "$t_in_triv" --actor @zebu --role lead --json | python3 -c
 ev_cnt=$(tk events --limit 100 --json | python3 -c "import sys,json; print(len(json.load(sys.stdin)))")
 (( ev_cnt >= 15 )) \
   && ok "ticket_events audit log recorded $ev_cnt events" || bad "audit log" "ev_cnt=$ev_cnt"
+
+echo "9. Lead on-demand 2-split spawner (SWE + QA/Sec), role-set sync, and Alt+R / Alt+B menus"
+sp_ok=$(python3 -I -c "
+import sys
+sys.path.insert(0, '$LIB')
+import tickets
+
+# Mock tmux state: 1 split open (Lead pane %1)
+panes = [{'pane_id': '%1', 'window_id': '@1', 'pid': '111', 'role': '', 'agent': 'zebu', 'path': '$REPO'}]
+next_id = [2]
+calls = []
+
+def fake_tmux(args, timeout=5):
+    calls.append(args)
+    if args[0] == 'list-panes':
+        out = '\n'.join(f\"{p['pane_id']}\t{p['window_id']}\t{p['pid']}\t{p['role']}\t{p['agent']}\t{p['path']}\" for p in panes)
+        return 0, out, ''
+    if args[0] == 'split-window':
+        nid = f'%{next_id[0]}'; next_id[0] += 1
+        panes.append({'pane_id': nid, 'window_id': '@1', 'pid': '222', 'role': '', 'agent': '', 'path': '$REPO'})
+        return 0, nid, ''
+    if args[0] == 'set':
+        if '-pu' in args:
+            pid = args[args.index('-t') + 1]
+            for p in panes:
+                if p['pane_id'] == pid: p['role'] = ''
+        else:
+            pid = args[args.index('-t') + 1]
+            val = args[-1]
+            for p in panes:
+                if p['pane_id'] == pid: p['role'] = val
+        return 0, '', ''
+    if args[0] == 'run-shell':
+        return 0, '', ''
+    return 1, '', 'unexpected'
+
+# 1st spawn from single pane creates exactly 2 splits: swe (%2) and qa (%3)
+r1 = tickets.spawn_workers('$REPO', lead_pane='%1', swe_tool='claude', qa_tool='codex', actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert r1['lead_pane'] == '%1' and r1['swe_pane'] == '%2' and r1['qa_pane'] == '%3'
+assert r1['spawned'] == {'swe': '%2', 'qa': '%3'} and r1['reused'] == []
+assert [p['role'] for p in panes] == ['lead', 'swe', 'qa']
+
+# 2nd spawn reuses existing swe + qa and spawns 0 duplicates
+r2 = tickets.spawn_workers('$REPO', lead_pane='%1', actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert r2['spawned'] == {} and sorted(r2['reused']) == ['qa', 'swe'] and len(panes) == 3
+
+# role-set lead on %2 clears old Lead (%1) and updates tickets.db Lead to @swe_promoted
+rs = tickets.set_pane_role('$REPO', '%2', 'lead', agent='@swe_promoted', actor='user', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert rs['cleared_panes'] == ['%1'] and panes[0]['role'] == '' and panes[1]['role'] == 'lead'
+assert tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_agent'] == '@swe_promoted'
+
+# Alt+R role-menu and Alt+B board-menu build valid display-menu argv
+rm = tickets.build_role_menu_args('c1', '%2', '$REPO', current_role='lead', agent='@swe_promoted', db='$AFC_TICKETS_DB')
+bm = tickets.build_board_menu_args('c1', '%2', '$REPO', db='$AFC_TICKETS_DB')
+assert rm[0] == 'display-menu' and any('Assign QA / White-Hat' in x for x in rm) and any('Spawn SWE + QA/Sec' in x for x in rm)
+assert bm[0] == 'display-menu' and any('Jump to oldest waiting' in x for x in bm)
+print('OK')
+" 2>&1)
+[[ "$sp_ok" == "OK" ]] \
+  && ok "Lead spawner creates 2 splits (SWE+QA/Sec) with zero duplicates, role-set syncs Lead, Alt+R/Alt+B menus valid" || bad "spawn/menus" "$sp_ok"
+
+# Test v1 -> v2 schema migration on an existing v1 DB
+mig_ok=$(python3 -I -c "
+import sqlite3, sys
+sys.path.insert(0, '$LIB')
+import tickets
+p = '$T/v1.db'
+c = sqlite3.connect(p)
+c.executescript('''
+CREATE TABLE project_config (project TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, lead_agent TEXT NOT NULL DEFAULT '', lead_pane TEXT NOT NULL DEFAULT '', lead_assigned_at REAL NOT NULL DEFAULT 0, lead_handoff_note TEXT NOT NULL DEFAULT '', gate_cmd TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL);
+CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL, size TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL, accept TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL DEFAULT '', owner_pane TEXT NOT NULL DEFAULT '', claimed_at REAL NOT NULL DEFAULT 0, bounces INTEGER NOT NULL DEFAULT 0, gate_runs INTEGER NOT NULL DEFAULT 0, commit_sha TEXT NOT NULL DEFAULT '', tree_fp TEXT NOT NULL DEFAULT '', repro TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket_id INTEGER, event TEXT NOT NULL, from_status TEXT NOT NULL DEFAULT '', to_status TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+PRAGMA user_version = 1;
+''')
+c.close()
+cfg = tickets.get_project_config('$REPO', db=p)
+assert cfg['sec_targets'] == []
+c2 = sqlite3.connect(p)
+assert c2.execute('PRAGMA user_version').fetchone()[0] == 2
+print('OK')
+" 2>&1)
+[[ "$mig_ok" == "OK" ]] \
+  && ok "schema migrates cleanly in place from v1 to v2" || bad "v1->v2 migration" "$mig_ok"
 
 echo
 echo "$pass passed, $fail failed"

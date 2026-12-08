@@ -4,9 +4,14 @@
 Usage:
   afc-ticket on | off                                              enable/disable workflow for project
   afc-ticket set-gate "<cmd>"                                      configure fail-closed gate command
+  afc-ticket set-targets <host...> | --clear                       allowlist owned hosts for QA White-Hat probes
   afc-ticket lead                                                  show assigned Lead & handoff context
   afc-ticket lead assign <agent> [--pane %ID] [--note "..."]       assign Lead to any agent (transfers Lead work)
   afc-ticket lead handoff <to-agent> [--pane %ID] [--note "..."]   hand off Lead role + active state to new Lead
+  afc-ticket spawn [--swe-tool T] [--qa-tool T] [--pane %ID]       spawn missing SWE + QA/Sec splits (max 2)
+  afc-ticket role-set <pane_id> <lead|swe|qa|clear> [--agent A]    set/clear tmux @role & sync Lead
+  afc-ticket role-menu <client> <pane_id> <pane_pid> <cwd>         open Alt+R role popup menu
+  afc-ticket board-menu <client> <pane_id> <cwd>                   open Alt+B ticket board / jump popup
   afc-ticket add "<title>" [--size trivial|normal|risky] [--lane ui|auto]
                  [--accept "..."] [--depends-on ID[,ID]] [--actor A] [--role lead|user]
   afc-ticket list [--status S] [--json]
@@ -18,8 +23,9 @@ Usage:
   afc-ticket reclaim <id> [--actor A] [--role lead|user]
   afc-ticket ready-qa <id> [--actor A] [--role swe|lead] [--workdir DIR]
   afc-ticket inline-fix <id> --actor <lead> [--workdir DIR]
-  afc-ticket qa-pass <id> [--actor A] [--workdir DIR] [--note "..."]
-  afc-ticket qa-fail <id> --repro "<steps>" [--actor A]
+  afc-ticket sec-check <id> --target <host> --note "<audit>"       record QA White-Hat security audit
+  afc-ticket qa-pass <id> [--actor A] [--workdir DIR] [--note "..."] [--sec-target H --sec-note "..."]
+  afc-ticket qa-fail <id> --repro "<steps>" [--sec] [--actor A]
   afc-ticket approve <id> [--actor A] [--role lead|user] [--workdir DIR] [--note "..."]
   afc-ticket reject <id> --note "<why>" [--actor A] [--role lead|user]
   afc-ticket unblock <id> [--actor user] [--note "..."]
@@ -75,8 +81,10 @@ def _print_status(s):
     state = "ON" if s["enabled"] else "OFF"
     lead = s["lead_agent"] or "(unassigned)"
     gate = s["gate_cmd"] or "(not set — fail-closed)"
+    targets = ", ".join(s.get("sec_targets") or []) or "(local only)"
     print(f"Project:  {s['project']}")
     print(f"Workflow: {state}  |  Lead: {lead}  |  Gate: {gate}")
+    print(f"SecTgts:  {targets}")
     print(
         f"Counts:   ready={c['ready']}  doing={c['doing']}  qa={c['qa']}  "
         f"passed={c['passed']}  wait_user={c['wait_user']}  blocked={c['blocked']}  "
@@ -113,6 +121,46 @@ def _build_parser():
     sp_gate = sub.add_parser("set-gate", parents=[common])
     sp_gate.add_argument("gate_cmd")
     sp_gate.add_argument("--actor", default="user")
+
+    sp_tgts = sub.add_parser("set-targets", parents=[common])
+    sp_tgts.add_argument("targets", nargs="*")
+    sp_tgts.add_argument("--clear", action="store_true")
+    sp_tgts.add_argument("--actor", default="user")
+
+    sp_spawn = sub.add_parser("spawn", parents=[common])
+    sp_spawn.add_argument("--swe-tool", default="claude")
+    sp_spawn.add_argument("--qa-tool", default="claude")
+    sp_spawn.add_argument("--pane", default="")
+    sp_spawn.add_argument("--actor", default="")
+    sp_spawn.add_argument("--role", default="lead")
+    sp_spawn.add_argument("--dry-run", action="store_true")
+
+    sp_rset = sub.add_parser("role-set", parents=[common])
+    sp_rset.add_argument("pane_id")
+    sp_rset.add_argument("role_val")
+    sp_rset.add_argument("--agent", default="")
+    sp_rset.add_argument("--actor", default="user")
+    sp_rset.add_argument("--note", default="")
+
+    sp_rmenu = sub.add_parser("role-menu", parents=[common])
+    sp_rmenu.add_argument("client")
+    sp_rmenu.add_argument("pane_id")
+    sp_rmenu.add_argument("pane_pid", nargs="?", default="")
+    sp_rmenu.add_argument("menu_cwd", nargs="?", default="")
+    sp_rmenu.add_argument("--role", default="")
+    sp_rmenu.add_argument("--agent", default="")
+
+    sp_bmenu = sub.add_parser("board-menu", parents=[common])
+    sp_bmenu.add_argument("client")
+    sp_bmenu.add_argument("pane_id")
+    sp_bmenu.add_argument("menu_cwd", nargs="?", default="")
+
+    sp_sec = sub.add_parser("sec-check", parents=[common])
+    sp_sec.add_argument("id", type=int)
+    sp_sec.add_argument("--target", required=True)
+    sp_sec.add_argument("--note", required=True)
+    sp_sec.add_argument("--actor", default="")
+    sp_sec.add_argument("--role", default="qa")
 
     sp_lead = sub.add_parser("lead", parents=[common])
     sp_lead.add_argument("lead_action", nargs="?", default="show", choices=("show", "assign", "handoff"))
@@ -178,10 +226,13 @@ def _build_parser():
     sp_qp.add_argument("--role", default="qa")
     sp_qp.add_argument("--workdir", default=None)
     sp_qp.add_argument("--note", default="")
+    sp_qp.add_argument("--sec-target", default="")
+    sp_qp.add_argument("--sec-note", default="")
 
     sp_qf = sub.add_parser("qa-fail", parents=[common])
     sp_qf.add_argument("id", type=int)
     sp_qf.add_argument("--repro", default="")
+    sp_qf.add_argument("--sec", action="store_true", dest="is_sec")
     sp_qf.add_argument("--actor", default="")
     sp_qf.add_argument("--role", default="qa")
 
@@ -243,6 +294,54 @@ def main(argv):
         elif cmd == "set-gate":
             res = tickets.set_gate(cwd, ns.gate_cmd, actor=ns.actor, db=db)
             _out(res, as_json, lambda d: print(f"gate_cmd = {d['gate_cmd'] or '(cleared)'}"))
+        elif cmd == "set-targets":
+            res = tickets.set_sec_targets(cwd, ns.targets, clear=ns.clear, actor=ns.actor, db=db)
+            _out(res, as_json, lambda d: print(f"sec_targets = {', '.join(d['sec_targets']) or '(local only)'}"))
+        elif cmd == "sec-check":
+            res = tickets.sec_check(cwd, ns.id, target=ns.target, note=ns.note, actor=ns.actor, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(f"#{d['id']} sec_checked=True {d['sec_notes']}"))
+        elif cmd == "spawn":
+            res = tickets.spawn_workers(
+                cwd, lead_pane=ns.pane, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
+                actor=ns.actor, role=ns.role, dry_run=ns.dry_run, db=db,
+            )
+            _out(res, as_json, lambda d: print(
+                f"Lead={d['lead_pane']}  SWE={d['swe_pane'] or '-'}  QA/Sec={d['qa_pane'] or '-'}"
+                + (" (dry-run)" if d.get("dry_run") else "")
+            ))
+        elif cmd == "role-set":
+            res = tickets.set_pane_role(
+                cwd, ns.pane_id, ns.role_val, agent=ns.agent, actor=ns.actor, note=ns.note, db=db,
+            )
+            _out(res, as_json, lambda d: print(f"{d['pane_id']} @role = {d['role'] or '(cleared)'}"))
+        elif cmd == "role-menu":
+            mcwd = ns.menu_cwd or cwd
+            cur_role = ns.role
+            cur_agent = ns.agent
+            if not cur_role or not cur_agent:
+                rc, out, _ = tickets._default_tmux_run(
+                    ["display-message", "-p", "-t", ns.pane_id, "#{@role}\t#{@agent}"]
+                )
+                if rc == 0:
+                    parts = out.split("\t")
+                    if not cur_role and len(parts) > 0:
+                        cur_role = parts[0].strip()
+                    if not cur_agent and len(parts) > 1:
+                        cur_agent = parts[1].strip()
+            argv_menu = tickets.build_role_menu_args(
+                ns.client, ns.pane_id, mcwd, current_role=cur_role, agent=cur_agent, db=db,
+            )
+            rc, _, err = tickets._default_tmux_run(argv_menu, timeout=10)
+            if rc != 0:
+                print(f"afc-ticket: {err or 'display-menu failed'}", file=sys.stderr)
+                return 1
+        elif cmd == "board-menu":
+            mcwd = ns.menu_cwd or cwd
+            argv_menu = tickets.build_board_menu_args(ns.client, ns.pane_id, mcwd, db=db)
+            rc, _, err = tickets._default_tmux_run(argv_menu, timeout=10)
+            if rc != 0:
+                print(f"afc-ticket: {err or 'display-menu failed'}", file=sys.stderr)
+                return 1
         elif cmd == "lead":
             if ns.lead_action == "show":
                 cfg = tickets.get_project_config(cwd, db=db)
@@ -306,10 +405,13 @@ def main(argv):
             res = tickets.inline_fix(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "qa-pass":
-            res = tickets.qa_pass(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, note=ns.note, db=db)
+            res = tickets.qa_pass(
+                cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir,
+                note=ns.note, sec_target=ns.sec_target, sec_note=ns.sec_note, db=db,
+            )
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "qa-fail":
-            res = tickets.qa_fail(cwd, ns.id, repro=ns.repro, actor=ns.actor, role=ns.role, db=db)
+            res = tickets.qa_fail(cwd, ns.id, repro=ns.repro, actor=ns.actor, role=ns.role, is_sec=ns.is_sec, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "approve":
             res = tickets.approve_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, note=ns.note, db=db)

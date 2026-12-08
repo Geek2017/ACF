@@ -46,7 +46,7 @@ Other commands:
   afc-rules memory [--dry-run] [FOLDER...]         Claude's auto-memory into each project's _ai/memory
   afc-rules doctor                                 what is in place
 """
-import datetime, fnmatch, glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+import datetime, fnmatch, glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 CFG = f"{HOME}/.config/agents"
@@ -168,6 +168,28 @@ SECURITY_FENCE_PROMPT = (
     "defaults), state the gap or risk plainly, ask concise clarifying question(s), and wait for the user's "
     "answer before resuming. Overrides auto-execution."
 )
+
+ROLE_PROMPTS = {
+    "lead": (
+        "Role [LEAD]: You own thinking, scoping, and ticket locking. Clarify ambiguities with the user under "
+        "Security Fence, size tickets (trivial|normal|risky, ui|auto), write --accept criteria via `afc-ticket add`, "
+        "and spawn SWE + QA/Sec splits via `afc-ticket spawn` when only 1 split is open and work is ready. "
+        "Write NO product code for normal/risky tasks (only bounded `afc-ticket inline-fix` for trivial <=1-file "
+        "<=10-line non-risky fixes). Approve or reject wait_user tickets on the user's word."
+    ),
+    "swe": (
+        "Role [SWE — Execution Only]: Do NOT re-plan Lead's locked ticket. Claim via `afc-ticket claim`, "
+        "implement strictly to --accept, write and pass unit tests, run `afc-ticket ready-qa`, and hand off "
+        "to QA/Sec. Hard-stop and escalate to Lead only if the codebase contradicts the spec or triggers Security Fence."
+    ),
+    "qa": (
+        "Role [QA + White-Hat SecOps]: Verify acceptance criteria, regressions, and edge/failure paths independently. "
+        "On risky tickets or live deploys, perform White-Hat security checks (OWASP Top 10, IDOR, auth, secrets, CVEs; "
+        "post-deploy UFW, open ports, Docker 127.0.0.1 binds, SSH key-only, /.env & /.git failure) ONLY against "
+        "allowlisted sec_targets (`afc-ticket sec-check`). Pass via `afc-ticket qa-pass` or bounce with proof via "
+        "`afc-ticket qa-fail --repro` (add --sec for security findings; max 2 bounces)."
+    ),
+}
 # A reply that hands the user a localhost address: the local-first turn waits for their word, not for a commit
 LOCALHOST_URL_RE = re.compile(r"\b(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d{2,5})?\b", re.I)
 
@@ -270,7 +292,51 @@ def pane_mode_overrides(pane_id=""):
     return afc_state.read_pane_modes(cmd, pane)
 
 
-def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
+def pane_role_override(pane_id=""):
+    """Read tmux pane @role ('lead'|'swe'|'qa'), honoring AFC_PANE_ROLE override for deterministic tests."""
+    env_r = (os.environ.get("AFC_PANE_ROLE") or "").strip().lower()
+    if env_r in ROLE_PROMPTS:
+        return env_r
+    where = fleet_pane()
+    if pane_id:
+        cmd = where[0] if where else [tmux_cmd(), "-L", SOCK]
+        pane = pane_id
+    elif where:
+        cmd, pane = where
+    else:
+        return ""
+    try:
+        r = subprocess.run(
+            list(cmd) + ["display-message", "-p", "-t", pane, "#{@role}"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if r.returncode != 0:
+            return ""
+        val = r.stdout.strip().lower()
+        return val if val in ROLE_PROMPTS else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _ticket_workflow_enabled(cwd):
+    """Read-only check of project_config.enabled in tickets.db; defaults True when DB/project absent."""
+    try:
+        import tickets as afc_tickets  # noqa: PLC0415
+        p = afc_tickets.db_path()
+        if not os.path.isfile(p):
+            return True
+        proj = afc_tickets.project_root(cwd)
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute("SELECT enabled FROM project_config WHERE project = ?", (proj,)).fetchone()
+            return True if row is None else bool(row[0])
+        finally:
+            conn.close()
+    except Exception:
+        return True
+
+
+def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id="", pane_role=None):
     """Resolve effective modes including Doctrine, Mental Model, CLS, SAS, Hygiene, Memory, SITREP & Git Ops."""
     g_doc = setting("doctrine", "off")
     g_mod = setting("mental-model", "off")
@@ -336,6 +402,9 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
     else:
         eff_sec_fence = g_sec_fence != "off"
 
+    raw_role = pane_role_override(pane_id) if pane_role is None else (pane_role or "").strip().lower()
+    eff_role = raw_role if (raw_role in ROLE_PROMPTS and _ticket_workflow_enabled(cwd)) else ""
+
     return {
         "project": pkey,
         "doctrine": pick(pane_doc, p_doc, g_doc, DOCTRINE_PROMPTS),
@@ -351,6 +420,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id=""):
         "local-first": eff_local,
         "plan-execute": eff_plan_exec,
         "security-fence": eff_sec_fence,
+        "role": eff_role,
     }
 
 
@@ -374,10 +444,12 @@ def mode_tags(eff):
         tags.append("HotReload")
     if eff.get("local-first"):
         tags.append("LocalFirst")
-    if eff.get("plan-execute"):
+    if eff.get("plan-execute") and eff.get("role") != "swe":
         tags.append("PlanExec")
     if eff.get("security-fence"):
         tags.append("Fence")
+    if eff.get("role") in ROLE_PROMPTS:
+        tags.append("Role=" + eff["role"].upper())
     return tags
 
 
@@ -413,10 +485,12 @@ def guidance_nudge(cwd, eff=None):
         parts.append(LOCALHOST_HOT_RELOAD_PROMPT)
     if eff.get("local-first"):
         parts.append(LOCAL_FIRST_PROMPT)
-    if eff.get("plan-execute"):
+    if eff.get("plan-execute") and eff.get("role") != "swe":
         parts.append(PLAN_EXECUTE_PROMPT)
     if eff.get("security-fence"):
         parts.append(SECURITY_FENCE_PROMPT)
+    if eff.get("role") in ROLE_PROMPTS:
+        parts.append(ROLE_PROMPTS[eff["role"]])
     if eff["sitrep"]:
         parts.append(sitrep_prompt(eff))
     if not parts:

@@ -13,12 +13,14 @@ import sqlite3
 import subprocess
 import time
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
 VALID_STATUSES = ("ready", "doing", "qa", "passed", "wait_user", "blocked", "done", "cancelled")
 VALID_ROLES = ("lead", "swe", "qa", "user")
+VALID_PANE_ROLES = ("lead", "swe", "qa")
+VALID_SPAWN_TOOLS = ("claude", "codex", "agy", "gemini", "copilot", "opencode", "devin")
 
 ACTIVE_UI_STATUSES = ("doing", "qa", "wait_user")
 TERMINAL_STATUSES = ("done", "cancelled")
@@ -145,6 +147,7 @@ _SCHEMA_STMTS = (
         lead_assigned_at REAL NOT NULL DEFAULT 0,
         lead_handoff_note TEXT NOT NULL DEFAULT '',
         gate_cmd TEXT NOT NULL DEFAULT '',
+        sec_targets TEXT NOT NULL DEFAULT '[]',
         updated_at REAL NOT NULL
     )
     """,
@@ -166,6 +169,8 @@ _SCHEMA_STMTS = (
         commit_sha TEXT NOT NULL DEFAULT '',
         tree_fp TEXT NOT NULL DEFAULT '',
         repro TEXT NOT NULL DEFAULT '',
+        sec_checked INTEGER NOT NULL DEFAULT 0,
+        sec_notes TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
@@ -203,6 +208,11 @@ def _init_schema(conn):
             for stmt in _SCHEMA_STMTS:
                 conn.execute(stmt)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif ver == 1:
+            conn.execute("ALTER TABLE project_config ADD COLUMN sec_targets TEXT NOT NULL DEFAULT '[]'")
+            conn.execute("ALTER TABLE tickets ADD COLUMN sec_checked INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE tickets ADD COLUMN sec_notes TEXT NOT NULL DEFAULT ''")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
         if conn.in_transaction:
@@ -214,13 +224,15 @@ def _row_dict(row):
     if row is None:
         return None
     d = dict(row)
-    if "depends_on" in d and isinstance(d["depends_on"], str):
-        try:
-            d["depends_on"] = json.loads(d["depends_on"])
-        except ValueError:
-            d["depends_on"] = []
-    if "enabled" in d:
-        d["enabled"] = bool(d["enabled"])
+    for jkey in ("depends_on", "sec_targets"):
+        if jkey in d and isinstance(d[jkey], str):
+            try:
+                d[jkey] = json.loads(d[jkey])
+            except ValueError:
+                d[jkey] = []
+    for bkey in ("enabled", "sec_checked"):
+        if bkey in d:
+            d[bkey] = bool(d[bkey])
     return d
 
 
@@ -711,6 +723,7 @@ def status_summary(cwd, db=None):
         "lead_agent": cfg["lead_agent"],
         "lead_pane": cfg["lead_pane"],
         "gate_cmd": cfg["gate_cmd"],
+        "sec_targets": cfg.get("sec_targets") or [],
         "counts": counts,
     }
 
@@ -1090,7 +1103,120 @@ def inline_fix(cwd, ticket_id, actor="", role="lead", workdir=None, gate_runner=
             raise
 
 
-def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", db=None):
+def _normalize_target_host(raw):
+    """Extract normalized lowercase host from a URL, host:port, or bare host/IP."""
+    s = (raw or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[1]
+    if s.startswith("["):
+        return s.split("]", 1)[0].lstrip("[")
+    return s.split(":", 1)[0]
+
+
+def _validate_target(raw):
+    t = (raw or "").strip()
+    if not t or "*" in t or any(c.isspace() for c in t):
+        raise TicketError(f"invalid security target '{raw}' (no spaces or wildcards allowed)")
+    host = _normalize_target_host(t)
+    if not host or not re.match(r"^[a-z0-9._:-]+$", host):
+        raise TicketError(f"invalid security target host in '{raw}'")
+    return t
+
+
+def is_target_allowed(target, allowed_targets):
+    """Allow local/localhost/127.0.0.1/::1 or hosts explicitly listed in project sec_targets."""
+    host = _normalize_target_host(target)
+    if not host:
+        return False
+    if host in ("local", "localhost", "127.0.0.1", "::1"):
+        return True
+    allowed_hosts = {_normalize_target_host(a) for a in (allowed_targets or [])}
+    return host in allowed_hosts
+
+
+def set_sec_targets(cwd, targets, clear=False, actor="user", db=None):
+    """Configure per-project allowlisted owned domains/IPs for QA White-Hat security probes."""
+    proj = project_root(cwd)
+    if clear:
+        cleaned = []
+    else:
+        cleaned = []
+        for raw in (targets or []):
+            t = _validate_target(raw)
+            if t not in cleaned:
+                cleaned.append(t)
+        if not cleaned:
+            raise TicketError("provide at least one target or pass --clear")
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_project_row(conn, proj, now)
+            conn.execute(
+                "UPDATE project_config SET sec_targets = ?, updated_at = ? WHERE project = ?",
+                (json.dumps(cleaned), now, proj),
+            )
+            _log_event(
+                conn, proj, None, "set_targets", actor=actor, role="user",
+                detail=", ".join(cleaned) if cleaned else "(cleared)", now=now,
+            )
+            row = conn.execute("SELECT * FROM project_config WHERE project = ?", (proj,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def sec_check(cwd, ticket_id, target, note, actor="", role="qa", db=None):
+    """Record a White-Hat security check by QA against an explicitly allowlisted owned target."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("qa",))
+    tgt = _validate_target(target)
+    clean_note = (note or "").strip()
+    if not clean_note:
+        raise TicketError("sec-check requires --note summarizing verified security checks")
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_enabled(cfg)
+            allowed = json.loads(cfg["sec_targets"] or "[]")
+            if not is_target_allowed(tgt, allowed):
+                raise TicketError(
+                    f"target '{tgt}' is NOT in project sec_targets allowlist (run 'afc-ticket set-targets <host>')"
+                )
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
+            ).fetchone()
+            if row is None:
+                raise TicketError(f"ticket #{ticket_id} not found")
+            if row["status"] != "qa":
+                raise TicketError(f"ticket #{ticket_id} must be 'qa' for sec-check (is '{row['status']}')")
+            conn.execute(
+                "UPDATE tickets SET sec_checked = 1, sec_notes = ?, updated_at = ? WHERE id = ? AND project = ?",
+                (f"[{tgt}] {clean_note}", now, int(ticket_id), proj),
+            )
+            _log_event(
+                conn, proj, int(ticket_id), "sec_check",
+                from_status="qa", to_status="qa",
+                actor=actor, role=r, detail=f"target={tgt}: {clean_note}", now=now,
+            )
+            updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_target="", sec_note="", db=None):
     proj = project_root(cwd)
     wdir = os.path.realpath(os.path.expanduser(workdir or cwd))
     r = _require_role(role, ("qa",))
@@ -1114,15 +1240,30 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", db=None)
                     raise TicketError(
                         f"UI tree fingerprint drifted since ready-qa (pinned={row['tree_fp'][:12]}, live={live_fp[:12]}); re-gate required"
                     )
+            sec_done = bool(row["sec_checked"])
+            sec_notes = row["sec_notes"] or ""
+            if (sec_note or "").strip():
+                tgt = _validate_target(sec_target)
+                allowed = json.loads(cfg["sec_targets"] or "[]")
+                if not is_target_allowed(tgt, allowed):
+                    raise TicketError(
+                        f"target '{tgt}' is NOT in project sec_targets allowlist (run 'afc-ticket set-targets <host>')"
+                    )
+                sec_done = True
+                sec_notes = f"[{tgt}] {sec_note.strip()}"
+            if row["size"] == "risky" and not sec_done:
+                raise TicketError(
+                    f"risky ticket #{ticket_id} requires White-Hat security check first (run 'afc-ticket sec-check {ticket_id} --target <host> --note \"...\"')"
+                )
             target = _next_status_after_qa_pass(row["size"], row["lane"])
             conn.execute(
-                "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ? AND project = ?",
-                (target, now, int(ticket_id), proj),
+                "UPDATE tickets SET status = ?, sec_checked = ?, sec_notes = ?, updated_at = ? WHERE id = ? AND project = ?",
+                (target, 1 if sec_done else 0, sec_notes, now, int(ticket_id), proj),
             )
             _log_event(
                 conn, proj, int(ticket_id), "qa_pass",
                 from_status="qa", to_status=target,
-                actor=actor, role=r, detail=note or "", now=now,
+                actor=actor, role=r, detail=note or (sec_notes if sec_done else ""), now=now,
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
@@ -1132,12 +1273,13 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", db=None)
             raise
 
 
-def qa_fail(cwd, ticket_id, repro, actor="", role="qa", db=None):
+def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
     proj = project_root(cwd)
     r = _require_role(role, ("qa",))
     rep = (repro or "").strip()
     if not rep:
         raise TicketError("qa-fail requires --repro (no repro, no bounce)")
+    stored_rep = f"[SEC] {rep}" if is_sec else rep
     now = time.time()
 
     with _connect(db) as conn:
@@ -1155,23 +1297,23 @@ def qa_fail(cwd, ticket_id, repro, actor="", role="qa", db=None):
             new_bounces = int(row["bounces"]) + 1
             if new_bounces > MAX_BOUNCES:
                 target = "blocked"
-                ev = "qa_fail_blocked"
+                ev = "qa_sec_fail_blocked" if is_sec else "qa_fail_blocked"
             else:
                 target = "ready"
-                ev = "qa_fail"
+                ev = "qa_sec_fail" if is_sec else "qa_fail"
             conn.execute(
                 """
                 UPDATE tickets
                 SET status = ?, bounces = ?, gate_runs = 0, owner = '', owner_pane = '',
-                    claimed_at = 0, repro = ?, updated_at = ?
+                    claimed_at = 0, repro = ?, sec_checked = 0, sec_notes = '', updated_at = ?
                 WHERE id = ? AND project = ?
                 """,
-                (target, new_bounces, rep, now, int(ticket_id), proj),
+                (target, new_bounces, stored_rep, now, int(ticket_id), proj),
             )
             _log_event(
                 conn, proj, int(ticket_id), ev,
                 from_status="qa", to_status=target,
-                actor=actor, role=r, detail=f"bounce={new_bounces}/{MAX_BOUNCES}: {rep}", now=now,
+                actor=actor, role=r, detail=f"bounce={new_bounces}/{MAX_BOUNCES}: {stored_rep}", now=now,
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
@@ -1347,3 +1489,280 @@ def cancel_ticket(cwd, ticket_id, reason="", actor="", role="lead", db=None):
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+
+# ---- Tmux Integration: Role Assignment, On-Demand 2-Split Spawner & Alt+R / Alt+B Menus ---------
+
+def _tmux_base():
+    sock_env = (os.environ.get("TMUX") or "").split(",")[0]
+    if sock_env:
+        return ["tmux", "-S", sock_env]
+    return ["tmux", "-L", os.environ.get("AGENTS_SOCK") or "agents"]
+
+
+def _default_tmux_run(args, timeout=5):
+    try:
+        r = subprocess.run(_tmux_base() + list(args), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def _list_window_panes(pane_id, tmux_runner=None):
+    """Return list of dicts {pane_id, window_id, pid, role, agent, path} for pane_id's tmux window."""
+    run = tmux_runner or _default_tmux_run
+    rc, out, err = run([
+        "list-panes", "-t", pane_id,
+        "-F", "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{@role}\t#{@agent}\t#{pane_current_path}",
+    ])
+    if rc != 0:
+        raise TicketError(f"tmux list-panes failed for {pane_id}: {err or f'exit {rc}'}")
+    panes = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        while len(parts) < 6:
+            parts.append("")
+        panes.append({
+            "pane_id": parts[0].strip(),
+            "window_id": parts[1].strip(),
+            "pid": parts[2].strip(),
+            "role": parts[3].strip().lower(),
+            "agent": parts[4].strip(),
+            "path": parts[5].strip(),
+        })
+    return panes
+
+
+def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runner=None, db=None):
+    """Set or clear tmux @role on pane_id; when setting 'lead', clears prior Lead pane and syncs tickets.db."""
+    rv = (role_val or "").strip().lower()
+    if rv not in ("lead", "swe", "qa", "clear"):
+        raise TicketError(f"invalid pane role '{role_val}' (valid: lead, swe, qa, clear)")
+    pid_str = (pane_id or os.environ.get("TMUX_PANE") or "").strip()
+    if not pid_str:
+        raise TicketError("pane_id is required (pass --pane %ID or run inside tmux)")
+
+    run = tmux_runner or _default_tmux_run
+    cleared_panes = []
+    handoff = None
+
+    if rv == "clear":
+        rc, _, err = run(["set", "-pu", "-t", pid_str, "@role"])
+        if rc != 0:
+            raise TicketError(f"failed to clear @role on {pid_str}: {err}")
+        return {"pane_id": pid_str, "role": "", "cleared_panes": [], "handoff": None}
+
+    resolved_agent = (agent or "").strip()
+    if rv == "lead":
+        panes = _list_window_panes(pid_str, tmux_runner=run)
+        for p in panes:
+            if p["pane_id"] == pid_str and not resolved_agent and p["agent"]:
+                resolved_agent = f"@{p['agent']}" if not p["agent"].startswith("@") else p["agent"]
+            elif p["pane_id"] != pid_str and p["role"] == "lead":
+                run(["set", "-pu", "-t", p["pane_id"], "@role"])
+                cleared_panes.append(p["pane_id"])
+
+    rc, _, err = run(["set", "-p", "-t", pid_str, "@role", rv])
+    if rc != 0:
+        raise TicketError(f"failed to set @role={rv} on {pid_str}: {err}")
+
+    if rv == "lead":
+        handoff = assign_lead(
+            cwd, resolved_agent or pid_str, pane=pid_str, note=note,
+            actor=actor or "user", transfer_tickets=True, db=db,
+        )
+    return {
+        "pane_id": pid_str,
+        "role": rv,
+        "agent": resolved_agent or pid_str,
+        "cleared_panes": cleared_panes,
+        "handoff": handoff,
+    }
+
+
+def spawn_workers(
+    cwd, lead_pane="", swe_tool="claude", qa_tool="claude",
+    actor="", role="lead", dry_run=False, tmux_runner=None, db=None,
+):
+    """From Lead pane (when 1 split is open), spawn up to 2 worker splits: SWE and QA/Sec (never duplicates)."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    st = (swe_tool or "claude").strip().lower()
+    qt = (qa_tool or "claude").strip().lower()
+    if st not in VALID_SPAWN_TOOLS:
+        raise TicketError(f"invalid --swe-tool '{swe_tool}' (valid: {', '.join(VALID_SPAWN_TOOLS)})")
+    if qt not in VALID_SPAWN_TOOLS:
+        raise TicketError(f"invalid --qa-tool '{qa_tool}' (valid: {', '.join(VALID_SPAWN_TOOLS)})")
+
+    lp = (lead_pane or os.environ.get("TMUX_PANE") or "").strip()
+    if not lp:
+        raise TicketError("spawn requires a tmux pane id (pass --pane %ID or run inside tmux)")
+
+    cfg = get_project_config(cwd, db=db)
+    _require_enabled(cfg)
+    _require_lead_authority(cfg, r, actor)
+
+    run = tmux_runner or _default_tmux_run
+    panes = _list_window_panes(lp, tmux_runner=run)
+    me = next((p for p in panes if p["pane_id"] == lp), None)
+    if me is None:
+        raise TicketError(f"pane {lp} not found in tmux window")
+
+    win = me["window_id"]
+    lead_pid = me["pid"] or "0"
+    swe_existing = next((p["pane_id"] for p in panes if p["role"] == "swe"), "")
+    qa_existing = next((p["pane_id"] for p in panes if p["role"] == "qa"), "")
+
+    to_spawn = []
+    if not swe_existing:
+        to_spawn.append(("swe", st))
+    if not qa_existing:
+        to_spawn.append(("qa", qt))
+
+    if dry_run:
+        return {
+            "project": proj,
+            "window_id": win,
+            "lead_pane": lp,
+            "swe_pane": swe_existing,
+            "qa_pane": qa_existing,
+            "would_spawn": [{"role": rl, "tool": tl} for rl, tl in to_spawn],
+            "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
+            "dry_run": True,
+        }
+
+    # Ensure Lead pane is tagged @role=lead and synced in tickets.db if unassigned
+    if me["role"] != "lead":
+        run(["set", "-p", "-t", lp, "@role", "lead"])
+    if not cfg["lead_agent"]:
+        lead_name = f"@{me['agent']}" if me["agent"] else (actor or lp)
+        assign_lead(cwd, lead_name, pane=lp, actor=actor or lead_name, transfer_tickets=False, db=db)
+
+    agents_bin = os.path.join(real_home(), ".local", "bin", "agents")
+    even_bin = os.path.join(real_home(), ".local", "bin", "afc-even")
+    spawned = {}
+    last_target = lp
+
+    for rl, tl in to_spawn:
+        pane_cmd = f"'{agents_bin}' --pane {tl} {lead_pid}"
+        rc, new_id, err = run(["split-window", "-h", "-P", "-F", "#{pane_id}", "-t", last_target, pane_cmd])
+        if rc != 0 or not new_id:
+            raise TicketError(f"failed to spawn {rl} split: {err or f'exit {rc}'}")
+        run(["set", "-p", "-t", new_id, "@role", rl])
+        spawned[rl] = new_id
+        last_target = new_id
+
+    if spawned and win:
+        run(["run-shell", "-b", f"'{even_bin}' --window {win}"])
+
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _log_event(
+                conn, proj, None, "spawn_workers",
+                actor=actor or cfg["lead_agent"] or lp, role=r,
+                detail=f"spawned={json.dumps(spawned)} reused_swe={swe_existing or '-'} reused_qa={qa_existing or '-'}",
+                now=now,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "project": proj,
+        "window_id": win,
+        "lead_pane": lp,
+        "swe_pane": swe_existing or spawned.get("swe", ""),
+        "qa_pane": qa_existing or spawned.get("qa", ""),
+        "spawned": spawned,
+        "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
+        "dry_run": False,
+    }
+
+
+def _sh_quote(s):
+    return "'" + str(s).replace("'", "'\"'\"'") + "'"
+
+
+def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=None):
+    """Build tmux display-menu argv for Alt+R role picker & workflow toggle."""
+    cfg = get_project_config(cwd, db=db)
+    cur_r = (current_role or "").strip().lower() or "solo"
+    lead_lbl = cfg["lead_agent"] or "none"
+    wf_on = bool(cfg["enabled"])
+    tk_bin = os.path.join(real_home(), ".local", "bin", "afc-ticket")
+    db_flag = f" --db {_sh_quote(db)}" if db else ""
+    base = f"{_sh_quote(tk_bin)} --cwd {_sh_quote(cwd)}{db_flag}"
+    ag_flag = f" --agent {_sh_quote(agent)}" if agent else ""
+
+    title = f"#[align=centre] Role: {cur_r.upper()} · Lead: {lead_lbl} · Ticket: {'ON' if wf_on else 'OFF'} "
+    toggle_cmd = "off" if wf_on else "on"
+    toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
+
+    return [
+        "display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title,
+        "Assign Lead (auto-handoff from prev Lead)", "l",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} lead{ag_flag}\"",
+        "Assign SWE (execution only — no re-plan)", "s",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} swe\"",
+        "Assign QA / White-Hat SecOps", "q",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} qa\"",
+        "Clear role (solo agent)", "c",
+        f"run-shell -b \"{base} role-set {_sh_quote(pane_id)} clear\"",
+        "",
+        "Spawn SWE + QA/Sec splits (2 workers)", "w",
+        f"run-shell -b \"{base} spawn --pane {_sh_quote(pane_id)} --role user\"",
+        toggle_lbl, "t",
+        f"run-shell -b \"{base} {toggle_cmd}\"",
+    ]
+
+
+def build_board_menu_args(client, pane_id, cwd, db=None):
+    """Build tmux display-menu argv for Alt+B ticket board + jump to oldest waiting item."""
+    st = status_summary(cwd, db=db)
+    c = st["counts"]
+    tk_bin = os.path.join(real_home(), ".local", "bin", "afc-ticket")
+    db_flag = f" --db {_sh_quote(db)}" if db else ""
+    base = f"{_sh_quote(tk_bin)} --cwd {_sh_quote(cwd)}{db_flag}"
+    wf_on = bool(st["enabled"])
+
+    title = (
+        f"#[align=centre] Board ({'ON' if wf_on else 'OFF'}) "
+        f"▶{c['doing']} ?{c['wait_user']} !{c['blocked']} ☐{c['ready']} "
+    )
+    args = ["display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title]
+
+    open_rows = [
+        t for t in list_tickets(cwd, db=db)
+        if t["status"] not in TERMINAL_STATUSES
+    ]
+    waiting = [t for t in open_rows if t["status"] in ("wait_user", "blocked")]
+    if waiting:
+        w0 = waiting[0]
+        jump_pane = w0.get("owner_pane") or st.get("lead_pane") or ""
+        if jump_pane:
+            args += [
+                f"Jump to oldest waiting: #{w0['id']} [{w0['status']}] {w0['title'][:34]}", "j",
+                f"select-pane -t {_sh_quote(jump_pane)}",
+                "",
+            ]
+
+    if not open_rows:
+        args += ["(no open tickets)", "", ""]
+    else:
+        for idx, t in enumerate(open_rows[:12]):
+            key = str(idx + 1) if idx < 9 else ""
+            lbl = f"#{t['id']} [{t['status']}] {t['lane']}/{t['size']} {t['title'][:36]}"
+            tpane = t.get("owner_pane") or (st.get("lead_pane") if t["status"] == "wait_user" else "")
+            cmd = f"select-pane -t {_sh_quote(tpane)}" if tpane else ""
+            args += [lbl, key, cmd]
+
+    toggle_cmd = "off" if wf_on else "on"
+    toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
+    args += ["", toggle_lbl, "t", f"run-shell -b \"{base} {toggle_cmd}\""]
+    return args
