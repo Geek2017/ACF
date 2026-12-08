@@ -949,6 +949,61 @@ ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
 [[ "$ctx" != *"Role [SWE"* && "$ctx" == *"Plan-Execute [on]"* ]] \
   && ok "afc-ticket off suppresses @role directives and restores solo Plan-Execute" || bad "role off" "$ctx"
 
+# 10q. Token efficiency: Full-Once + 1-Line Anchor + mode-change & 12-turn periodic refresh + Agy per-tool-call dedup + per-project auto-commit
+rules mode --global security-fence on >/dev/null
+rules mode sitrep on >/dev/null
+out1=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"first\"}")
+ctx1=$(j '["hookSpecificOutput"]["additionalContext"]' "$out1")
+out2=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"second\"}")
+ctx2=$(j '["hookSpecificOutput"]["additionalContext"]' "$out2")
+(( ${#ctx1} > 1500 && ${#ctx2} > 40 && ${#ctx2} < 350 )) && [[ "$ctx1" == *"[ACF mode] "* && "$ctx2" == *"[ACF mode active]"* && "$ctx2" == *"SITREP"* ]] \
+  && ok "guidance sends full block on turn 1 (${#ctx1}c) and compact 1-line anchor on turn 2 (${#ctx2}c)" || bad "guidance anchor" "len1=${#ctx1} len2=${#ctx2} ctx2=$ctx2"
+
+# Mode change mid-session invalidates signature and re-sends full block once, then returns to anchor
+rules mode --cwd "$OG" --project hot-reload off >/dev/null
+out3=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"third\"}")
+ctx3=$(j '["hookSpecificOutput"]["additionalContext"]' "$out3")
+out4=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"fourth\"}")
+ctx4=$(j '["hookSpecificOutput"]["additionalContext"]' "$out4")
+[[ "$ctx3" == *"[ACF mode] "* && "$ctx3" != *"Localhost Hot-Reload"* && "$ctx4" == *"[ACF mode active]"* ]] \
+  && ok "mode change mid-session triggers immediate full guidance refresh then resumes compact anchor" || bad "guidance delta" "c3=${#ctx3} c4=${#ctx4}"
+
+# Periodic 12-turn refresh protects long sessions against compaction drift
+for _i in 2 3 4 5 6 7 8 9 10 11 12; do
+  hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"turn $_i\"}" >/dev/null
+done
+out_ref=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"turn 13\"}")
+ctx_ref=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_ref")
+[[ "$ctx_ref" == *"[ACF mode] "* && ${#ctx_ref} -gt 1500 ]] \
+  && ok "guidance refreshes full block every 12 anchor turns to prevent long-session drift" || bad "guidance periodic refresh" "len=${#ctx_ref} $ctx_ref"
+rules mode --cwd "$OG" --project delete hot-reload >/dev/null
+
+# Antigravity PreInvocation: growing initialNumSteps across tool calls of SAME user prompt injects 0 bytes
+AGY_TX="$T/agy-dedup.jsonl"
+printf '{"type":"USER_INPUT","step_index":9,"content":"<USER_REQUEST>\\ncheck status\\n</USER_REQUEST>"}\n' > "$AGY_TX"
+a1=$(hook agy prompt "{\"conversationId\":\"agyd1\",\"cwd\":\"$OG\",\"transcriptPath\":\"$AGY_TX\",\"lastUserInput\":\"check status\",\"initialNumSteps\":10}")
+a2=$(hook agy prompt "{\"conversationId\":\"agyd1\",\"cwd\":\"$OG\",\"transcriptPath\":\"$AGY_TX\",\"lastUserInput\":\"check status\",\"initialNumSteps\":12}")
+a3=$(hook agy prompt "{\"conversationId\":\"agyd1\",\"cwd\":\"$OG\",\"transcriptPath\":\"$AGY_TX\",\"lastUserInput\":\"check status\",\"initialNumSteps\":14}")
+printf '{"type":"USER_INPUT","step_index":15,"content":"<USER_REQUEST>\\nnext prompt\\n</USER_REQUEST>"}\n' >> "$AGY_TX"
+a4=$(hook agy prompt "{\"conversationId\":\"agyd1\",\"cwd\":\"$OG\",\"transcriptPath\":\"$AGY_TX\",\"lastUserInput\":\"next prompt\",\"initialNumSteps\":16}")
+[[ "$a1" == *"[ACF mode] "* && "$a2" == "{}" && "$a3" == "{}" && "$a4" == *"[ACF mode active]"* ]] \
+  && ok "agy PreInvocation dedups growing initialNumSteps tool calls to {} and sends compact anchor on next user prompt" || bad "agy dedup" "a1=${#a1} a2=$a2 a3=$a3 a4=${#a4}"
+
+# Per-project auto-commit off suppresses NO GIT REPO DETECTED in non-repo folders (like PC-Health) only
+NONREPO1="$T/pc-health"; NONREPO2="$T/other-new"; mkdir -p "$NONREPO1" "$NONREPO2"
+rules mode --cwd "$NONREPO1" --project auto-commit off >/dev/null
+nr1=$(hook claude prompt "{\"session_id\":\"nr1\",\"cwd\":\"$NONREPO1\",\"prompt\":\"check disk\"}")
+nr1_ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$nr1")
+nr2=$(hook claude prompt "{\"session_id\":\"nr2\",\"cwd\":\"$NONREPO2\",\"prompt\":\"init app\"}")
+nr2_ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$nr2")
+[[ "$nr1_ctx" != *"NO GIT REPO DETECTED"* && "$nr1_ctx" != *"Git Ops ["* && "$nr2_ctx" == *"NO GIT REPO DETECTED"* ]] \
+  && ok "per-project auto-commit off suppresses NO GIT REPO / Git Ops for non-repo folder only" || bad "per-project auto-commit" "$nr1_ctx || $nr2_ctx"
+rules mode --cwd "$NONREPO1" --project delete auto-commit >/dev/null
+nr3=$(hook claude prompt "{\"session_id\":\"nr3\",\"cwd\":\"$NONREPO1\",\"prompt\":\"check disk\"}")
+nr3_ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$nr3")
+[[ "$nr3_ctx" == *"NO GIT REPO DETECTED"* ]] \
+  && ok "deleting per-project auto-commit restores global inheritance" || bad "per-project auto-commit delete" "$nr3_ctx"
+
 echo
 echo "$pass passed, $fail failed"
 (( KEEP )) && echo "kept: $T"

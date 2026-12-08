@@ -46,7 +46,7 @@ Other commands:
   afc-rules memory [--dry-run] [FOLDER...]         Claude's auto-memory into each project's _ai/memory
   afc-rules doctor                                 what is in place
 """
-import datetime, fnmatch, glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
+import datetime, fnmatch, glob, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 CFG = f"{HOME}/.config/agents"
@@ -345,7 +345,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id="", pane_role=None)
     hygiene = setting("search-hygiene", "off") == "on"
     mem_sum = setting("memory-summary", "off") == "on"
     sitrep = setting("sitrep", "off") == "on"
-    auto_commit = setting("auto-commit", "on") != "off"
+    g_commit = setting("auto-commit", "on")
     g_push = setting("auto-push", "off")
     g_reload = setting("hot-reload", "on")
     g_local = setting("local-first", "on")
@@ -356,6 +356,7 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id="", pane_role=None)
     pm = load_project_modes().get(pkey) if pkey else None
     p_doc = (pm.get("doctrine") or "").strip() if isinstance(pm, dict) else ""
     p_mod = (pm.get("mental-model") or "").strip() if isinstance(pm, dict) else ""
+    p_commit = (pm.get("auto-commit") or "").strip().lower() if isinstance(pm, dict) else ""
     p_push = (pm.get("auto-push") or "").strip().lower() if isinstance(pm, dict) else ""
     p_reload = (pm.get("hot-reload") or "").strip().lower() if isinstance(pm, dict) else ""
     p_local = (pm.get("local-first") or "").strip().lower() if isinstance(pm, dict) else ""
@@ -376,6 +377,11 @@ def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id="", pane_role=None)
             if v in allowed:
                 return v
         return "off"
+
+    if p_commit in ("on", "off"):
+        auto_commit = p_commit == "on"
+    else:
+        auto_commit = g_commit != "off"
 
     if p_push in ("on", "off"):
         eff_push = p_push == "on"
@@ -496,6 +502,39 @@ def guidance_nudge(cwd, eff=None):
     if not parts:
         return ""
     return "[ACF mode] " + " ".join(parts)
+
+
+GUIDANCE_REFRESH_TURNS = 12
+
+
+def guidance_anchor(eff):
+    """Compact 1-line mode reminder (~45 tokens) for turns 2..N when full [ACF mode] was already sent."""
+    tags = mode_tags(eff)
+    if not tags:
+        return ""
+    tail = ""
+    if eff.get("sitrep"):
+        doc = eff.get("doctrine", "")
+        mod = eff.get("mental-model", "")
+        d_lbl = doc.upper() if doc in DOCTRINE_PROMPTS else "off"
+        m_lbl = mod.upper() if mod in MENTAL_MODEL_PROMPTS else "off"
+        tail = f" | End reply with ```diff You:/SITREP D:{d_lbl} M:{m_lbl} footer."
+    return "[ACF mode active] " + " · ".join(tags) + " (Turn-1 rules remain in force)." + tail
+
+
+def guidance_for_turn(cwd, eff, st):
+    """Send full guidance on Turn 1, mode/role changes, or every GUIDANCE_REFRESH_TURNS; compact anchor otherwise."""
+    full = guidance_nudge(cwd, eff)
+    if not full:
+        return "", False
+    sig = hashlib.sha256(full.encode("utf-8", "replace")).hexdigest()[:16]
+    turns = int(st.get("guidance_turns") or 0)
+    if st.get("guidance_sig") == sig and turns < GUIDANCE_REFRESH_TURNS:
+        st["guidance_turns"] = turns + 1
+        return guidance_anchor(eff), True
+    st["guidance_sig"] = sig
+    st["guidance_turns"] = 0
+    return full, True
 
 
 def memory_nudge(cwd, st):
@@ -1737,12 +1776,18 @@ def hook(tool, event):
         key = state_key(tool, data)
         st = load_state(key)
         agy_turn = None
+        agy_pkey = None
         if tool == "agy":
             # PreInvocation runs before every model call of a turn: run collab & mode nudges once per turn.
+            # Prefer user-prompt key (constant across growing initialNumSteps tool calls in one turn);
+            # fall back to initialNumSteps/invocationNum when payload carries no prompt/transcript.
             agy_turn = data.get("initialNumSteps")
-            if agy_turn is None and data.get("invocationNum") not in (None, 0, 1):
+            _, agy_pkey = _agy_latest_prompt_meta(data)
+            if agy_pkey and st.get("nudged_prompt_key") == agy_pkey:
                 return allow(tool)
-            if agy_turn is not None and st.get("nudged") == agy_turn:
+            if agy_turn is None and agy_pkey is None and data.get("invocationNum") not in (None, 0, 1):
+                return allow(tool)
+            if agy_turn is not None and agy_pkey is None and st.get("nudged") == agy_turn:
                 return allow(tool)
         prev_pkey = st.get("collab_prompt_key") if tool == "agy" else None
         c_pane, c_reply, c_msg, c_doc, c_mod, c_pkey = collab_prompt(tool, data, cwd=cwd, handled_key=prev_pkey)
@@ -1751,10 +1796,12 @@ def hook(tool, event):
         if c_reply:
             if tool == "agy":
                 st["nudged"] = agy_turn
+                if agy_pkey or c_pkey:
+                    st["nudged_prompt_key"] = agy_pkey or c_pkey
                 save_state(key, st)
             return collab_answer(tool, c_reply)
         eff = resolve_modes(cwd, pane_doc=c_doc, pane_mod=c_mod, pane_id=c_pane)
-        g_msg = guidance_nudge(cwd, eff)
+        g_msg, g_dirty = guidance_for_turn(cwd, eff, st)
         t_msg = ""
         m_msg = memory_nudge(cwd, st)
         if root:
@@ -1767,6 +1814,8 @@ def hook(tool, event):
             return allow(tool)
         if tool == "agy":
             st["nudged"] = agy_turn
+            if agy_pkey or c_pkey:
+                st["nudged_prompt_key"] = agy_pkey or c_pkey
             if m_msg:
                 st["mem_sent"] = True
             save_state(key, st)
@@ -1774,6 +1823,7 @@ def hook(tool, event):
             return emit({"injectSteps": [{"systemMessage": {"systemMessage": combined}}]})
         if m_msg:
             st["mem_sent"] = True
+        if m_msg or g_dirty:
             save_state(key, st)
         mark_sent(tool, mode_tags(eff), m_msg, t_msg, pane_id=c_pane)
         if tool == "copilot":
@@ -2569,7 +2619,7 @@ def cmd_modes(args):
         print(f"Search hygiene: {'on' if eff['search-hygiene'] else 'off'}")
         print(f"Memory summary: {'on' if eff['memory-summary'] else 'off'}")
         print(f"SITREP footer:  {'on' if eff['sitrep'] else 'off'}")
-        print(f"Auto-commit:    {'on' if eff['auto-commit'] else 'off'}")
+        print(f"Auto-commit:    {'on' if eff['auto-commit'] else 'off'}  (project={(pm or {}).get('auto-commit', 'inherit')}, global={setting('auto-commit', 'on')})")
         print(f"Auto-push:      {'on' if eff['auto-push'] else 'off'}  (project={(pm or {}).get('auto-push', 'inherit')}, global={setting('auto-push', 'off')})")
         print(f"Hot-reload:     {'on' if eff['hot-reload'] else 'off'}  (project={(pm or {}).get('hot-reload', 'inherit')}, global={setting('hot-reload', 'on')})")
         print(f"Local-first:    {'on' if eff['local-first'] else 'off'}  (project={(pm or {}).get('local-first', 'inherit')}, global={setting('local-first', 'on')})")
@@ -2593,6 +2643,23 @@ def cmd_modes(args):
         "sitrep": "sitrep",
         "auto-commit": "auto-commit", "commit": "auto-commit", "ops-commit": "auto-commit",
     }
+    if action in ("auto-commit", "commit", "ops-commit"):
+        val = rest[1].lower() if len(rest) > 1 else ""
+        if val in ("delete", "clear", "reset", "none"):
+            val = "inherit" if scope == "project" else "on"
+        if scope == "pane":
+            print("auto-commit is scoped per project or global (use --project or --global)", file=sys.stderr); return 2
+        if scope == "project":
+            if val not in ("on", "off", "inherit"):
+                print("usage: afc-rules mode --project auto-commit <on|off|inherit|delete>", file=sys.stderr); return 2
+            save_project_mode(pkey, "auto-commit", val)
+            print(f"project {os.path.basename(pkey) or pkey} auto-commit = {val}")
+            return 0
+        if val not in ("on", "off"):
+            print(f"usage: afc-rules mode {action} <on|off>", file=sys.stderr); return 2
+        save_setting("auto-commit", val)
+        print(f"auto-commit = {val}")
+        return 0
     if action in toggle_map:
         skey = toggle_map[action]
         val = rest[1].lower() if len(rest) > 1 else ""
@@ -2643,6 +2710,11 @@ def cmd_modes(args):
     if action in ("off", "delete", "clear", "remove"):
         is_del = action in ("delete", "clear", "remove")
         target = rest[1].lower() if len(rest) > 1 else "all"
+        if target in ("auto-commit", "commit", "ops-commit") and scope == "project":
+            val = "inherit" if is_del else "off"
+            save_project_mode(pkey, "auto-commit", val)
+            print(f"{'deleted/cleared' if is_del else 'turned off'} auto-commit (project)")
+            return 0
         if target in toggle_map:
             skey = toggle_map[target]
             save_setting(skey, "off")
