@@ -2305,6 +2305,37 @@ def _auto_handoff_notify(cwd, ticket, target_role, note="", from_pane="", db=Non
         return None
 
 
+def _wait_pane_prompt_ready(pane_id, timeout=15.0, poll=0.4, settle=0.35):
+    """Wait (bounded) for a freshly spawned CLI pane to draw its interactive input prompt box.
+
+    Prevents collab dispatch from typing into a raw TTY during CLI startup (where Enter gets dropped).
+    Returns True if prompt became ready within timeout, else False.
+    """
+    if not pane_id:
+        return False
+    cap_t = max(0.5, min(float(timeout or 15.0), 25.0))
+    step = max(0.1, min(float(poll or 0.4), 2.0))
+    deadline = time.monotonic() + cap_t
+    try:
+        import collab as afc_collab  # noqa: PLC0415
+    except (ImportError, OSError):
+        time.sleep(min(2.0, cap_t))
+        return False
+    while time.monotonic() < deadline:
+        try:
+            scr = afc_collab._pane_tail(pane_id)
+            has_prompt, has_modal, _draft, _lines = afc_collab._inspect_prompt_box(scr)
+            if has_prompt and not has_modal:
+                if settle > 0:
+                    time.sleep(min(float(settle), 1.0))
+                return True
+        except (OSError, subprocess.SubprocessError, ValueError):
+            time.sleep(step)
+            continue
+        time.sleep(step)
+    return False
+
+
 def _default_collab_send(from_pane, target_agent, text):
     import collab as afc_collab  # noqa: PLC0415
     afc_collab.assign_names()
@@ -2314,7 +2345,7 @@ def _default_collab_send(from_pane, target_agent, text):
 def dispatch_ticket(
     cwd, ticket_id, target_role="swe", from_pane="", note="",
     auto_spawn=True, swe_tool="", qa_tool="", actor="", role="lead",
-    tmux_runner=None, collab_sender=None, db=None,
+    tmux_runner=None, collab_sender=None, wait_ready_fn=None, just_spawned=False, db=None,
 ):
     """Deliver ticket #<id> brief to target role pane (swe|qa|lead) via collab; auto-spawns missing SWE/QA if requested."""
     proj = project_root(cwd)
@@ -2333,16 +2364,24 @@ def dispatch_ticket(
     panes = _list_window_panes(fp, tmux_runner=run)
     target = next((p for p in panes if p["role"] == tr), None)
     spawned_info = None
+    newly_spawned = bool(just_spawned)
     if target is None and auto_spawn and tr in ("swe", "qa"):
         spawned_info = spawn_workers(
             cwd, lead_pane=fp, swe_tool=swe_tool, qa_tool=qa_tool,
             actor=actor, role=role, dry_run=False, auto_collab=True,
-            tmux_runner=run, db=db,
+            tmux_runner=tmux_runner, db=db,
         )
+        newly_spawned = bool((spawned_info.get("spawned") or {}).get(tr))
         panes = _list_window_panes(fp, tmux_runner=run)
         target = next((p for p in panes if p["role"] == tr), None)
     if target is None:
         raise TicketError(f"no pane with @role={tr} in window (run 'afc-ticket spawn' first)")
+
+    if newly_spawned:
+        if wait_ready_fn is not None:
+            wait_ready_fn(target["pane_id"])
+        elif tmux_runner is None and collab_sender is None:
+            _wait_pane_prompt_ready(target["pane_id"], timeout=15.0)
 
     # Ensure @agent names are assigned before sending via collab
     target_agent = target["agent"]
@@ -2398,7 +2437,7 @@ def dispatch_ticket(
 def spawn_workers(
     cwd, lead_pane="", swe_tool="", qa_tool="", swe_effort="", qa_effort="",
     actor="", role="lead", dry_run=False, auto_collab=True,
-    ticket_id=None, tmux_runner=None, collab_sender=None, db=None,
+    ticket_id=None, tmux_runner=None, collab_sender=None, wait_ready_fn=None, db=None,
 ):
     """From Lead pane, spawn up to 2 worker splits (SWE + QA/Sec) using configured per-project/global default models & efforts."""
     proj = project_root(cwd)
@@ -2523,7 +2562,8 @@ def spawn_workers(
         dispatched = dispatch_ticket(
             cwd, ticket_id, target_role="swe", from_pane=lp,
             auto_spawn=False, actor=actor, role=r,
-            tmux_runner=run, collab_sender=collab_sender, db=db,
+            tmux_runner=tmux_runner, collab_sender=collab_sender,
+            wait_ready_fn=wait_ready_fn, just_spawned=bool(spawned.get("swe")), db=db,
         )
 
     return {

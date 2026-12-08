@@ -562,15 +562,28 @@ def fake_tmux2(args, timeout=5):
         return 0, '', ''
     return 1, '', 'unexpected'
 t_disp = tickets.add_ticket('$REPO', 'Dispatch me', size='normal', lane='auto', accept='pass tests', actor='@zebu', role='lead', db='$AFC_TICKETS_DB')
+wait_events = []
 dres = tickets.dispatch_ticket(
     '$REPO', t_disp['id'], target_role='swe', from_pane='%10', auto_spawn=True,
     actor='@zebu', role='lead', tmux_runner=fake_tmux2,
-    collab_sender=lambda fp, tgt, body: sent_msgs.append((fp, tgt, body)) or 'queued',
+    wait_ready_fn=lambda pid: wait_events.append(('wait', pid)),
+    collab_sender=lambda fp, tgt, body: (wait_events.append(('send', tgt)), sent_msgs.append((fp, tgt, body))) and 'queued',
     db='$AFC_TICKETS_DB',
 )
 assert len(spawn_cmds) == 2 and \"AFC_PANE_MODEL='gemini-4-carbon-medium'\" in spawn_cmds[0] and 'AFC_PANE_EFFORT=' not in spawn_cmds[0] and '--pane agy-bypass 555' in spawn_cmds[0]
 assert \"AFC_PANE_MODEL='gpt-6.2-astra'\" in spawn_cmds[1] and \"AFC_PANE_EFFORT='xhigh'\" in spawn_cmds[1] and '--pane codex-bypass 555' in spawn_cmds[1]
 assert dres['target_pane'] == '%11' and len(sent_msgs) == 1 and f\"TICKET #{t_disp['id']}\" in sent_msgs[0][2] and 'pass tests' in sent_msgs[0][2]
+# Newly spawned pane waits for prompt readiness BEFORE collab send; reusing existing pane skips wait
+assert wait_events == [('wait', '%11'), ('send', 'w12')], f'expected wait before send: {wait_events}'
+wait_events.clear()
+tickets.dispatch_ticket(
+    '$REPO', t_disp['id'], target_role='swe', from_pane='%10', auto_spawn=True,
+    actor='@zebu', role='lead', tmux_runner=fake_tmux2,
+    wait_ready_fn=lambda pid: wait_events.append(('wait', pid)),
+    collab_sender=lambda fp, tgt, body: wait_events.append(('send', tgt)) or 'queued',
+    db='$AFC_TICKETS_DB',
+)
+assert wait_events == [('send', 'w12')], f'reused pane must skip readiness wait: {wait_events}'
 _os.environ.pop('AGENTS_PROJECT_MODES', None); _os.environ.pop('AGENTS_SETTINGS', None)
 
 # role-set lead on %2 clears old Lead (%1) and updates tickets.db Lead to @swe_promoted

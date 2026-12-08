@@ -1060,6 +1060,27 @@ out=$(inpane "$A" collab inbox "@$nc" 2>&1); rc=$?
 (( rc == 1 )) && [[ "$out" == *"another project"* ]] \
   && ok "afc-collab inbox refuses cross-project access" || bad "cross-project inbox" "rc=$rc $out"
 
+# 7. Narrow-pane ellipsis truncation ('…') still counts as payload stuck in box so Enter retries
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "_payload_still_in_box detects narrow-pane ellipsis-truncated collab wake so Enter retries" || bad "narrow-pane ellipsis stuck detection"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+R = "─" * 60
+payload = "[collab #1 from @bison] [TICKET #16 · SWE EXECUTE] (auto/normal) [SF] M7.07: Replace 1builder builder-key guard with real staff session auth ⏎ Accept: verify…"
+narrow_screen = (
+    f"\n{R}\n"
+    "❯ [collab #1 from @bison] [TICKET #16 · SWE EXECUTE]\n"
+    "  (auto/normal) [SF] M7.07: Replace 1builder builder-key\n"
+    "  guard with real staff session auth ⏎ A…\n"
+    f"{R}\n"
+    "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+)
+has_p, has_m, draft, _ = collab._inspect_prompt_box(narrow_screen)
+assert has_p and not has_m and draft.endswith("…"), (has_p, has_m, draft)
+assert collab._payload_still_in_box(payload, draft, narrow_screen) is True
+assert collab._payload_still_in_box(payload, "unrelated user draft…", narrow_screen) is False
+PY
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

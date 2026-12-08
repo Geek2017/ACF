@@ -1128,11 +1128,17 @@ def _payload_still_in_box(payload, draft, screen):
     flat_d = " ".join(draft.split())
     if not flat_p or not flat_d:
         return False
+    # Narrow splits (e.g. Claude in a 3-pane window) truncate multi-line input previews with '…'.
+    flat_d_trim = flat_d.rstrip("…").rstrip()
     probe = flat_p[:48]
-    if flat_d.startswith(probe) and (len(flat_p) <= 48 or flat_p[-16:] in flat_d):
+    if flat_d.startswith(probe) and (
+        len(flat_p) <= 48
+        or flat_p[-16:] in flat_d
+        or (flat_d.endswith("…") and bool(flat_d_trim) and flat_p.startswith(flat_d_trim))
+    ):
         return True
     # Codex PasteBurst can still be flushing a prefix of `payload` into the composer.
-    return len(flat_d) >= min(len(flat_p), 24) and flat_p.startswith(flat_d)
+    return len(flat_d_trim) >= min(len(flat_p), 24) and flat_p.startswith(flat_d_trim)
 
 
 def _type_into(pane, payload, draft="", box_lines=1, screen=""):
