@@ -1817,38 +1817,49 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
          fi ;;
     esac
     uview=$(fleet_view)
+    pm_args=()
+    pe_args=()
+    pe_codex=()
+    if [[ -n "${AFC_PANE_MODEL:-}" && "${AFC_PANE_MODEL}" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+      pm_args=(--model "$AFC_PANE_MODEL")
+    fi
+    if [[ -n "${AFC_PANE_EFFORT:-}" && "${AFC_PANE_EFFORT}" =~ ^(minimal|low|medium|high|xhigh|max)$ ]]; then
+      pe_args=(--effort "$AFC_PANE_EFFORT")
+      pe_codex=(-c "model_reasoning_effort=\"$AFC_PANE_EFFORT\"")
+    fi
+    unset AFC_PANE_MODEL AFC_PANE_EFFORT
     case "$what" in
-      claude) if [[ "$uview" == unified ]]; then chat_run claude "$acct" auto || true
-              else claude_as "$acct" $BYPASS || true; fi ;;                  # AGENTS_CLAUDE: test stub
-      plan)   if [[ "$uview" == unified ]]; then chat_run claude "$acct" plan || true
-              else claude_as "$acct" $BYPASS --permission-mode plan || true; fi ;;
-      bypass) if [[ "$uview" == unified ]]; then chat_run claude "$acct" bypass || true
-              else claude_as "$acct" $BYPASS --permission-mode bypassPermissions || true; fi ;;
+      claude) if [[ "$uview" == unified ]]; then chat_run claude "$acct" auto "${pm_args[@]}" "${pe_args[@]}" || true
+              else claude_as "$acct" $BYPASS "${pm_args[@]}" "${pe_args[@]}" || true; fi ;;                  # AGENTS_CLAUDE: test stub
+      plan)   if [[ "$uview" == unified ]]; then chat_run claude "$acct" plan "${pm_args[@]}" "${pe_args[@]}" || true
+              else claude_as "$acct" $BYPASS --permission-mode plan "${pm_args[@]}" "${pe_args[@]}" || true; fi ;;
+      bypass) if [[ "$uview" == unified ]]; then chat_run claude "$acct" bypass "${pm_args[@]}" "${pe_args[@]}" || true
+              else claude_as "$acct" $BYPASS --permission-mode bypassPermissions "${pm_args[@]}" "${pe_args[@]}" || true; fi ;;
       resume) if [[ "$uview" == unified ]]; then
                 if [[ "${4:-last}" == last ]]; then chat_run claude "$acct" auto --continue || true
                 else chat_run claude "$acct" auto --resume "$4" || true; fi
               elif [[ "${4:-last}" == last ]]; then claude_as "$acct" $BYPASS --continue || true
               else claude_as "$acct" $BYPASS --resume "$4" || true; fi ;;
-      gemini)        if [[ "$uview" == unified ]]; then chat_run gemini "$acct" auto || true; else tool_run gemini "$acct" || true; fi ;;
-      gemini-plan)   if [[ "$uview" == unified ]]; then chat_run gemini "$acct" plan || true; else tool_run gemini "$acct" --approval-mode plan || true; fi ;;
-      gemini-bypass) if [[ "$uview" == unified ]]; then chat_run gemini "$acct" bypass || true; else tool_run gemini "$acct" --approval-mode yolo || true; fi ;;
-      codex)         if [[ "$uview" == unified ]]; then chat_run codex "$acct" auto || true; else tool_run codex "$acct" || true; fi ;;
+      gemini)        if [[ "$uview" == unified ]]; then chat_run gemini "$acct" auto "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run gemini "$acct" "${pm_args[@]}" || true; fi ;;
+      gemini-plan)   if [[ "$uview" == unified ]]; then chat_run gemini "$acct" plan "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run gemini "$acct" --approval-mode plan "${pm_args[@]}" || true; fi ;;
+      gemini-bypass) if [[ "$uview" == unified ]]; then chat_run gemini "$acct" bypass "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run gemini "$acct" --approval-mode yolo "${pm_args[@]}" || true; fi ;;
+      codex)         if [[ "$uview" == unified ]]; then chat_run codex "$acct" auto "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run codex "$acct" "${pm_args[@]}" "${pe_codex[@]}" || true; fi ;;
       # Codex cannot start in its Plan mode (Shift+Tab inside switches to it); read-only is the closest
-      codex-plan)    if [[ "$uview" == unified ]]; then chat_run codex "$acct" plan || true; else tool_run codex "$acct" --sandbox read-only || true; fi ;;
-      codex-bypass)  if [[ "$uview" == unified ]]; then chat_run codex "$acct" bypass || true; else tool_run codex "$acct" --dangerously-bypass-approvals-and-sandbox || true; fi ;;
-      agy)           if [[ "$uview" == unified ]]; then chat_run agy "$acct" auto || true; else tool_run agy "$acct" || true; fi ;;
-      agy-plan)      if [[ "$uview" == unified ]]; then chat_run agy "$acct" plan || true; else tool_run agy "$acct" --mode plan || true; fi ;;
-      agy-bypass)    if [[ "$uview" == unified ]]; then chat_run agy "$acct" bypass || true; else tool_run agy "$acct" --dangerously-skip-permissions || true; fi ;;
-      copilot)        if [[ "$uview" == unified ]]; then chat_run copilot "$acct" auto || true; else tool_run copilot "$acct" || true; fi ;;
-      copilot-plan)   if [[ "$uview" == unified ]]; then chat_run copilot "$acct" plan || true; else tool_run copilot "$acct" --mode plan || true; fi ;;
-      copilot-bypass) if [[ "$uview" == unified ]]; then chat_run copilot "$acct" bypass || true; else tool_run copilot "$acct" --allow-all || true; fi ;;
+      codex-plan)    if [[ "$uview" == unified ]]; then chat_run codex "$acct" plan "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run codex "$acct" --sandbox read-only "${pm_args[@]}" "${pe_codex[@]}" || true; fi ;;
+      codex-bypass)  if [[ "$uview" == unified ]]; then chat_run codex "$acct" bypass "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run codex "$acct" --dangerously-bypass-approvals-and-sandbox "${pm_args[@]}" "${pe_codex[@]}" || true; fi ;;
+      agy)           if [[ "$uview" == unified ]]; then chat_run agy "$acct" auto "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run agy "$acct" "${pm_args[@]}" "${pe_args[@]}" || true; fi ;;
+      agy-plan)      if [[ "$uview" == unified ]]; then chat_run agy "$acct" plan "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run agy "$acct" --mode plan "${pm_args[@]}" "${pe_args[@]}" || true; fi ;;
+      agy-bypass)    if [[ "$uview" == unified ]]; then chat_run agy "$acct" bypass "${pm_args[@]}" "${pe_args[@]}" || true; else tool_run agy "$acct" --dangerously-skip-permissions "${pm_args[@]}" "${pe_args[@]}" || true; fi ;;
+      copilot)        if [[ "$uview" == unified ]]; then chat_run copilot "$acct" auto "${pm_args[@]}" || true; else tool_run copilot "$acct" "${pm_args[@]}" || true; fi ;;
+      copilot-plan)   if [[ "$uview" == unified ]]; then chat_run copilot "$acct" plan "${pm_args[@]}" || true; else tool_run copilot "$acct" --mode plan "${pm_args[@]}" || true; fi ;;
+      copilot-bypass) if [[ "$uview" == unified ]]; then chat_run copilot "$acct" bypass "${pm_args[@]}" || true; else tool_run copilot "$acct" --allow-all "${pm_args[@]}" || true; fi ;;
       # OpenCode in a server of its own, so it lives and ends with its pane and stays in the fleet's budget.
       # It has no start flag for its plan mode (Tab inside switches agents); --auto approves what is not denied.
       opencode)        if [[ "$uview" == unified ]]; then chat_run opencode "$acct" auto || true; else tool_run opencode "$acct" --standalone || true; fi ;;
       opencode-bypass) if [[ "$uview" == unified ]]; then chat_run opencode "$acct" bypass || true; else tool_run opencode "$acct" --standalone --auto || true; fi ;;
       # Devin has no unified view (afc-chat) and no start flag for a plan mode; dangerous approves every tool
-      devin)           tool_run devin "$acct" "${DEVIN_LOCAL[@]}" || true ;;
-      devin-bypass)    tool_run devin "$acct" "${DEVIN_LOCAL[@]}" --permission-mode dangerous || true ;;
+      devin)           tool_run devin "$acct" "${DEVIN_LOCAL[@]}" "${pm_args[@]}" || true ;;
+      devin-bypass)    tool_run devin "$acct" "${DEVIN_LOCAL[@]}" --permission-mode dangerous "${pm_args[@]}" || true ;;
       handoff)
         # Alt+G to another tool, "this chat", or History handoff:
         #   agents --pane handoff 0 <tool> [account] [handoff-file]

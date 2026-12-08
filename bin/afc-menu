@@ -72,6 +72,13 @@ TAB_ABOUT = 4
 
 DOCTRINE_CHOICES = ["off", "mdmp", "f3ead", "ooda"]
 MODEL_CHOICES = ["off", "ooda", "first-principles", "six-hats", "80-20", "rca", "occam", "5x5"]
+ROLE_MODEL_CHOICES = [
+    "neon", "neon-xhigh", "carbon", "carbon-med", "hydrogen", "argon", "flash",
+    "opus", "sonnet", "fable", "haiku", "opus-4.8",
+    "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra",
+    "agy-opus", "agy-sonnet",
+]
+ROLE_EFFORT_CHOICES = ["default", "low", "medium", "high", "xhigh", "max"]
 MODEL_SHORT = {
     "off": "off", "ooda": "ooda", "first-principles": "1st-pr",
     "six-hats": "6-hats", "80-20": "80-20", "rca": "rca",
@@ -90,6 +97,12 @@ CONFIG_SCHEMA = [
     ("local-first", "Fallback: show changes on localhost, commit/push after your OK", ["on", "off"], "on"),
     ("plan-execute", "Fallback: plan/analyze then auto-execute without approval stalls", ["on", "off"], "on"),
     ("security-fence", "Fallback: no guessing — ask first and hard-stop if unclear", ["on", "off"], "on"),
+    ("lead-model", "Fallback default LEAD model (neon/carbon/opus/sonnet/gpt-6.2-astra...)", ROLE_MODEL_CHOICES, "neon"),
+    ("lead-effort", "Fallback default LEAD reasoning effort (default/low/medium/high/xhigh/max)", ROLE_EFFORT_CHOICES, "xhigh"),
+    ("swe-model", "Fallback default SWE split model auto-spawned on execute", ROLE_MODEL_CHOICES, "carbon"),
+    ("swe-effort", "Fallback default SWE split reasoning effort on spawn", ROLE_EFFORT_CHOICES, "high"),
+    ("qa-model", "Fallback default QA/SEC split model auto-spawned on execute", ROLE_MODEL_CHOICES, "opus"),
+    ("qa-effort", "Fallback default QA/SEC split reasoning effort on spawn", ROLE_EFFORT_CHOICES, "high"),
     ("doctrine", "Fallback when pane & project inherit", DOCTRINE_CHOICES, "off"),
     ("mental-model", "Fallback when pane & project inherit", MODEL_CHOICES, "off"),
     ("view", "Chat UI mode", ["classic", "compact", "unified"], "classic"),
@@ -2565,12 +2578,31 @@ class MenuApp:
             "local-first": pick("", self.proj_modes.get("local-first"), self.settings.get("local-first", "on")),
             "plan-execute": pick("", self.proj_modes.get("plan-execute"), self.settings.get("plan-execute", "on")),
             "security-fence": pick("", self.proj_modes.get("security-fence"), self.settings.get("security-fence", "on")),
+            "lead-model": pick("", self.proj_modes.get("lead-model"), self.settings.get("lead-model", "neon")),
+            "lead-effort": pick("", self.proj_modes.get("lead-effort"), self.settings.get("lead-effort", "xhigh")),
+            "swe-model": pick("", self.proj_modes.get("swe-model"), self.settings.get("swe-model", "carbon")),
+            "swe-effort": pick("", self.proj_modes.get("swe-effort"), self.settings.get("swe-effort", "high")),
+            "qa-model": pick("", self.proj_modes.get("qa-model"), self.settings.get("qa-model", "opus")),
+            "qa-effort": pick("", self.proj_modes.get("qa-effort"), self.settings.get("qa-effort", "high")),
         }
 
     def _config_items(self):
         pane_tag = self.ctx.get("pane") or "pane"
-        mode_keys = {"style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep", "auto-commit", "auto-push", "hot-reload", "local-first", "plan-execute", "security-fence", "doctrine", "mental-model"}
-        label_map = {"doctrine": "global-doctrine", "mental-model": "global-model", "auto-push": "global-auto-push", "hot-reload": "global-hot-reload", "local-first": "global-local-first", "plan-execute": "global-plan-exec", "security-fence": "global-sec-fence"}
+        mode_keys = {
+            "style-ste", "code-do178c", "search-hygiene", "memory-summary", "sitrep",
+            "auto-commit", "auto-push", "hot-reload", "local-first", "plan-execute", "security-fence",
+            "lead-model", "lead-effort", "swe-model", "swe-effort", "qa-model", "qa-effort",
+            "doctrine", "mental-model",
+        }
+        label_map = {
+            "doctrine": "global-doctrine", "mental-model": "global-model",
+            "auto-push": "global-auto-push", "hot-reload": "global-hot-reload",
+            "local-first": "global-local-first", "plan-execute": "global-plan-exec",
+            "security-fence": "global-sec-fence",
+            "lead-model": "global-lead-model", "lead-effort": "global-lead-effort",
+            "swe-model": "global-swe-model", "swe-effort": "global-swe-effort",
+            "qa-model": "global-qa-model", "qa-effort": "global-qa-effort",
+        }
         items = [
             {"scope": "pane", "section": "pane", "key": "pane-doctrine", "label": "Doctrine", "field": "doctrine",
              "desc": f"MDMP / F3EAD / OODA (pane {pane_tag} only)",
@@ -2599,6 +2631,24 @@ class MenuApp:
             {"scope": "project", "section": "project", "key": "proj-security-fence", "label": "Security-Fence", "field": "security-fence",
              "desc": "No guessing: ask first and hard-stop work whenever unclear",
              "choices": ["inherit", "on", "off"], "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-lead-model", "label": "LEAD Model", "field": "lead-model",
+             "desc": "Default LEAD model (neon, carbon, opus, sonnet, gpt-6.2-astra...)",
+             "choices": ["inherit"] + ROLE_MODEL_CHOICES, "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-lead-effort", "label": "LEAD Effort", "field": "lead-effort",
+             "desc": "Default LEAD reasoning effort (low / medium / high / xhigh / max)",
+             "choices": ["inherit"] + ROLE_EFFORT_CHOICES, "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-swe-model", "label": "SWE Model", "field": "swe-model",
+             "desc": "Default SWE split model auto-spawned on execute",
+             "choices": ["inherit"] + ROLE_MODEL_CHOICES, "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-swe-effort", "label": "SWE Effort", "field": "swe-effort",
+             "desc": "Default SWE split reasoning effort auto-applied on spawn",
+             "choices": ["inherit"] + ROLE_EFFORT_CHOICES, "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-qa-model", "label": "QA/SEC Model", "field": "qa-model",
+             "desc": "Default QA/SEC split model auto-spawned on execute",
+             "choices": ["inherit"] + ROLE_MODEL_CHOICES, "default": "inherit"},
+            {"scope": "project", "section": "project", "key": "proj-qa-effort", "label": "QA/SEC Effort", "field": "qa-effort",
+             "desc": "Default QA/SEC split reasoning effort auto-applied on spawn",
+             "choices": ["inherit"] + ROLE_EFFORT_CHOICES, "default": "inherit"},
             {"scope": "action", "section": "project", "key": "clear-modes", "label": "clear-modes", "field": "clear-modes",
              "desc": "Remove pane & project Doctrine/Model overrides (reset to inherit)",
              "choices": [], "default": ""},

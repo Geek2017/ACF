@@ -442,7 +442,7 @@ def fake_tmux(args, timeout=5):
             for p in panes:
                 if p['pane_id'] == pid: p['role'] = val
         return 0, '', ''
-    if args[0] == 'run-shell':
+    if args[0] in ('run-shell', 'set-option'):
         return 0, '', ''
     return 1, '', 'unexpected'
 
@@ -451,10 +451,76 @@ r1 = tickets.spawn_workers('$REPO', lead_pane='%1', swe_tool='claude', qa_tool='
 assert r1['lead_pane'] == '%1' and r1['swe_pane'] == '%2' and r1['qa_pane'] == '%3'
 assert r1['spawned'] == {'swe': '%2', 'qa': '%3'} and r1['reused'] == []
 assert [p['role'] for p in panes] == ['lead', 'swe', 'qa']
+assert any(c[:3] == ['set-option', '-w', '-t'] and '@collab' in c for c in calls), f'missing auto @collab on: {calls}'
 
 # 2nd spawn reuses existing swe + qa and spawns 0 duplicates
 r2 = tickets.spawn_workers('$REPO', lead_pane='%1', actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
 assert r2['spawned'] == {} and sorted(r2['reused']) == ['qa', 'swe'] and len(panes) == 3
+
+# Default per-project LEAD / SWE / QA models + AFC_PANE_MODEL + auto-dispatch on spawn/dispatch
+import json as _json, os as _os
+pm_file = '$T/proj-models.json'
+st_file = '$T/global-settings'
+_os.environ['AGENTS_PROJECT_MODES'] = pm_file
+_os.environ['AGENTS_SETTINGS'] = st_file
+with open(st_file, 'w') as _f:
+    _f.write('lead-model neon\nlead-effort xhigh\nswe-model carbon\nswe-effort medium\nqa-model argon\nqa-effort high\n')
+with open(pm_file, 'w') as _f:
+    _json.dump({'$REPO': {'swe-model': 'carbon', 'swe-effort': 'medium', 'qa-model': 'gpt-6.2-astra', 'qa-effort': 'xhigh'}}, _f)
+rm_cfg = tickets.resolve_role_models('$REPO')
+assert rm_cfg['lead']['spec'] == 'neon' and rm_cfg['lead']['pane_what'] == 'agy-bypass' and rm_cfg['lead']['model'] == 'gemini-4-neon-xhigh' and rm_cfg['lead']['cli_effort'] == '' and rm_cfg['lead']['effort'] == 'xhigh'
+assert rm_cfg['swe']['spec'] == 'carbon' and rm_cfg['swe']['pane_what'] == 'agy-bypass' and rm_cfg['swe']['model'] == 'gemini-4-carbon-medium' and rm_cfg['swe']['cli_effort'] == '' and rm_cfg['swe']['effort'] == 'medium'
+assert rm_cfg['qa']['spec'] == 'gpt-6.2-astra' and rm_cfg['qa']['pane_what'] == 'codex-bypass' and rm_cfg['qa']['model'] == 'gpt-6.2-astra' and rm_cfg['qa']['cli_effort'] == 'xhigh'
+# Direct model aliases & effort rules (agy suffix-swap + carbon clamp, claude --effort, codex max->xhigh)
+assert tickets.parse_role_model_spec('neon') == ('agy-bypass', 'gemini-4-neon-high', 'neon')
+assert tickets.parse_role_model_spec('argon') == ('gemini-bypass', 'gemini-4-argon', 'argon')
+assert tickets.parse_role_model_spec('opus') == ('claude', 'claude-opus-5-5', 'opus')
+assert tickets.apply_role_effort('agy-bypass', 'gemini-4-carbon-high', 'xhigh') == ('gemini-4-carbon-high', '')
+assert tickets.apply_role_effort('claude', 'claude-opus-5-5', 'max') == ('claude-opus-5-5', 'max')
+assert tickets.apply_role_effort('codex-bypass', 'gpt-6.2-astra', 'max') == ('gpt-6.2-astra', 'xhigh')
+# Invalid tool / model / effort refused fail-closed
+for bad_sp in ('bogus', 'claude:bad;rm'):
+    try:
+        tickets.parse_role_model_spec(bad_sp)
+        raise AssertionError(f'expected error for {bad_sp}')
+    except tickets.TicketError:
+        pass
+try:
+    tickets.parse_role_effort('turbo')
+    raise AssertionError('expected error for bad effort')
+except tickets.TicketError:
+    pass
+# Fresh window: dispatch_ticket(auto_spawn=True) auto-spawns using configured SWE (carbon/medium) & QA (gpt-6.2-astra/xhigh) and delivers ticket brief
+panes2 = [{'pane_id': '%10', 'window_id': '@9', 'pid': '555', 'role': 'lead', 'agent': 'zebu', 'path': '$REPO'}]
+next_id2 = [11]
+spawn_cmds = []
+sent_msgs = []
+def fake_tmux2(args, timeout=5):
+    if args[0] == 'list-panes':
+        return 0, '\n'.join(f\"{p['pane_id']}\t{p['window_id']}\t{p['pid']}\t{p['role']}\t{p['agent']}\t{p['path']}\" for p in panes2), ''
+    if args[0] == 'split-window':
+        spawn_cmds.append(args[-1])
+        nid = f'%{next_id2[0]}'; next_id2[0] += 1
+        panes2.append({'pane_id': nid, 'window_id': '@9', 'pid': '666', 'role': '', 'agent': f'w{next_id2[0]}', 'path': '$REPO'})
+        return 0, nid, ''
+    if args[0] in ('set', 'set-option', 'run-shell'):
+        if args[0] == 'set' and '-p' in args and '@role' in args:
+            pid = args[args.index('-t') + 1]
+            for p in panes2:
+                if p['pane_id'] == pid: p['role'] = args[-1]
+        return 0, '', ''
+    return 1, '', 'unexpected'
+t_disp = tickets.add_ticket('$REPO', 'Dispatch me', size='normal', lane='auto', accept='pass tests', actor='@zebu', role='lead', db='$AFC_TICKETS_DB')
+dres = tickets.dispatch_ticket(
+    '$REPO', t_disp['id'], target_role='swe', from_pane='%10', auto_spawn=True,
+    actor='@zebu', role='lead', tmux_runner=fake_tmux2,
+    collab_sender=lambda fp, tgt, body: sent_msgs.append((fp, tgt, body)) or 'queued',
+    db='$AFC_TICKETS_DB',
+)
+assert len(spawn_cmds) == 2 and \"AFC_PANE_MODEL='gemini-4-carbon-medium'\" in spawn_cmds[0] and 'AFC_PANE_EFFORT=' not in spawn_cmds[0] and '--pane agy-bypass 555' in spawn_cmds[0]
+assert \"AFC_PANE_MODEL='gpt-6.2-astra'\" in spawn_cmds[1] and \"AFC_PANE_EFFORT='xhigh'\" in spawn_cmds[1] and '--pane codex-bypass 555' in spawn_cmds[1]
+assert dres['target_pane'] == '%11' and len(sent_msgs) == 1 and f\"TICKET #{t_disp['id']}\" in sent_msgs[0][2] and 'pass tests' in sent_msgs[0][2]
+_os.environ.pop('AGENTS_PROJECT_MODES', None); _os.environ.pop('AGENTS_SETTINGS', None)
 
 # role-set lead on %2 clears old Lead (%1) and updates tickets.db Lead to @swe_promoted
 rs = tickets.set_pane_role('$REPO', '%2', 'lead', agent='@swe_promoted', actor='user', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')

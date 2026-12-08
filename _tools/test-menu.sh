@@ -712,6 +712,43 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             check("Config tab has Security-Fence (global on, project inherit), x disables, Del inherits, clear-modes preserves it",
                   sf_def and sf_off and sf_kept and sf_inh)
 
+            # Default LEAD / SWE / QA/SEC role models & efforts: per-project inherit, Enter cycles, Del restores inherit
+            plm_idx = ckeys.index("proj-lead-model")
+            ple_idx = ckeys.index("proj-lead-effort")
+            psm_idx = ckeys.index("proj-swe-model")
+            pse_idx = ckeys.index("proj-swe-effort")
+            pqm_idx = ckeys.index("proj-qa-model")
+            pqe_idx = ckeys.index("proj-qa-effort")
+            glm_idx = ckeys.index("lead-model")
+            gle_idx = ckeys.index("lead-effort")
+            gsm_idx = ckeys.index("swe-model")
+            gse_idx = ckeys.index("swe-effort")
+            gqm_idx = ckeys.index("qa-model")
+            gqe_idx = ckeys.index("qa-effort")
+            rm_def = (
+                citems[glm_idx]["default"] == "neon" and citems[gsm_idx]["default"] == "carbon" and citems[gqm_idx]["default"] == "opus"
+                and citems[gle_idx]["default"] == "xhigh" and citems[gse_idx]["default"] == "high" and citems[gqe_idx]["default"] == "high"
+                and all(citems[k]["default"] == "inherit" for k in (plm_idx, ple_idx, psm_idx, pse_idx, pqm_idx, pqe_idx))
+                and "neon" in citems[psm_idx]["choices"] and "carbon" in citems[psm_idx]["choices"] and "opus" in citems[psm_idx]["choices"]
+                and "xhigh" in citems[pse_idx]["choices"] and "medium" in citems[pse_idx]["choices"]
+            )
+            cfg_app.sel[mod.TAB_CONFIG] = psm_idx
+            cfg_app.handle_key("\r")  # inherit -> neon
+            cfg_app.handle_key("\r")  # neon -> neon-xhigh
+            cfg_app.handle_key("\r")  # neon-xhigh -> carbon
+            rm_set = cfg_app.proj_modes.get("swe-model") == "carbon" and cfg_app._effective_modes().get("swe-model") == "carbon"
+            cfg_app.handle_key("\x1b[3~")  # Del -> inherit
+            rm_inh = "swe-model" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-model") == "carbon"
+            cfg_app.sel[mod.TAB_CONFIG] = pse_idx
+            cfg_app.handle_key("\r")  # inherit -> default
+            cfg_app.handle_key("\r")  # default -> low
+            cfg_app.handle_key("\r")  # low -> medium
+            re_set = cfg_app.proj_modes.get("swe-effort") == "medium" and cfg_app._effective_modes().get("swe-effort") == "medium"
+            cfg_app.handle_key("\x1b[3~")  # Del -> inherit
+            re_inh = "swe-effort" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-effort") == "high"
+            check("Config tab exposes per-project & global LEAD/SWE/QA models & efforts, Enter cycles, Del restores inherit",
+                  rm_def and rm_set and rm_inh and re_set and re_inh)
+
             # Core defaults: style-ste (CLS) and code-do178c (SAS) default ON; search-hygiene, memory-summary & sitrep default OFF
             ste_idx = ckeys.index("style-ste")
             do_idx = ckeys.index("code-do178c")
@@ -746,7 +783,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
                   off_ok and del_ok)
 
             cfg_app.sel[mod.TAB_CONFIG] = 0
-            with mock.patch.object(mod, "get_term_size", return_value=(84, 48)):
+            with mock.patch.object(mod, "get_term_size", return_value=(84, 68)):
                 buf = io.StringIO()
                 with mock.patch.object(sys, "stdout", buf):
                     cfg_app.render()

@@ -21,6 +21,58 @@ VALID_STATUSES = ("ready", "doing", "qa", "passed", "wait_user", "blocked", "don
 VALID_ROLES = ("lead", "swe", "qa", "user")
 VALID_PANE_ROLES = ("lead", "swe", "qa")
 VALID_SPAWN_TOOLS = ("claude", "codex", "agy", "gemini", "copilot", "opencode", "devin")
+DEFAULT_ROLE_MODELS = {"lead": "neon", "swe": "carbon", "qa": "opus"}
+DEFAULT_ROLE_EFFORTS = {"lead": "xhigh", "swe": "high", "qa": "high"}
+VALID_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
+ROLE_MODEL_FIELDS = {"lead": "lead-model", "swe": "swe-model", "qa": "qa-model"}
+ROLE_EFFORT_FIELDS = {"lead": "lead-effort", "swe": "swe-effort", "qa": "qa-effort"}
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_SPAWN_SUFFIXES = ("-bypass", "-plan")
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(minimal|low|medium|high|xhigh|max)$")
+_AGY_NO_XHIGH_PREFIXES = ("gemini-4-carbon-", "claude-opus-5-5-", "claude-sonnet-5-5-")
+
+# Direct model-name -> (agents --pane <what>, --model <id>, canonical display name)
+ROLE_MODEL_ALIASES = {
+    "neon": ("agy-bypass", "gemini-4-neon-high", "neon"),
+    "gemini-4-neon": ("agy-bypass", "gemini-4-neon-high", "neon"),
+    "gemini-4-neon-high": ("agy-bypass", "gemini-4-neon-high", "neon"),
+    "neon-xhigh": ("agy-bypass", "gemini-4-neon-xhigh", "neon-xhigh"),
+    "gemini-4-neon-xhigh": ("agy-bypass", "gemini-4-neon-xhigh", "neon-xhigh"),
+    "neon-med": ("agy-bypass", "gemini-4-neon-medium", "neon-med"),
+    "gemini-4-neon-medium": ("agy-bypass", "gemini-4-neon-medium", "neon-med"),
+    "carbon": ("agy-bypass", "gemini-4-carbon-high", "carbon"),
+    "gemini-4-carbon": ("agy-bypass", "gemini-4-carbon-high", "carbon"),
+    "gemini-4-carbon-high": ("agy-bypass", "gemini-4-carbon-high", "carbon"),
+    "carbon-med": ("agy-bypass", "gemini-4-carbon-medium", "carbon-med"),
+    "gemini-4-carbon-medium": ("agy-bypass", "gemini-4-carbon-medium", "carbon-med"),
+    "hydrogen": ("agy-bypass", "gemini-4-hydrogen-high", "hydrogen"),
+    "gemini-4-hydrogen": ("agy-bypass", "gemini-4-hydrogen-high", "hydrogen"),
+    "gemini-4-hydrogen-high": ("agy-bypass", "gemini-4-hydrogen-high", "hydrogen"),
+    "hydrogen-xhigh": ("agy-bypass", "gemini-4-hydrogen-xhigh", "hydrogen-xhigh"),
+    "gemini-4-hydrogen-xhigh": ("agy-bypass", "gemini-4-hydrogen-xhigh", "hydrogen-xhigh"),
+    "argon": ("gemini-bypass", "gemini-4-argon", "argon"),
+    "gemini-4-argon": ("gemini-bypass", "gemini-4-argon", "argon"),
+    "flash": ("gemini-bypass", "gemini-3.8-flash", "flash"),
+    "gemini-3.8-flash": ("gemini-bypass", "gemini-3.8-flash", "flash"),
+    "opus": ("claude", "claude-opus-5-5", "opus"),
+    "claude-opus-5-5": ("claude", "claude-opus-5-5", "opus"),
+    "sonnet": ("claude", "claude-sonnet-5-5", "sonnet"),
+    "claude-sonnet-5-5": ("claude", "claude-sonnet-5-5", "sonnet"),
+    "fable": ("claude", "claude-fable-5-2", "fable"),
+    "claude-fable-5-2": ("claude", "claude-fable-5-2", "fable"),
+    "haiku": ("claude", "claude-haiku-5-5", "haiku"),
+    "claude-haiku-5-5": ("claude", "claude-haiku-5-5", "haiku"),
+    "opus-4.8": ("claude", "claude-opus-4-8", "opus-4.8"),
+    "claude-opus-4-8": ("claude", "claude-opus-4-8", "opus-4.8"),
+    "agy-opus": ("agy-bypass", "claude-opus-5-5-high", "agy-opus"),
+    "agy-sonnet": ("agy-bypass", "claude-sonnet-5-5-high", "agy-sonnet"),
+    "sol": ("codex-bypass", "gpt-6.2-sol", "gpt-6.2-sol"),
+    "gpt-6.2-sol": ("codex-bypass", "gpt-6.2-sol", "gpt-6.2-sol"),
+    "astra": ("codex-bypass", "gpt-6.2-astra", "gpt-6.2-astra"),
+    "gpt-6.2-astra": ("codex-bypass", "gpt-6.2-astra", "gpt-6.2-astra"),
+    "gpt-6.1-sol": ("codex-bypass", "gpt-6.1-sol", "gpt-6.1-sol"),
+    "gpt-6-astra": ("codex-bypass", "gpt-6-astra", "gpt-6-astra"),
+}
 
 ACTIVE_UI_STATUSES = ("doing", "qa", "wait_user")
 TERMINAL_STATUSES = ("done", "cancelled")
@@ -1006,11 +1058,16 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
-            return _row_dict(updated)
+            res = _row_dict(updated)
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+    if res["status"] == "qa":
+        _auto_handoff_notify(cwd, res, "qa", note=f"gate passed by {actor or 'swe'}", db=db)
+    elif res["status"] == "wait_user":
+        _auto_handoff_notify(cwd, res, "lead", note="trivial UI fix gated; ready for user preview", db=db)
+    return res
 
 
 def inline_fix(cwd, ticket_id, actor="", role="lead", workdir=None, gate_runner=None, db=None):
@@ -1267,10 +1324,12 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
-            return _row_dict(updated)
+            res = _row_dict(updated)
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    _auto_handoff_notify(cwd, res, "lead", note=note or (sec_notes if sec_done else "QA passed"), db=db)
+    return res
 
 
 def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
@@ -1317,10 +1376,15 @@ def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
-            return _row_dict(updated)
+            res = _row_dict(updated)
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    if res["status"] == "blocked":
+        _auto_handoff_notify(cwd, res, "lead", note=f"QA bounce cap reached: {stored_rep}", db=db)
+    else:
+        _auto_handoff_notify(cwd, res, "swe", note=f"QA bounce {new_bounces}/{MAX_BOUNCES}: {stored_rep}", db=db)
+    return res
 
 
 def approve_ticket(cwd, ticket_id, actor="", role="lead", workdir=None, note="", db=None):
@@ -1641,19 +1705,315 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
     }
 
 
-def spawn_workers(
-    cwd, lead_pane="", swe_tool="claude", qa_tool="claude",
-    actor="", role="lead", dry_run=False, tmux_runner=None, db=None,
+def parse_role_model_spec(spec):
+    """Parse a model name ('neon', 'carbon', 'opus', 'gpt-6.2-astra', ...) or '<tool>[-bypass|-plan][:<model>]'.
+
+    Returns (pane_what, model_id, canonical_spec).
+    Examples:
+      'neon'                     -> ('agy-bypass', 'gemini-4-neon-high', 'neon')
+      'carbon'                   -> ('agy-bypass', 'gemini-4-carbon-high', 'carbon')
+      'opus'                     -> ('claude', 'claude-opus-5-5', 'opus')
+      'gpt-6.2-astra'            -> ('codex-bypass', 'gpt-6.2-astra', 'gpt-6.2-astra')
+      'gemini:gemini-4-carbon'   -> ('gemini', 'gemini-4-carbon', 'gemini:gemini-4-carbon')
+    """
+    raw = (spec or "").strip()
+    if not raw:
+        return ROLE_MODEL_ALIASES["carbon"]
+    low = raw.lower()
+    if low in ROLE_MODEL_ALIASES:
+        return ROLE_MODEL_ALIASES[low]
+    if ":" in raw:
+        tool_part, model_part = raw.split(":", 1)
+    else:
+        tool_part, model_part = raw, ""
+    tp = tool_part.strip().lower()
+    mp = model_part.strip()
+
+    base_tool = tp
+    suffix = ""
+    for sfx in _SPAWN_SUFFIXES:
+        if tp.endswith(sfx):
+            base_tool = tp[: -len(sfx)]
+            suffix = sfx
+            break
+    if base_tool not in VALID_SPAWN_TOOLS:
+        known_models = "neon, neon-xhigh, carbon, hydrogen, argon, flash, opus, sonnet, fable, haiku, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra"
+        raise TicketError(
+            f"unknown role model '{raw}' (use a model like {known_models}, or <tool>:<model>)"
+        )
+    if mp and not _MODEL_ID_RE.match(mp):
+        raise TicketError(f"invalid model id '{mp}' (allowed: letters, digits, . _ : / -)")
+    if base_tool == "claude" and suffix == "-bypass":
+        pane_what = "bypass"
+    elif base_tool == "claude" and suffix == "-plan":
+        pane_what = "plan"
+    else:
+        pane_what = f"{base_tool}{suffix}"
+    canon = f"{base_tool}{suffix}:{mp}" if mp else f"{base_tool}{suffix}"
+    return pane_what, mp, canon
+
+
+def parse_role_effort(val):
+    """Validate reasoning effort level ('default'|'low'|'medium'|'high'|'xhigh'|'max')."""
+    ef = (val or "").strip().lower()
+    if not ef or ef == "default":
+        return "default"
+    if ef not in VALID_EFFORTS:
+        raise TicketError(f"invalid effort '{val}' (valid: {', '.join(VALID_EFFORTS)})")
+    return ef
+
+
+def apply_role_effort(pane_what, model_id, effort):
+    """Apply effort to (pane_what, model_id) respecting provider rules.
+
+    - Antigravity models carrying an effort suffix (e.g. gemini-4-neon-high) refuse --effort as well;
+      swap their suffix (clamping unsupported xhigh/max to high on carbon/claude-in-agy) and emit cli_effort=''.
+    - Codex clamps 'max' -> 'xhigh'.
+    - Gemini CLI has no per-pane --effort flag -> cli_effort=''.
+    Returns (effective_model_id, cli_effort).
+    """
+    ef = parse_role_effort(effort)
+    if ef == "default":
+        return model_id, ""
+    pw = (pane_what or "").lower()
+    if pw.startswith("agy"):
+        if model_id and _AGY_EFFORT_SUFFIX_RE.search(model_id):
+            mapped = "high" if (ef in ("xhigh", "max") and model_id.startswith(_AGY_NO_XHIGH_PREFIXES)) else ("xhigh" if ef == "max" else ef)
+            return _AGY_EFFORT_SUFFIX_RE.sub(f"-{mapped}", model_id), ""
+        return model_id, ef
+    if pw.startswith("codex"):
+        return model_id, ("xhigh" if ef == "max" else ef)
+    if pw.startswith("gemini"):
+        return model_id, ""
+    return model_id, ef
+
+
+def resolve_role_models(cwd):
+    """Resolve effective default LEAD / SWE / QA/SEC tool+model+effort specs (project -> global -> default)."""
+    proj = project_root(cwd)
+    try:
+        import state as afc_state  # noqa: PLC0415
+        pm_all = afc_state.load_project_modes()
+        pm = pm_all.get(proj) if isinstance(pm_all, dict) else None
+        g_settings = afc_state.load_settings()
+    except Exception:
+        pm, g_settings = None, {}
+
+    out = {}
+    for role, field in ROLE_MODEL_FIELDS.items():
+        p_val = (pm.get(field) or "").strip() if isinstance(pm, dict) else ""
+        g_val = (g_settings.get(field) or "").strip() if isinstance(g_settings, dict) else ""
+        if p_val and p_val != "inherit":
+            chosen, src = p_val, "project"
+        elif g_val and g_val != "inherit":
+            chosen, src = g_val, "global"
+        else:
+            chosen, src = DEFAULT_ROLE_MODELS[role], "default"
+        try:
+            pane_what, model_id, canon = parse_role_model_spec(chosen)
+        except TicketError:
+            pane_what, model_id, canon = parse_role_model_spec(DEFAULT_ROLE_MODELS[role])
+            src = "default"
+
+        ef_field = ROLE_EFFORT_FIELDS[role]
+        p_ef = (pm.get(ef_field) or "").strip().lower() if isinstance(pm, dict) else ""
+        g_ef = (g_settings.get(ef_field) or "").strip().lower() if isinstance(g_settings, dict) else ""
+        if p_ef and p_ef != "inherit":
+            ef_chosen, ef_src = p_ef, "project"
+        elif g_ef and g_ef != "inherit":
+            ef_chosen, ef_src = g_ef, "global"
+        else:
+            ef_chosen, ef_src = DEFAULT_ROLE_EFFORTS[role], "default"
+        try:
+            ef_canon = parse_role_effort(ef_chosen)
+        except TicketError:
+            ef_canon, ef_src = DEFAULT_ROLE_EFFORTS[role], "default"
+
+        eff_model, cli_effort = apply_role_effort(pane_what, model_id, ef_canon)
+        out[role] = {
+            "spec": canon,
+            "pane_what": pane_what,
+            "model": eff_model,
+            "effort": ef_canon,
+            "cli_effort": cli_effort,
+            "source": src,
+            "effort_source": ef_src,
+            "project_raw": p_val or "inherit",
+            "global_raw": g_val or DEFAULT_ROLE_MODELS[role],
+            "effort_project_raw": p_ef or "inherit",
+            "effort_global_raw": g_ef or DEFAULT_ROLE_EFFORTS[role],
+        }
+    return out
+
+
+def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
+    """Build concise, bounded dispatch brief for SWE, QA/SEC, or LEAD pane."""
+    tid = ticket["id"]
+    who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
+    if target_role == "swe":
+        lines = [
+            f"[TICKET #{tid} · SWE EXECUTE] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
+        ]
+        if ticket.get("accept"):
+            lines.append(f"Accept: {ticket['accept'][:600]}")
+        if ticket.get("repro"):
+            lines.append(f"Repro/Fix: {ticket['repro'][:400]}")
+        if note:
+            lines.append(f"Lead note: {note[:300]}")
+        pane_flag = f" --pane {pane_id}" if pane_id else ""
+        lines.append(
+            f"Run: `afc-ticket claim {tid} --owner {who}{pane_flag}` -> implement strictly to Accept + tests -> `afc-ticket ready-qa {tid}`."
+        )
+        return "\n".join(lines)
+    if target_role == "qa":
+        lines = [
+            f"[TICKET #{tid} · QA/SEC VERIFY] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
+        ]
+        if ticket.get("accept"):
+            lines.append(f"Accept: {ticket['accept'][:600]}")
+        if ticket["size"] == "risky":
+            lines.append(f"RISKY: run White-Hat audit + `afc-ticket sec-check {tid} --target <host> --note \"...\"` before qa-pass.")
+        if note:
+            lines.append(f"Note: {note[:300]}")
+        lines.append(f"Verify independently, then run `afc-ticket qa-pass {tid}` or `afc-ticket qa-fail {tid} --repro \"<steps>\"`.")
+        return "\n".join(lines)
+    lines = [
+        f"[TICKET #{tid} · LEAD UPDATE] status={ticket['status']} ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
+    ]
+    if note:
+        lines.append(f"Note: {note[:400]}")
+    if ticket["status"] == "wait_user":
+        lines.append(f"Ready for user preview/approval. After user confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")
+    elif ticket["status"] == "passed":
+        lines.append(f"QA passed. Review and run `afc-ticket approve {tid}`.")
+    elif ticket["status"] == "blocked":
+        lines.append(f"Ticket blocked (cap reached). Escalate to user for `afc-ticket unblock {tid}`.")
+    return "\n".join(lines)
+
+
+def _auto_handoff_notify(cwd, ticket, target_role, note="", from_pane="", db=None):
+    """Best-effort collab handoff ping on ready-qa / qa-fail / qa-pass (never breaks transition if outside tmux)."""
+    if os.environ.get("AFC_TICKETS_NO_NOTIFY") == "1":
+        return None
+    fp = (from_pane or os.environ.get("TMUX_PANE") or "").strip()
+    if not fp or not os.environ.get("TMUX"):
+        return None
+    try:
+        return dispatch_ticket(
+            cwd, ticket["id"], target_role=target_role, from_pane=fp, note=note,
+            auto_spawn=False, db=db,
+        )
+    except Exception:
+        return None
+
+
+def _default_collab_send(from_pane, target_agent, text):
+    import collab as afc_collab  # noqa: PLC0415
+    afc_collab.assign_names()
+    return afc_collab.send(from_pane, f"@{target_agent.lstrip('@')}", text, auto_on=True)
+
+
+def dispatch_ticket(
+    cwd, ticket_id, target_role="swe", from_pane="", note="",
+    auto_spawn=True, swe_tool="", qa_tool="", actor="", role="lead",
+    tmux_runner=None, collab_sender=None, db=None,
 ):
-    """From Lead pane (when 1 split is open), spawn up to 2 worker splits: SWE and QA/Sec (never duplicates)."""
+    """Deliver ticket #<id> brief to target role pane (swe|qa|lead) via collab; auto-spawns missing SWE/QA if requested."""
+    proj = project_root(cwd)
+    tr = (target_role or "swe").strip().lower()
+    if tr not in VALID_PANE_ROLES:
+        raise TicketError(f"invalid dispatch target role '{target_role}' (valid: lead, swe, qa)")
+    fp = (from_pane or os.environ.get("TMUX_PANE") or "").strip()
+    if not fp:
+        raise TicketError("dispatch requires a tmux pane id (pass --pane %ID or run inside tmux)")
+
+    cfg = get_project_config(cwd, db=db)
+    _require_enabled(cfg)
+    ticket = get_ticket(cwd, ticket_id, db=db)
+
+    run = tmux_runner or _default_tmux_run
+    panes = _list_window_panes(fp, tmux_runner=run)
+    target = next((p for p in panes if p["role"] == tr), None)
+    spawned_info = None
+    if target is None and auto_spawn and tr in ("swe", "qa"):
+        spawned_info = spawn_workers(
+            cwd, lead_pane=fp, swe_tool=swe_tool, qa_tool=qa_tool,
+            actor=actor, role=role, dry_run=False, auto_collab=True,
+            tmux_runner=run, db=db,
+        )
+        panes = _list_window_panes(fp, tmux_runner=run)
+        target = next((p for p in panes if p["role"] == tr), None)
+    if target is None:
+        raise TicketError(f"no pane with @role={tr} in window (run 'afc-ticket spawn' first)")
+
+    # Ensure @agent names are assigned before sending via collab
+    target_agent = target["agent"]
+    if not target_agent and collab_sender is None:
+        try:
+            import collab as afc_collab  # noqa: PLC0415
+            afc_collab.assign_names()
+            panes = _list_window_panes(fp, tmux_runner=run)
+            refreshed = next((p for p in panes if p["pane_id"] == target["pane_id"]), None)
+            if refreshed and refreshed["agent"]:
+                target_agent = refreshed["agent"]
+        except Exception:
+            pass
+    if not target_agent:
+        target_agent = target["pane_id"]
+
+    brief = _build_ticket_brief(ticket, tr, pane_id=target["pane_id"], agent=target_agent, note=note)
+    sender = collab_sender or _default_collab_send
+    try:
+        delivery = sender(fp, target_agent, brief)
+    except Exception as e:
+        raise TicketError(f"failed to deliver ticket #{ticket_id} to {tr} ({target_agent}): {e}") from e
+
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _log_event(
+                conn, proj, int(ticket_id), "dispatch",
+                from_status=ticket["status"], to_status=tr,
+                actor=actor or cfg["lead_agent"] or fp, role=role or "lead",
+                detail=f"target={target['pane_id']}(@{target_agent.lstrip('@')}) {note or ''}".strip(),
+                now=now,
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "project": proj,
+        "ticket_id": int(ticket_id),
+        "target_role": tr,
+        "target_pane": target["pane_id"],
+        "target_agent": f"@{target_agent.lstrip('@')}" if not target_agent.startswith("%") else target_agent,
+        "spawned": spawned_info.get("spawned") if spawned_info else {},
+        "delivery": str(delivery) if delivery is not None else "sent",
+        "brief": brief,
+    }
+
+
+def spawn_workers(
+    cwd, lead_pane="", swe_tool="", qa_tool="", swe_effort="", qa_effort="",
+    actor="", role="lead", dry_run=False, auto_collab=True,
+    ticket_id=None, tmux_runner=None, collab_sender=None, db=None,
+):
+    """From Lead pane, spawn up to 2 worker splits (SWE + QA/Sec) using configured per-project/global default models & efforts."""
     proj = project_root(cwd)
     r = _require_role(role, ("lead", "user"))
-    st = (swe_tool or "claude").strip().lower()
-    qt = (qa_tool or "claude").strip().lower()
-    if st not in VALID_SPAWN_TOOLS:
-        raise TicketError(f"invalid --swe-tool '{swe_tool}' (valid: {', '.join(VALID_SPAWN_TOOLS)})")
-    if qt not in VALID_SPAWN_TOOLS:
-        raise TicketError(f"invalid --qa-tool '{qa_tool}' (valid: {', '.join(VALID_SPAWN_TOOLS)})")
+    defaults = resolve_role_models(cwd)
+    swe_raw = (swe_tool or "").strip() or defaults["swe"]["spec"]
+    qa_raw = (qa_tool or "").strip() or defaults["qa"]["spec"]
+    swe_what, swe_base_model, swe_canon = parse_role_model_spec(swe_raw)
+    qa_what, qa_base_model, qa_canon = parse_role_model_spec(qa_raw)
+    swe_ef = parse_role_effort(swe_effort) if (swe_effort or "").strip() else defaults["swe"]["effort"]
+    qa_ef = parse_role_effort(qa_effort) if (qa_effort or "").strip() else defaults["qa"]["effort"]
+    swe_model, swe_cli_ef = apply_role_effort(swe_what, swe_base_model, swe_ef)
+    qa_model, qa_cli_ef = apply_role_effort(qa_what, qa_base_model, qa_ef)
 
     lp = (lead_pane or os.environ.get("TMUX_PANE") or "").strip()
     if not lp:
@@ -1676,9 +2036,9 @@ def spawn_workers(
 
     to_spawn = []
     if not swe_existing:
-        to_spawn.append(("swe", st))
+        to_spawn.append(("swe", swe_what, swe_model, swe_cli_ef, swe_ef, swe_canon))
     if not qa_existing:
-        to_spawn.append(("qa", qt))
+        to_spawn.append(("qa", qa_what, qa_model, qa_cli_ef, qa_ef, qa_canon))
 
     if dry_run:
         return {
@@ -1687,7 +2047,16 @@ def spawn_workers(
             "lead_pane": lp,
             "swe_pane": swe_existing,
             "qa_pane": qa_existing,
-            "would_spawn": [{"role": rl, "tool": tl} for rl, tl in to_spawn],
+            "lead_spec": defaults["lead"]["spec"],
+            "lead_effort": defaults["lead"]["effort"],
+            "swe_spec": swe_canon,
+            "swe_effort": swe_ef,
+            "qa_spec": qa_canon,
+            "qa_effort": qa_ef,
+            "would_spawn": [
+                {"role": rl, "tool": pw, "model": md, "effort": ef, "cli_effort": cef, "spec": sp}
+                for rl, pw, md, cef, ef, sp in to_spawn
+            ],
             "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
             "dry_run": True,
         }
@@ -1704,14 +2073,25 @@ def spawn_workers(
     spawned = {}
     last_target = lp
 
-    for rl, tl in to_spawn:
-        pane_cmd = f"'{agents_bin}' --pane {tl} {lead_pid}"
+    for rl, pw, md, cef, ef, sp in to_spawn:
+        env_parts = []
+        if md:
+            env_parts.append(f"AFC_PANE_MODEL={_sh_quote(md)}")
+        if cef:
+            env_parts.append(f"AFC_PANE_EFFORT={_sh_quote(cef)}")
+        env_prefix = (" ".join(env_parts) + " ") if env_parts else ""
+        pane_cmd = f"{env_prefix}'{agents_bin}' --pane {pw} {lead_pid}"
         rc, new_id, err = run(["split-window", "-h", "-P", "-F", "#{pane_id}", "-t", last_target, pane_cmd])
         if rc != 0 or not new_id:
             raise TicketError(f"failed to spawn {rl} split: {err or f'exit {rc}'}")
         run(["set", "-p", "-t", new_id, "@role", rl])
         spawned[rl] = new_id
         last_target = new_id
+
+    collab_on = False
+    if auto_collab and win:
+        rc_c, _, _ = run(["set-option", "-w", "-t", win, "@collab", "on"])
+        collab_on = rc_c == 0
 
     if spawned and win:
         run(["run-shell", "-b", f"'{even_bin}' --window {win}"])
@@ -1723,7 +2103,10 @@ def spawn_workers(
             _log_event(
                 conn, proj, None, "spawn_workers",
                 actor=actor or cfg["lead_agent"] or lp, role=r,
-                detail=f"spawned={json.dumps(spawned)} reused_swe={swe_existing or '-'} reused_qa={qa_existing or '-'}",
+                detail=(
+                    f"spawned={json.dumps(spawned)} swe={swe_canon}/{swe_ef} qa={qa_canon}/{qa_ef} "
+                    f"reused_swe={swe_existing or '-'} reused_qa={qa_existing or '-'} collab={'on' if collab_on else 'off'}"
+                ),
                 now=now,
             )
             conn.execute("COMMIT")
@@ -1732,14 +2115,30 @@ def spawn_workers(
                 conn.execute("ROLLBACK")
             raise
 
+    dispatched = None
+    if ticket_id is not None:
+        dispatched = dispatch_ticket(
+            cwd, ticket_id, target_role="swe", from_pane=lp,
+            auto_spawn=False, actor=actor, role=r,
+            tmux_runner=run, collab_sender=collab_sender, db=db,
+        )
+
     return {
         "project": proj,
         "window_id": win,
         "lead_pane": lp,
         "swe_pane": swe_existing or spawned.get("swe", ""),
         "qa_pane": qa_existing or spawned.get("qa", ""),
+        "lead_spec": defaults["lead"]["spec"],
+        "lead_effort": defaults["lead"]["effort"],
+        "swe_spec": swe_canon,
+        "swe_effort": swe_ef,
+        "qa_spec": qa_canon,
+        "qa_effort": qa_ef,
+        "collab_enabled": collab_on,
         "spawned": spawned,
         "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
+        "dispatched": dispatched,
         "dry_run": False,
     }
 
@@ -1783,6 +2182,9 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     title = f"#[align=centre] Role: {cur_r.upper()} · Lead: {lead_lbl} · Ticket: {'ON' if wf_on else 'OFF'} "
     toggle_cmd = "off" if wf_on else "on"
     toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
+    rmodels = resolve_role_models(cwd)
+    swe_lbl = _tmux_fmt_escape(f"{rmodels['swe']['spec']}/{rmodels['swe']['effort']}")
+    qa_lbl = _tmux_fmt_escape(f"{rmodels['qa']['spec']}/{rmodels['qa']['effort']}")
 
     return [
         "display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title,
@@ -1795,7 +2197,7 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
         "Clear role (solo agent)", "c",
         _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} clear"),
         "",
-        "Spawn SWE + QA/Sec splits (2 workers)", "w",
+        f"Spawn SWE + QA/Sec ({swe_lbl} / {qa_lbl})", "w",
         _menu_run_shell(f"{base} spawn --pane {_sh_quote(pane_id)} --role user"),
         toggle_lbl, "t",
         _menu_run_shell(f"{base} {toggle_cmd}"),

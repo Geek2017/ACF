@@ -1004,6 +1004,30 @@ nr3_ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$nr3")
 [[ "$nr3_ctx" == *"NO GIT REPO DETECTED"* ]] \
   && ok "deleting per-project auto-commit restores global inheritance" || bad "per-project auto-commit delete" "$nr3_ctx"
 
+# 10r. Per-project & global default LEAD / SWE / QA/SEC role models & efforts (real models: neon, carbon, opus, gpt-6.2-astra)
+rules mode --global lead-model neon-xhigh >/dev/null
+rules mode --global lead-effort max >/dev/null
+rules mode --cwd "$OG" --project swe-model carbon >/dev/null
+rules mode --cwd "$OG" --project swe-effort medium >/dev/null
+rules mode --cwd "$OG" --project qa-model gpt-6.2-astra >/dev/null
+rules mode --cwd "$OG" --project qa-effort xhigh >/dev/null
+m_out=$(rules mode --cwd "$OG" 2>&1)
+[[ "$m_out" == *"LEAD model:"*"neon-xhigh / effort=max"* && "$m_out" == *"SWE model:"*"carbon / effort=medium"* && "$m_out" == *"QA/SEC model:"*"gpt-6.2-astra / effort=xhigh"* ]] \
+  && ok "afc-rules mode sets & shows per-project and global default LEAD / SWE / QA/SEC models & efforts" || bad "role models/efforts show" "$m_out"
+rules mode --cwd "$OG" --project swe-model bogus-model >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "role model rejects unknown model with exit code 2" || bad "role model bad tool" "rc=$rc"
+rules mode --cwd "$OG" --project swe-effort turbo >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "role effort rejects unknown effort with exit code 2" || bad "role effort bad val" "rc=$rc"
+rules mode --pane swe-model carbon >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "role model rejects --pane scope with exit code 2" || bad "role model pane scope" "rc=$rc"
+rules mode --pane swe-effort high >/dev/null 2>&1; rc=$?
+(( rc == 2 )) && ok "role effort rejects --pane scope with exit code 2" || bad "role effort pane scope" "rc=$rc"
+rules mode --cwd "$OG" --project delete swe-model >/dev/null
+rules mode --cwd "$OG" --project delete swe-effort >/dev/null
+m_out2=$(rules mode --cwd "$OG" 2>&1)
+[[ "$m_out2" == *"SWE model:"*"carbon / effort=high  (model=inherit/carbon, effort=inherit/high)"* ]] \
+  && ok "deleting project swe-model & swe-effort restores global inheritance" || bad "role model/effort delete" "$m_out2"
+
 echo
 echo "$pass passed, $fail failed"
 (( KEEP )) && echo "kept: $T"

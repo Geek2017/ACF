@@ -173,7 +173,9 @@ ROLE_PROMPTS = {
     "lead": (
         "Role [LEAD]: You own thinking, scoping, and ticket locking. Clarify ambiguities with the user under "
         "Security Fence, size tickets (trivial|normal|risky, ui|auto), write --accept criteria via `afc-ticket add`, "
-        "and spawn SWE + QA/Sec splits via `afc-ticket spawn` when only 1 split is open and work is ready. "
+        "ensure a fail-closed gate is set (`afc-ticket set-gate`), and when ordered to execute, run "
+        "`afc-ticket spawn --ticket <id>` (auto-spawns the project's default SWE + QA/Sec models, enables collab, "
+        "and dispatches #<id> to SWE) or `afc-ticket dispatch <id>` if splits are open. "
         "Write NO product code for normal/risky tasks (only bounded `afc-ticket inline-fix` for trivial <=1-file "
         "<=10-line non-risky fixes). Approve or reject wait_user tickets on the user's word."
     ),
@@ -2560,6 +2562,18 @@ PROJECT_FIELDS = {"auto-push": "auto-push", "push": "auto-push", "ops-push": "au
                   "local-first": "local-first", "localfirst": "local-first", "localhost-first": "local-first",
                   "plan-execute": "plan-execute", "planexec": "plan-execute", "plan-exec": "plan-execute", "auto-exec": "plan-execute",
                   "security-fence": "security-fence", "fence": "security-fence", "no-guess": "security-fence", "ask-first": "security-fence"}
+ROLE_MODEL_FIELDS = {
+    "lead-model": "lead-model", "lead": "lead-model",
+    "swe-model": "swe-model", "swe": "swe-model",
+    "qa-model": "qa-model", "qa": "qa-model", "qa-sec-model": "qa-model",
+}
+ROLE_MODEL_DEFAULTS = {"lead-model": "neon", "swe-model": "carbon", "qa-model": "opus"}
+ROLE_EFFORT_FIELDS = {
+    "lead-effort": "lead-effort",
+    "swe-effort": "swe-effort",
+    "qa-effort": "qa-effort", "qa-sec-effort": "qa-effort",
+}
+ROLE_EFFORT_DEFAULTS = {"lead-effort": "xhigh", "swe-effort": "high", "qa-effort": "high"}
 PROJECT_FIELD_DEFAULTS = {"auto-push": "off", "hot-reload": "on", "local-first": "on", "plan-execute": "on", "security-fence": "on"}
 
 
@@ -2625,6 +2639,18 @@ def cmd_modes(args):
         print(f"Local-first:    {'on' if eff['local-first'] else 'off'}  (project={(pm or {}).get('local-first', 'inherit')}, global={setting('local-first', 'on')})")
         print(f"Plan-execute:   {'on' if eff['plan-execute'] else 'off'}  (project={(pm or {}).get('plan-execute', 'inherit')}, global={setting('plan-execute', 'on')})")
         print(f"Security-fence: {'on' if eff['security-fence'] else 'off'}  (project={(pm or {}).get('security-fence', 'inherit')}, global={setting('security-fence', 'on')})")
+        for rf, ef, rlbl in (
+            ("lead-model", "lead-effort", "LEAD model"),
+            ("swe-model", "swe-effort", "SWE model"),
+            ("qa-model", "qa-effort", "QA/SEC model"),
+        ):
+            pv = (pm or {}).get(rf, "inherit")
+            gv = setting(rf, ROLE_MODEL_DEFAULTS[rf])
+            ev = pv if pv not in ("", "inherit") else gv
+            pe = (pm or {}).get(ef, "inherit")
+            ge = setting(ef, ROLE_EFFORT_DEFAULTS[ef])
+            ee = pe if pe not in ("", "inherit") else ge
+            print(f"{rlbl + ':':<16}{ev} / effort={ee}  (model={pv}/{gv}, effort={pe}/{ge})")
         if _git_repo_root(pkey):
             git_st = f"ok ({pkey})"
         elif _is_project_dir_candidate(pkey):
@@ -2667,6 +2693,56 @@ def cmd_modes(args):
             print(f"usage: afc-rules mode {action} <on|off>", file=sys.stderr); return 2
         save_setting(skey, val)
         print(f"{skey} = {val}")
+        return 0
+    if action in ROLE_MODEL_FIELDS:
+        field = ROLE_MODEL_FIELDS[action]
+        val = rest[1].strip() if len(rest) > 1 else ""
+        low = val.lower()
+        if low in ("delete", "clear", "reset", "none"):
+            val = "inherit" if scope != "global" else ROLE_MODEL_DEFAULTS[field]
+            low = val
+        if not val:
+            print(f"usage: afc-rules mode [--project|--global] {field} <neon|carbon|argon|opus|sonnet|gpt-6.2-astra|...|inherit|delete>", file=sys.stderr); return 2
+        use_scope = scope or "project"
+        if use_scope == "pane":
+            print(f"{field} is scoped per project or global (use --project or --global)", file=sys.stderr); return 2
+        if low != "inherit":
+            import tickets as afc_tickets  # noqa: PLC0415
+            try:
+                _, _, val = afc_tickets.parse_role_model_spec(val)
+            except afc_tickets.TicketError as e:
+                print(f"afc-rules: {e}", file=sys.stderr); return 2
+        if use_scope == "global":
+            gval = ROLE_MODEL_DEFAULTS[field] if val == "inherit" else val
+            save_setting(field, gval)
+            print(f"global {field} = {gval}")
+        else:
+            save_project_mode(pkey, field, val)
+            print(f"project {os.path.basename(pkey) or pkey} {field} = {val}")
+        return 0
+    if action in ROLE_EFFORT_FIELDS:
+        field = ROLE_EFFORT_FIELDS[action]
+        val = rest[1].strip().lower() if len(rest) > 1 else ""
+        if val in ("delete", "clear", "reset", "none"):
+            val = "inherit" if scope != "global" else ROLE_EFFORT_DEFAULTS[field]
+        if not val:
+            print(f"usage: afc-rules mode [--project|--global] {field} <default|low|medium|high|xhigh|max|inherit|delete>", file=sys.stderr); return 2
+        use_scope = scope or "project"
+        if use_scope == "pane":
+            print(f"{field} is scoped per project or global (use --project or --global)", file=sys.stderr); return 2
+        if val != "inherit":
+            import tickets as afc_tickets  # noqa: PLC0415
+            try:
+                val = afc_tickets.parse_role_effort(val)
+            except afc_tickets.TicketError as e:
+                print(f"afc-rules: {e}", file=sys.stderr); return 2
+        if use_scope == "global":
+            gval = ROLE_EFFORT_DEFAULTS[field] if val == "inherit" else val
+            save_setting(field, gval)
+            print(f"global {field} = {gval}")
+        else:
+            save_project_mode(pkey, field, val)
+            print(f"project {os.path.basename(pkey) or pkey} {field} = {val}")
         return 0
     if action in PROJECT_FIELDS:
         field = PROJECT_FIELDS[action]
@@ -2719,6 +2795,34 @@ def cmd_modes(args):
             skey = toggle_map[target]
             save_setting(skey, "off")
             print(f"{skey} = off")
+            return 0
+        if target in ROLE_MODEL_FIELDS:
+            field = ROLE_MODEL_FIELDS[target]
+            if scope == "global":
+                save_setting(field, ROLE_MODEL_DEFAULTS[field])
+                scope_lbl = "global"
+            elif scope == "all":
+                save_project_mode(pkey, field, "inherit")
+                save_setting(field, ROLE_MODEL_DEFAULTS[field])
+                scope_lbl = "all"
+            else:
+                save_project_mode(pkey, field, "inherit")
+                scope_lbl = "project"
+            print(f"reset {field} ({scope_lbl})")
+            return 0
+        if target in ROLE_EFFORT_FIELDS:
+            field = ROLE_EFFORT_FIELDS[target]
+            if scope == "global":
+                save_setting(field, ROLE_EFFORT_DEFAULTS[field])
+                scope_lbl = "global"
+            elif scope == "all":
+                save_project_mode(pkey, field, "inherit")
+                save_setting(field, ROLE_EFFORT_DEFAULTS[field])
+                scope_lbl = "all"
+            else:
+                save_project_mode(pkey, field, "inherit")
+                scope_lbl = "project"
+            print(f"reset {field} ({scope_lbl})")
             return 0
         if target in PROJECT_FIELDS:
             field = PROJECT_FIELDS[target]
