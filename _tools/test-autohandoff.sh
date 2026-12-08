@@ -228,7 +228,34 @@ t("Antigravity not cut off: nothing", act == "none", (act, why))
 SCREENS["%15"] = HIT
 act, why = ah.evaluate(G, [G, Q], time.time(), THR)
 t("Antigravity cut off: peer takes over", act == "peer" and calls["handoff"][0][2] == "@otter", (act, why))
-reset()
+
+# ---- Antigravity's feedback question stands where its input box was (the screen of agy 1.5.26)
+ASK = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
+FOOT = "? for shortcuts                        Gemini 4 Neon · high\n"
+SENT = f"{R}\n> [collab #8 from @zebu] look at ticket 20\n  status=wait_user (ui/normal)\n\n● Ran (afc-ticket show 20)\n\n"
+CUT = ("⚠  Individual quota reached. Please upgrade your\nsubscription to increase your limits. Resets in 1h6m33s.\n"
+       "Error ID: dbe7641f-2ff8-414d-a2f3-43908de86dda-181\n\n")
+reset(); SCREENS["%15"] = SENT + CUT + ASK + FOOT; SCREENS["%14"] = IDLE
+t("feedback question: an idle pane it is not", ah.idle_reason(G, SCREENS["%15"]) == "feedback question open", ah.idle_reason(G, SCREENS["%15"]))
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("Antigravity cut off, feedback question where its box was: peer takes over",
+  act == "peer" and calls["handoff"] == [("%15", "@wren", "@otter", True)], (act, why, calls["handoff"]))
+reset(); SCREENS["%15"] = SENT + CUT + ASK.replace("? Help us improve:", "? Help us\n improve:") + FOOT
+act, why = ah.evaluate(dict(G, busy="1"), [G, Q], time.time(), THR, dry_run=True)
+t("the question wrapped in a narrow pane, busy mark stale: would hand over", act == "would-peer" and "@otter" in why, (act, why))
+reset(); SCREENS["%15"] = SENT + "● Done.\n\n" + ASK + FOOT
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("feedback question, not cut off: nothing", act == "none" and not calls["handoff"], (act, why))
+reset(); SCREENS["%15"] = HIT; SCREENS["%14"] = SENT + "● Done.\n\n" + ASK + FOOT
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("a peer that shows the feedback question is never picked", act == "alert" and not calls["handoff"], (act, why))
+reset(); SCREENS["%14"] = IDLE; SCREENS["%15"] = CUT + ASK + f"{R}\n> half a prompt\n{R}\n" + FOOT
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("the question's words above an input box with a draft: skip, no handoff", act == "skip" and why == "unsent draft" and not calls["handoff"], (act, why))
+reset(); SCREENS["%15"] = SENT + CUT + ASK + "● It works again\n" + FOOT
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("output below the question: not the question, no handoff", act != "peer" and not calls["handoff"], (act, why))
+reset(); SCREENS["%15"] = IDLE
 act, why = ah.evaluate(pane(16, "", 1006), [], time.time(), THR)
 t("plain terminal: nothing", act == "none", (act, why))
 status(11, "S96% W40%"); status(12, "S3% W22%")
@@ -268,7 +295,9 @@ echo "4. This machine (read-only dry run)"
 if tmux -L "${AGENTS_SOCK:-agents}" has-session 2>/dev/null; then
   out=$(python3 -I "$HERE/bin/afc-handoff" tick --dry-run 2>&1); rc=$?
   check "dry run over the live fleet exits 0" '[[ $rc -eq 0 ]]' "rc=$rc $out"
-  check "dry run moves nothing" '[[ "$out" != *" switch "* && "$out" != *" peer "* ]]' "$out"
+  # the action is the third word: "cooldown  peer 25s ago" (a move the fleet made before) is no move
+  moved=$(awk '$3 == "switch" || $3 == "peer"' <<< "$out")
+  check "dry run moves nothing" '[[ -z "$moved" ]]' "$out"
 else
   echo "  skip  no fleet running"
 fi

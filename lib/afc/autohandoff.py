@@ -13,6 +13,8 @@ Action, the first that fits:
   3. alert   neither: the user is told (tmux message and desktop notification).
 Close to a limit but not cut off, it never wakes a peer: the turn may be finished, and a peer would
 redo it. Codex, Gemini and Antigravity chats do not move between accounts, so those act on a cut-off only.
+Antigravity can put its feedback question where its input box was. A pane that is cut off is only read,
+so the question does not hold its work back; nothing is typed into a pane that shows it.
 
 Safe and bounded: a restart happens only when nothing would be lost (turn ended, no background shell
 or workflow, no question or dialog open, no unsent draft, not in copy mode, not asleep, not a council
@@ -54,6 +56,10 @@ _FMT = "\t".join(("#{pane_id}", "#{@agent}", "#{window_id}", "#{@project}", "#{p
                   "#{alternate_on}", "#{@state}", "#{@council_chat}", "#{@council_member}"))
 _USE_TOK_RE = re.compile(r"^[SW](\d{1,3})%!?$")
 PANE_RE = re.compile(r"^%\d{1,6}$")
+# Antigravity's feedback question, the last rows above its footer (a narrow pane wraps it)
+FEEDBACK_RE = re.compile(r"How's\s+the\s+CLI\s+experience\s+so\s+far\?[^\[]{0,60}"
+                         r"\[1\]\s*Good\s+\[2\]\s*Fine\s+\[3\]\s*Bad\s+\[0\]\s*Skip\s*$")
+FEEDBACK_ROWS = 4
 _memo = {}              # who / api_top answers within one run
 
 
@@ -226,6 +232,20 @@ def bg_shell(pane_pid):
     return False
 
 
+def feedback_question(rows):
+    """True when Antigravity's feedback question stands where its input box was.
+
+    rows has no blank rows. Only the last rows above the footer count: the same words in an agent's
+    answer stand above an input box. With the question open there is no box, so the last prompt on
+    the screen is one that was sent, not a draft.
+    """
+    body = list(rows[-(FEEDBACK_ROWS + 2):])
+    for _ in range(2):
+        if body and collab.FOOTER_RE.match(body[-1]):
+            body.pop()
+    return bool(FEEDBACK_RE.search(" ".join(r.strip() for r in body[-FEEDBACK_ROWS:])))
+
+
 def idle_reason(p, raw, cut_off=False):
     """'' when a restart or a typed prompt loses nothing in this pane, else why not.
 
@@ -251,6 +271,9 @@ def idle_reason(p, raw, cut_off=False):
     has_prompt, has_modal, _, _ = collab._inspect_prompt_box(plain)
     if has_modal:
         return "dialog open"
+    if feedback_question(rows):
+        # A pane that is cut off is only read: its work goes to a peer. Nothing can be typed into this one.
+        return "" if cut_off else "feedback question open"
     if collab._inspect_prompt_box(nodim)[2]:
         return "unsent draft"
     if not has_prompt:
