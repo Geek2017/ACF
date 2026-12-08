@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# test-ticket.sh: sandboxed tests for lib/afc/tickets.py and bin/afc-ticket (Slice 1a).
+#
+# Covers:
+#   1. Durable ext4 DB path resolution (AFC_TICKETS_DB, XDG_STATE_HOME, real_home across Agy HOME)
+#   2. PRAGMA user_version=1 + WAL mode + worktree -> main project_root mapping
+#   3. Project ON/OFF toggle (mutating actions fail-closed when OFF; read-only & re-enable work)
+#   4. Dynamic Lead assignment to any agent at any time + Lead-to-Lead handoff packet & authority transfer
+#   5. Add validation (normal/risky require --accept, depends_on validated on add & enforced on claim)
+#   6. Atomic claim (2-process race -> exactly 1 winner) + max 1 active UI ticket per project
+#   7. Release + dead-pane reclaim (refuses alive pane, reclaims dead pane)
+#   8. Fail-closed gate (unset gate refuses; gate_runs<=3 -> blocked on 3rd fail; resets on qa-fail/reject)
+#   9. Auto lane invariants (clean tree + commit + test file in diff) & single routing table (S6)
+#  10. UI lane tree fingerprint pinning (git diff + untracked hashes; drift blocks qa-pass & approve)
+#  11. QA fail requires --repro, 2-bounce cap (3rd -> blocked), user-only unblock
+#  12. Option A approval authority (lead/user allowed, swe/qa refused, demoted prev Lead refused)
+#  13. Reject (wait_user -> ready with note, owner cleared, gate_runs reset, bounces unchanged)
+#  14. Bounded Lead inline-fix (<=1 file, <=10 lines, non-risky path, trivial only, gate exit 0)
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+TICKET="$HERE/bin/afc-ticket"
+LIB="$HERE/lib/afc"
+T=$(mktemp -d "${TMPDIR:-/tmp}/afc-ticket-test.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+
+pass=0; fail=0
+ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
+bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
+
+export AFC_TICKETS_DB="$T/tickets.db"
+unset XDG_STATE_HOME AFC_LIVE_PANES
+
+REPO="$T/repo"
+WT="$T/repo-wt"
+mkdir -p "$REPO"
+git -C "$REPO" init -q
+git -C "$REPO" config user.name "Test"
+git -C "$REPO" config user.email "test@example.invalid"
+echo "hello" > "$REPO/app.py"
+git -C "$REPO" add app.py
+git -C "$REPO" commit -q -m "init"
+git -C "$REPO" worktree add -q -b feat-wt "$WT"
+
+tk() { python3 -I "$TICKET" --cwd "$REPO" "$@"; }
+
+echo "1. DB path, schema, and worktree mapping"
+# Verify real_home ignores fake Agy HOME when AFC_TICKETS_DB and XDG_STATE_HOME are unset
+out=$(env -u AFC_TICKETS_DB -u XDG_STATE_HOME HOME="$T/fake-agy-home" python3 -I -c "
+import sys; sys.path.insert(0, '$LIB'); import tickets
+p = tickets.db_path()
+print(p)
+")
+[[ "$out" != "$T/fake-agy-home"* && "$out" == *"/.local/state/agents/tickets.db" ]] \
+  && ok "db_path resolves real login home even when HOME is an Antigravity multi-home" || bad "real_home db_path" "$out"
+
+out=$(env -u AFC_TICKETS_DB XDG_STATE_HOME="$T/xdg" python3 -I -c "
+import sys; sys.path.insert(0, '$LIB'); import tickets
+print(tickets.db_path())
+")
+[[ "$out" == "$T/xdg/agents/tickets.db" ]] \
+  && ok "db_path honors XDG_STATE_HOME override" || bad "xdg db_path" "$out"
+
+out=$(python3 -I -c "
+import sys, sqlite3; sys.path.insert(0, '$LIB'); import tickets
+r1 = tickets.project_root('$REPO')
+r2 = tickets.project_root('$WT')
+assert r1 == r2, f'{r1} != {r2}'
+c = tickets._connect()
+ver = c.execute('PRAGMA user_version').fetchone()[0]
+jm = c.execute('PRAGMA journal_mode').fetchone()[0]
+print(f'ok ver={ver} jm={jm}')
+")
+[[ "$out" == *"ok ver=1 jm=wal"* ]] \
+  && ok "schema user_version=1, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+
+echo "2. Project ON/OFF toggle"
+tk off >/dev/null
+out=$(tk add "Blocked while off" --size trivial 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"workflow is OFF"* ]] \
+  && ok "afc-ticket off blocks mutating workflow actions fail-closed" || bad "off blocks add" "rc=$rc $out"
+
+out=$(tk status --json)
+[[ "$out" == *'"enabled": false'* ]] \
+  && ok "status works read-only while workflow is OFF" || bad "status while off" "$out"
+
+tk on >/dev/null
+out=$(tk status --json)
+[[ "$out" == *'"enabled": true'* ]] \
+  && ok "afc-ticket on re-enables workflow" || bad "re-enable" "$out"
+
+echo "3. Dynamic Lead assignment, Lead handoff, and authority enforcement"
+out=$(tk lead assign @toad --pane %10 --note "Initial lead")
+[[ "$out" == *"Lead assigned: (none) -> @toad"* ]] \
+  && ok "assign Lead to any agent (@toad) works" || bad "lead assign" "$out"
+
+# Add a ticket and have @toad claim it, then hand off Lead from @toad -> @zebu
+t1=$(tk add "First task" --size normal --lane auto --accept "Unit tests pass" --actor @toad --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+tk claim "$t1" --owner @toad --pane %10 --role lead >/dev/null
+
+# Non-lead cannot initiate lead handoff
+out=$(tk lead handoff @emu --actor @fox 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"only current Lead"* ]] \
+  && ok "non-lead agent cannot initiate lead handoff" || bad "non-lead handoff" "rc=$rc $out"
+
+# Previous Lead hands off to new Lead @zebu (transfers Lead-owned active ticket + open snapshot)
+out=$(tk lead handoff @zebu --pane %22 --note "Switching to @zebu, finish #1" --actor @toad --json)
+ok_ho=$(python3 -c "
+import sys, json
+d = json.loads(sys.argv[1])
+assert d['previous_lead'] == '@toad'
+assert d['new_lead'] == '@zebu'
+assert d['new_pane'] == '%22'
+assert d['note'] == 'Switching to @zebu, finish #1'
+assert $t1 in d['transferred_tickets']
+assert len(d['open_tickets']) == 1
+print('OK')
+" "$out" 2>&1)
+[[ "$ok_ho" == "OK" ]] \
+  && ok "Lead handoff transfers Lead authority, Lead-owned ticket, handoff note, and open-ticket packet" || bad "lead handoff" "$ok_ho $out"
+
+# Demoted previous Lead (@toad) is now refused lead-role actions
+out=$(tk add "Unauthorized by old lead" --size trivial --actor @toad --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not the current Lead"* ]] \
+  && ok "demoted previous Lead (@toad) is blocked from lead-role actions after handoff" || bad "demoted lead" "rc=$rc $out"
+
+# Newly assigned Lead (@zebu) succeeds immediately; release t1 for later tests
+tk release "$t1" --actor @zebu --role lead >/dev/null
+t_check=$(tk show "$t1" --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$t_check" == "ready" ]] \
+  && ok "new Lead (@zebu) exercises transferred authority cleanly" || bad "new lead release" "$t_check"
+
+echo "4. Add validation & depends_on enforcement"
+out=$(tk add "Missing accept" --size normal --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"--accept criteria is required"* ]] \
+  && ok "normal ticket without --accept is refused" || bad "normal accept" "rc=$rc $out"
+
+out=$(tk add "Bad dep" --size trivial --depends-on 9999 --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not found"* ]] \
+  && ok "non-existent depends_on ID is refused on add" || bad "bad dep" "rc=$rc $out"
+
+t_dep=$(tk add "Depends on t1" --size trivial --lane auto --depends-on "$t1" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+out=$(tk claim "$t_dep" --owner @swe1 --pane %30 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"unfinished dependency #$t1"* ]] \
+  && ok "claim refuses ticket whose depends_on ticket is not done" || bad "dep claim" "rc=$rc $out"
+
+echo "5. Atomic 2-process claim race & dead-pane reclaim"
+t_race=$(tk add "Race ticket" --size trivial --lane auto --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+race_res=$(python3 -I -c "
+import multiprocessing, sys
+sys.path.insert(0, '$LIB')
+import tickets
+
+def worker(q, name, pane):
+    try:
+        tickets.claim_ticket('$REPO', $t_race, owner=name, pane=pane, role='swe', db='$AFC_TICKETS_DB')
+        q.put((name, 'won'))
+    except tickets.TicketError as e:
+        q.put((name, 'lost'))
+
+q = multiprocessing.Queue()
+p1 = multiprocessing.Process(target=worker, args=(q, '@swe1', '%31'))
+p2 = multiprocessing.Process(target=worker, args=(q, '@swe2', '%32'))
+p1.start(); p2.start()
+p1.join(); p2.join()
+res = [q.get(), q.get()]
+wins = [r for r in res if r[1] == 'won']
+losses = [r for r in res if r[1] == 'lost']
+print(f'wins={len(wins)} losses={len(losses)}')
+")
+[[ "$race_res" == "wins=1 losses=1" ]] \
+  && ok "2-process concurrent claim yields exactly 1 winner and 1 loser" || bad "race claim" "$race_res"
+
+# Alive pane blocks reclaim; dead pane allows reclaim
+out=$(AFC_LIVE_PANES="%31,%32" tk reclaim "$t_race" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"still alive"* ]] \
+  && ok "reclaim refuses while owner pane is alive" || bad "reclaim alive" "rc=$rc $out"
+
+out=$(AFC_LIVE_PANES="%99" tk reclaim "$t_race" --actor @zebu --role lead --json)
+st=$(python3 -c "import sys,json; d=json.loads(sys.argv[1]); print(d['status'], d['owner'])" "$out")
+[[ "$st" == "ready " ]] \
+  && ok "reclaim resets doing ticket to ready when owner pane is dead" || bad "reclaim dead" "$st"
+
+echo "6. Fail-closed gate, gate_runs<=3 cap, auto lane invariants & routing"
+tk claim "$t1" --owner @swe1 --pane %31 --role swe >/dev/null
+out=$(tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"fail-closed: no gate command"* ]] \
+  && ok "ready-qa fails closed when no gate command is configured" || bad "fail-closed gate" "rc=$rc $out"
+
+tk set-gate "true" >/dev/null
+
+# Auto lane: dirty tree refused
+echo "change" >> "$WT/app.py"
+out=$(tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"clean working tree"* ]] \
+  && ok "auto lane refuses ready-qa on dirty working tree" || bad "dirty auto" "rc=$rc $out"
+
+# Auto lane: commit without test file refused for normal ticket
+git -C "$WT" add app.py
+git -C "$WT" commit -q -m "feat without test"
+out=$(tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"requires a test file"* ]] \
+  && ok "auto lane normal ticket refuses commit with no test file in diff" || bad "no test file" "rc=$rc $out"
+
+# Add test file in commit, test failing gate 3 times -> blocked
+echo "assert True" > "$WT/test_app.py"
+git -C "$WT" add test_app.py
+git -C "$WT" commit -q --amend -m "feat with test"
+
+tk set-gate "false" >/dev/null
+tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" >/dev/null 2>&1 || true
+tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" >/dev/null 2>&1 || true
+out=$(tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" 2>&1); rc=$?
+st=$(tk show "$t1" --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['status'], d['gate_runs'])")
+(( rc == 1 )) && [[ "$st" == "blocked 3" ]] \
+  && ok "3 consecutive gate failures move ticket to blocked" || bad "gate 3 fails" "rc=$rc st=$st $out"
+
+# Only user can unblock (lead/swe/qa refused)
+out=$(tk unblock "$t1" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not allowed"* ]] \
+  && ok "unblock refuses non-user role" || bad "unblock lead" "rc=$rc $out"
+
+tk unblock "$t1" --actor user --role user --note "fixed env" >/dev/null
+tk set-gate "true" >/dev/null
+tk claim "$t1" --owner @swe1 --pane %31 --role swe >/dev/null
+st=$(tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st" == "qa" ]] \
+  && ok "auto lane normal ticket with passing gate + test file advances doing -> qa" || bad "ready-qa pass" "$st"
+
+# QA fail requires --repro, 2-bounce cap (3rd -> blocked), resets gate_runs
+out=$(tk qa-fail "$t1" --actor @qa1 --role qa 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"requires --repro"* ]] \
+  && ok "qa-fail refuses without --repro" || bad "qa-fail no repro" "rc=$rc $out"
+
+tk qa-fail "$t1" --repro "step 1: fails" --actor @qa1 --role qa >/dev/null
+b1=$(tk show "$t1" --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['status'], d['bounces'], d['gate_runs'])")
+[[ "$b1" == "ready 1 0" ]] \
+  && ok "qa-fail #1 bounces to ready, increments bounces=1, resets gate_runs=0" || bad "bounce 1" "$b1"
+
+# Bounce 2 -> ready; Bounce 3 -> blocked
+for n in 2 3; do
+  tk claim "$t1" --owner @swe1 --pane %31 --role swe >/dev/null
+  tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" >/dev/null
+  tk qa-fail "$t1" --repro "repro #$n" --actor @qa1 --role qa >/dev/null
+done
+b3=$(tk show "$t1" --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['status'], d['bounces'])")
+[[ "$b3" == "blocked 3" ]] \
+  && ok "3rd QA bounce hits cap (>2) and moves ticket to blocked" || bad "bounce 3" "$b3"
+
+# Unblock, pass QA -> passed (normal+auto), approve by Lead -> done; then dependent ticket unblocks!
+tk unblock "$t1" --actor user --role user >/dev/null
+tk claim "$t1" --owner @swe1 --pane %31 --role swe >/dev/null
+tk ready-qa "$t1" --actor @swe1 --role swe --workdir "$WT" >/dev/null
+st_qp=$(tk qa-pass "$t1" --actor @qa1 --role qa --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_qp" == "passed" ]] \
+  && ok "qa-pass on normal+auto transitions qa -> passed" || bad "qa-pass normal" "$st_qp"
+
+# SWE/QA cannot approve
+out=$(tk approve "$t1" --actor @swe1 --role swe 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not allowed"* ]] \
+  && ok "approve refuses swe role" || bad "approve swe" "rc=$rc $out"
+out=$(tk approve "$t1" --actor @qa1 --role qa 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not allowed"* ]] \
+  && ok "approve refuses qa role" || bad "approve qa" "rc=$rc $out"
+
+# Lead approves (Option A) -> done
+st_done=$(tk approve "$t1" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_done" == "done" ]] \
+  && ok "Option A: assigned Lead approves passed -> done" || bad "lead approve" "$st_done"
+
+# Dependent trivial+auto ticket can now be claimed and skips QA directly to done!
+tk claim "$t_dep" --owner @swe1 --pane %31 --role swe >/dev/null
+st_triv=$(tk ready-qa "$t_dep" --actor @swe1 --role swe --workdir "$WT" --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_triv" == "done" ]] \
+  && ok "trivial+auto ticket skips QA and advances directly to done after gate pass" || bad "trivial auto" "$st_triv"
+
+echo "7. UI lane: single-owner main-tree lock, tree fingerprint drift detection, local-first wait_user & reject"
+t_ui1=$(tk add "UI polish" --size normal --lane ui --accept "Button aligned on localhost" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+t_ui2=$(tk add "Second UI" --size trivial --lane ui --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+
+tk claim "$t_ui1" --owner @swe1 --pane %31 --role swe >/dev/null
+out=$(tk claim "$t_ui2" --owner @swe2 --pane %32 --role swe 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"UI lane busy"* ]] \
+  && ok "max 1 active UI ticket per project enforced atomically" || bad "ui lock" "rc=$rc $out"
+
+# Make uncommitted change + untracked file in main repo; ready-qa pins sha256 tree_fp
+echo "ui change" >> "$REPO/app.py"
+echo "new widget" > "$REPO/widget.css"
+st_ui=$(tk ready-qa "$t_ui1" --actor @swe1 --role swe --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['status'], len(d['tree_fp']))")
+[[ "$st_ui" == "qa 64" ]] \
+  && ok "UI lane ready-qa allows uncommitted changes and pins 64-char sha256 tree_fp" || bad "ui ready-qa" "$st_ui"
+
+# Mutate untracked file -> drift must block qa-pass!
+echo "drift!" >> "$REPO/widget.css"
+out=$(tk qa-pass "$t_ui1" --actor @qa1 --role qa 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"fingerprint drifted"* ]] \
+  && ok "UI tree drift blocks qa-pass until re-gated" || bad "ui drift qa" "rc=$rc $out"
+
+# Restore exact file -> qa-pass succeeds -> wait_user (local-first)
+printf 'new widget\n' > "$REPO/widget.css"
+st_wu=$(tk qa-pass "$t_ui1" --actor @qa1 --role qa --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_wu" == "wait_user" ]] \
+  && ok "UI lane qa-pass routes to wait_user" || bad "ui wait_user" "$st_wu"
+
+# Drift before approve must also be blocked!
+echo "sneaky" >> "$REPO/app.py"
+out=$(tk approve "$t_ui1" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"fingerprint drifted"* ]] \
+  && ok "UI tree drift blocks approve" || bad "ui drift approve" "rc=$rc $out"
+
+# Reject wait_user -> ready, clears owner, resets gate_runs=0, keeps bounces unchanged
+rej=$(tk reject "$t_ui1" --note "Make button larger" --actor @zebu --role lead --json)
+rj_ok=$(python3 -c "
+import sys, json
+d = json.loads(sys.argv[1])
+assert d['status'] == 'ready' and d['owner'] == '' and d['gate_runs'] == 0 and d['bounces'] == 0 and d['repro'] == 'Make button larger'
+print('OK')
+" "$rej" 2>&1)
+[[ "$rj_ok" == "OK" ]] \
+  && ok "reject moves wait_user -> ready, clears owner, resets gate_runs, keeps bounces unchanged" || bad "reject" "$rj_ok $rej"
+
+# trivial + ui STILL routes through wait_user (S6: local-first)
+tk claim "$t_ui2" --owner @swe2 --pane %32 --role swe >/dev/null
+st_tu=$(tk ready-qa "$t_ui2" --actor @swe2 --role swe --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_tu" == "wait_user" ]] \
+  && ok "trivial+ui skips QA but still routes through wait_user (local-first)" || bad "trivial ui" "$st_tu"
+tk approve "$t_ui2" --actor user --role user >/dev/null
+
+# risky + auto routes through qa -> wait_user
+t_risk=$(tk add "Auth token tweak" --size risky --lane auto --accept "Security tests pass" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+tk claim "$t_risk" --owner @swe1 --pane %31 --role swe >/dev/null
+tk ready-qa "$t_risk" --actor @swe1 --role swe --workdir "$WT" >/dev/null
+st_rw=$(tk qa-pass "$t_risk" --actor @qa1 --role qa --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_rw" == "wait_user" ]] \
+  && ok "risky+auto routes qa -> wait_user before done" || bad "risky wait_user" "$st_rw"
+
+echo "8. Bounded Lead inline-fix (E2a)"
+git -C "$REPO" checkout -q -- app.py
+rm -f "$REPO/widget.css"
+
+t_in_norm=$(tk add "Normal not inline" --size normal --lane auto --accept "ok" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+t_in_triv=$(tk add "Tiny typo" --size trivial --lane auto --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+
+# Non-trivial refused
+echo "x" >> "$REPO/app.py"
+out=$(tk inline-fix "$t_in_norm" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"only 'trivial' tickets allowed"* ]] \
+  && ok "inline-fix refuses non-trivial ticket" || bad "inline normal" "rc=$rc $out"
+
+# >1 file refused
+echo "y" > "$REPO/other.py"
+out=$(tk inline-fix "$t_in_triv" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"2 files changed"* ]] \
+  && ok "inline-fix refuses >1 changed file" || bad "inline 2 files" "rc=$rc $out"
+rm -f "$REPO/other.py"
+
+# >10 lines refused
+python3 -c "open('$REPO/app.py', 'a').write('x\n'*12)"
+out=$(tk inline-fix "$t_in_triv" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"lines changed"* ]] \
+  && ok "inline-fix refuses >10 changed lines" || bad "inline >10 lines" "rc=$rc $out"
+git -C "$REPO" checkout -q -- app.py
+
+# Risky path refused
+mkdir -p "$REPO/auth"
+echo "pass" > "$REPO/auth/login.py"
+out=$(tk inline-fix "$t_in_triv" --actor @zebu --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"risky path"* ]] \
+  && ok "inline-fix refuses risky path (auth/login.py)" || bad "inline risky path" "rc=$rc $out"
+rm -rf "$REPO/auth"
+
+# Valid <=1 file, <=10 lines, non-risky path, gate pass -> done
+echo "fixed typo" >> "$REPO/app.py"
+st_in=$(tk inline-fix "$t_in_triv" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+[[ "$st_in" == "done" ]] \
+  && ok "inline-fix passes valid 1-file <=10-line non-risky trivial change with gate exit 0" || bad "inline valid" "$st_in"
+
+# Verify audit log recorded events
+ev_cnt=$(tk events --limit 100 --json | python3 -c "import sys,json; print(len(json.load(sys.stdin)))")
+(( ev_cnt >= 15 )) \
+  && ok "ticket_events audit log recorded $ev_cnt events" || bad "audit log" "ev_cnt=$ev_cnt"
+
+echo
+echo "$pass passed, $fail failed"
+(( fail == 0 ))

@@ -137,6 +137,8 @@ else
         add_suite test-memlog.sh ;;
       bin/afc-handoff|lib/afc/autohandoff.py|_tools/test-autohandoff.sh)
         add_suite test-autohandoff.sh ;;
+      bin/afc-ticket|lib/afc/tickets.py|_tools/test-ticket.sh)
+        add_suite test-ticket.sh ;;
       bin/autonice|_tools/test-idle.sh|_tools/test-single.sh|_tools/test-turn.sh)
         add_suite test-idle.sh
         add_suite test-single.sh

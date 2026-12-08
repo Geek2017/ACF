@@ -1,0 +1,336 @@
+#!/usr/bin/env -S python3 -I
+"""afc-ticket: durable SQLite ticket state machine for Agentic CLI Fleet (Slice 1a).
+
+Usage:
+  afc-ticket on | off                                              enable/disable workflow for project
+  afc-ticket set-gate "<cmd>"                                      configure fail-closed gate command
+  afc-ticket lead                                                  show assigned Lead & handoff context
+  afc-ticket lead assign <agent> [--pane %ID] [--note "..."]       assign Lead to any agent (transfers Lead work)
+  afc-ticket lead handoff <to-agent> [--pane %ID] [--note "..."]   hand off Lead role + active state to new Lead
+  afc-ticket add "<title>" [--size trivial|normal|risky] [--lane ui|auto]
+                 [--accept "..."] [--depends-on ID[,ID]] [--actor A] [--role lead|user]
+  afc-ticket list [--status S] [--json]
+  afc-ticket show <id> [--json]
+  afc-ticket status [--json]
+  afc-ticket events [<id>] [--limit N] [--json]
+  afc-ticket claim <id> --owner <agent> [--pane %ID] [--role swe|lead]
+  afc-ticket release <id> [--actor A] [--role swe|lead|user] [--reason "..."]
+  afc-ticket reclaim <id> [--actor A] [--role lead|user]
+  afc-ticket ready-qa <id> [--actor A] [--role swe|lead] [--workdir DIR]
+  afc-ticket inline-fix <id> --actor <lead> [--workdir DIR]
+  afc-ticket qa-pass <id> [--actor A] [--workdir DIR] [--note "..."]
+  afc-ticket qa-fail <id> --repro "<steps>" [--actor A]
+  afc-ticket approve <id> [--actor A] [--role lead|user] [--workdir DIR] [--note "..."]
+  afc-ticket reject <id> --note "<why>" [--actor A] [--role lead|user]
+  afc-ticket unblock <id> [--actor user] [--note "..."]
+  afc-ticket cancel <id> [--actor A] [--role lead|user] [--reason "..."]
+
+Global flags (accepted before or after subcommand):
+  --cwd DIR        project directory (defaults to current working directory)
+  --db PATH        override tickets.db path (also respects AFC_TICKETS_DB)
+  --json           machine-readable JSON output
+"""
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HERE, "..", "lib", "afc"), os.path.join(os.path.expanduser("~"), ".local", "lib", "afc")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+import tickets  # noqa: E402
+
+
+def _parse_deps(raw_list):
+    out = []
+    for item in (raw_list or []):
+        for part in str(item).split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
+def _fmt_ticket(t):
+    deps = ",".join(f"#{d}" for d in (t.get("depends_on") or [])) or "-"
+    own = t.get("owner") or "-"
+    return (
+        f"#{t['id']:<4} [{t['status']:<9}] {t['lane']:<4} {t['size']:<7} "
+        f"owner={own:<10} b={t['bounces']}/2 g={t['gate_runs']}/3 deps={deps:<6} {t['title']}"
+    )
+
+
+def _out(data, as_json, formatter=None):
+    if as_json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    elif formatter:
+        formatter(data)
+    else:
+        print(data)
+
+
+def _print_status(s):
+    c = s["counts"]
+    state = "ON" if s["enabled"] else "OFF"
+    lead = s["lead_agent"] or "(unassigned)"
+    gate = s["gate_cmd"] or "(not set — fail-closed)"
+    print(f"Project:  {s['project']}")
+    print(f"Workflow: {state}  |  Lead: {lead}  |  Gate: {gate}")
+    print(
+        f"Counts:   ready={c['ready']}  doing={c['doing']}  qa={c['qa']}  "
+        f"passed={c['passed']}  wait_user={c['wait_user']}  blocked={c['blocked']}  "
+        f"done={c['done']}  cancelled={c['cancelled']}"
+    )
+
+
+def _print_handoff(res):
+    prev = res["previous_lead"] or "(none)"
+    print(f"Lead assigned: {prev} -> {res['new_lead']}" + (f" (pane {res['new_pane']})" if res["new_pane"] else ""))
+    if res["note"]:
+        print(f"Handoff note:  {res['note']}")
+    if res["transferred_tickets"]:
+        tids = ", ".join(f"#{i}" for i in res["transferred_tickets"])
+        print(f"Transferred:   {tids}")
+    print(f"Open tickets:  {len(res['open_tickets'])}")
+    for t in res["open_tickets"]:
+        print(f"  #{t['id']} [{t['status']}] {t['lane']}/{t['size']} owner={t['owner'] or '-'} {t['title']}")
+
+
+def _build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--cwd", default=argparse.SUPPRESS)
+    common.add_argument("--db", default=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+
+    p = argparse.ArgumentParser(prog="afc-ticket", add_help=True, parents=[common])
+    sub = p.add_subparsers(dest="cmd")
+
+    for name in ("on", "enable", "off", "disable"):
+        sp = sub.add_parser(name, parents=[common])
+        sp.add_argument("--actor", default="user")
+
+    sp_gate = sub.add_parser("set-gate", parents=[common])
+    sp_gate.add_argument("gate_cmd")
+    sp_gate.add_argument("--actor", default="user")
+
+    sp_lead = sub.add_parser("lead", parents=[common])
+    sp_lead.add_argument("lead_action", nargs="?", default="show", choices=("show", "assign", "handoff"))
+    sp_lead.add_argument("target", nargs="?", default="")
+    sp_lead.add_argument("--pane", default="")
+    sp_lead.add_argument("--note", default="")
+    sp_lead.add_argument("--actor", default="")
+    sp_lead.add_argument("--no-transfer", action="store_true")
+
+    sp_add = sub.add_parser("add", parents=[common])
+    sp_add.add_argument("title")
+    sp_add.add_argument("--size", default="normal")
+    sp_add.add_argument("--lane", default="auto")
+    sp_add.add_argument("--accept", default="")
+    sp_add.add_argument("--depends-on", action="append", default=[])
+    sp_add.add_argument("--actor", default="")
+    sp_add.add_argument("--role", default="lead")
+
+    sp_list = sub.add_parser("list", parents=[common])
+    sp_list.add_argument("--status", default=None)
+
+    sp_show = sub.add_parser("show", parents=[common])
+    sp_show.add_argument("id", type=int)
+
+    sub.add_parser("status", parents=[common])
+
+    sp_ev = sub.add_parser("events", parents=[common])
+    sp_ev.add_argument("id", nargs="?", type=int, default=None)
+    sp_ev.add_argument("--limit", type=int, default=50)
+
+    sp_claim = sub.add_parser("claim", parents=[common])
+    sp_claim.add_argument("id", type=int)
+    sp_claim.add_argument("--owner", required=True)
+    sp_claim.add_argument("--pane", default="")
+    sp_claim.add_argument("--role", default="swe")
+
+    sp_rel = sub.add_parser("release", parents=[common])
+    sp_rel.add_argument("id", type=int)
+    sp_rel.add_argument("--actor", default="")
+    sp_rel.add_argument("--role", default="swe")
+    sp_rel.add_argument("--reason", default="")
+
+    sp_rec = sub.add_parser("reclaim", parents=[common])
+    sp_rec.add_argument("id", type=int)
+    sp_rec.add_argument("--actor", default="")
+    sp_rec.add_argument("--role", default="lead")
+
+    sp_rqa = sub.add_parser("ready-qa", parents=[common])
+    sp_rqa.add_argument("id", type=int)
+    sp_rqa.add_argument("--actor", default="")
+    sp_rqa.add_argument("--role", default="swe")
+    sp_rqa.add_argument("--workdir", default=None)
+
+    sp_inf = sub.add_parser("inline-fix", parents=[common])
+    sp_inf.add_argument("id", type=int)
+    sp_inf.add_argument("--actor", default="")
+    sp_inf.add_argument("--role", default="lead")
+    sp_inf.add_argument("--workdir", default=None)
+
+    sp_qp = sub.add_parser("qa-pass", parents=[common])
+    sp_qp.add_argument("id", type=int)
+    sp_qp.add_argument("--actor", default="")
+    sp_qp.add_argument("--role", default="qa")
+    sp_qp.add_argument("--workdir", default=None)
+    sp_qp.add_argument("--note", default="")
+
+    sp_qf = sub.add_parser("qa-fail", parents=[common])
+    sp_qf.add_argument("id", type=int)
+    sp_qf.add_argument("--repro", default="")
+    sp_qf.add_argument("--actor", default="")
+    sp_qf.add_argument("--role", default="qa")
+
+    sp_app = sub.add_parser("approve", parents=[common])
+    sp_app.add_argument("id", type=int)
+    sp_app.add_argument("--actor", default="")
+    sp_app.add_argument("--role", default="lead")
+    sp_app.add_argument("--workdir", default=None)
+    sp_app.add_argument("--note", default="")
+
+    sp_rej = sub.add_parser("reject", parents=[common])
+    sp_rej.add_argument("id", type=int)
+    sp_rej.add_argument("--note", default="")
+    sp_rej.add_argument("--actor", default="")
+    sp_rej.add_argument("--role", default="lead")
+
+    sp_unb = sub.add_parser("unblock", parents=[common])
+    sp_unb.add_argument("id", type=int)
+    sp_unb.add_argument("--actor", default="user")
+    sp_unb.add_argument("--role", default="user")
+    sp_unb.add_argument("--note", default="")
+
+    sp_can = sub.add_parser("cancel", parents=[common])
+    sp_can.add_argument("id", type=int)
+    sp_can.add_argument("--actor", default="")
+    sp_can.add_argument("--role", default="lead")
+    sp_can.add_argument("--reason", default="")
+
+    return p
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+
+    parser = _build_parser()
+    try:
+        ns = parser.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+
+    if not ns.cmd:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+
+    cwd = getattr(ns, "cwd", None) or os.getcwd()
+    db = getattr(ns, "db", None)
+    as_json = bool(getattr(ns, "as_json", False))
+
+    try:
+        cmd = ns.cmd
+        if cmd in ("on", "enable"):
+            res = tickets.set_enabled(cwd, True, actor=ns.actor, db=db)
+            _out(res, as_json, lambda d: print(f"ticket workflow ON ({d['project']})"))
+        elif cmd in ("off", "disable"):
+            res = tickets.set_enabled(cwd, False, actor=ns.actor, db=db)
+            _out(res, as_json, lambda d: print(f"ticket workflow OFF ({d['project']})"))
+        elif cmd == "set-gate":
+            res = tickets.set_gate(cwd, ns.gate_cmd, actor=ns.actor, db=db)
+            _out(res, as_json, lambda d: print(f"gate_cmd = {d['gate_cmd'] or '(cleared)'}"))
+        elif cmd == "lead":
+            if ns.lead_action == "show":
+                cfg = tickets.get_project_config(cwd, db=db)
+                _out(cfg, as_json, lambda d: print(
+                    f"Lead: {d['lead_agent'] or '(unassigned)'}"
+                    + (f" (pane {d['lead_pane']})" if d["lead_pane"] else "")
+                    + f"  |  workflow={'ON' if d['enabled'] else 'OFF'}"
+                    + (f"\nHandoff note: {d['lead_handoff_note']}" if d["lead_handoff_note"] else "")
+                ))
+            elif ns.lead_action == "assign":
+                res = tickets.assign_lead(
+                    cwd, ns.target, pane=ns.pane, note=ns.note, actor=ns.actor,
+                    transfer_tickets=not ns.no_transfer, db=db,
+                )
+                _out(res, as_json, _print_handoff)
+            elif ns.lead_action == "handoff":
+                res = tickets.handoff_lead(
+                    cwd, ns.target, pane=ns.pane, note=ns.note, actor=ns.actor, db=db,
+                )
+                _out(res, as_json, _print_handoff)
+        elif cmd == "add":
+            res = tickets.add_ticket(
+                cwd, ns.title, size=ns.size, lane=ns.lane, accept=ns.accept,
+                depends_on=_parse_deps(ns.depends_on), actor=ns.actor, role=ns.role, db=db,
+            )
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "list":
+            rows = tickets.list_tickets(cwd, status=ns.status, db=db)
+            _out(rows, as_json, lambda rs: print("\n".join(_fmt_ticket(t) for t in rs) if rs else "(no tickets)"))
+        elif cmd == "show":
+            res = tickets.get_ticket(cwd, ns.id, db=db)
+            _out(res, as_json, lambda d: print(json.dumps(d, indent=2, ensure_ascii=False)))
+        elif cmd == "status":
+            res = tickets.status_summary(cwd, db=db)
+            _out(res, as_json, _print_status)
+        elif cmd == "events":
+            rows = tickets.list_events(cwd, ticket_id=ns.id, limit=ns.limit, db=db)
+            _out(
+                rows, as_json,
+                lambda rs: print(
+                    "\n".join(
+                        f"#{e['id']} t={e['ticket_id'] or '-'} {e['event']} "
+                        f"{e['from_status']}->{e['to_status']} by={e['actor'] or '-'}({e['role'] or '-'}) {e['detail']}"
+                        for e in rs
+                    ) if rs else "(no events)"
+                ),
+            )
+        elif cmd == "claim":
+            res = tickets.claim_ticket(cwd, ns.id, owner=ns.owner, pane=ns.pane, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "release":
+            res = tickets.release_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, reason=ns.reason, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "reclaim":
+            res = tickets.reclaim_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "ready-qa":
+            res = tickets.ready_qa(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "inline-fix":
+            res = tickets.inline_fix(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "qa-pass":
+            res = tickets.qa_pass(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, note=ns.note, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "qa-fail":
+            res = tickets.qa_fail(cwd, ns.id, repro=ns.repro, actor=ns.actor, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "approve":
+            res = tickets.approve_ticket(cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir, note=ns.note, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "reject":
+            res = tickets.reject_ticket(cwd, ns.id, note=ns.note, actor=ns.actor, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "unblock":
+            res = tickets.unblock_ticket(cwd, ns.id, note=ns.note, actor=ns.actor, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "cancel":
+            res = tickets.cancel_ticket(cwd, ns.id, reason=ns.reason, actor=ns.actor, role=ns.role, db=db)
+            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        else:
+            print(f"afc-ticket: unknown command '{cmd}'", file=sys.stderr)
+            return 2
+    except tickets.TicketError as e:
+        print(f"afc-ticket: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
