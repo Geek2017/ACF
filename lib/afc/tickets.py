@@ -1454,6 +1454,13 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
     tree_fp = ""
     if lane == "ui":
         tree_fp = compute_tree_fingerprint(wdir)
+        if size in ("normal", "risky"):   # unit tests before the QA handoff, as on the auto lane
+            changed = sorted(_working_tree_diff_stats(wdir)[0])
+            if not _has_test_file(changed):
+                raise TicketError(
+                    f"ui lane {size} ticket requires a new or changed unit test file before QA "
+                    f"(changed: {', '.join(changed[:8]) or 'none'})"
+                )
     else:
         dirty = _git_status_entries(wdir)
         if dirty:

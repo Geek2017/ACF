@@ -171,7 +171,7 @@ ROLE_PROMPTS = {
     ),
     "swe": (
         "Role [SWE — Execution Only]: Do NOT re-plan Lead's ticket. Run `afc-ticket claim`, build strictly "
-        "to --accept + tests, run `ready-qa`. Escalate to Lead only on spec conflict or Security Fence."
+        "to --accept, add/update unit tests and run them green, then `ready-qa` (gate; refused without a test file). Escalate to Lead only on spec conflict or Security Fence."
     ),
     "qa": (
         "Role [QA + White-Hat SecOps]: Independently verify --accept, regressions, and failure paths. On risky "

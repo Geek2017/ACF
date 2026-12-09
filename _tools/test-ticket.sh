@@ -300,6 +300,12 @@ out=$(tk claim "$t_ui2" --owner @swe2 --pane %32 --role swe 2>&1); rc=$?
 # Make uncommitted change + untracked file in main repo; ready-qa pins sha256 tree_fp
 echo "ui change" >> "$REPO/app.py"
 echo "new widget" > "$REPO/widget.css"
+# Unit tests before the QA handoff: a normal UI ticket with no test file is refused and stays 'doing'
+out=$(tk ready-qa "$t_ui1" --actor @swe1 --role swe 2>&1); rc=$?
+st_nt=$(tk show "$t_ui1" --json 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])" 2>/dev/null)
+(( rc == 1 )) && [[ "$out" == *"requires a new or changed unit test file before QA"* && "$st_nt" == "doing" ]] \
+  && ok "UI lane normal ticket without a unit test file is refused before QA" || bad "ui no-test refuse" "rc=$rc st=$st_nt $out"
+mkdir -p "$REPO/tests" && echo "def test_widget(): assert True" > "$REPO/tests/test_widget.py"
 st_ui=$(tk ready-qa "$t_ui1" --actor @swe1 --role swe --json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['status'], len(d['tree_fp']))")
 [[ "$st_ui" == "qa 64" ]] \
   && ok "UI lane ready-qa allows uncommitted changes and pins 64-char sha256 tree_fp" || bad "ui ready-qa" "$st_ui"
@@ -381,7 +387,7 @@ print('OK')
 
 echo "8. Bounded Lead inline-fix (E2a)"
 git -C "$REPO" checkout -q -- app.py
-rm -f "$REPO/widget.css"
+rm -f "$REPO/widget.css"; rm -rf "$REPO/tests"
 
 t_in_norm=$(tk add "Normal not inline" --size normal --lane auto --accept "ok" --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 t_in_triv=$(tk add "Tiny typo" --size trivial --lane auto --actor @zebu --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
@@ -986,6 +992,9 @@ try:
     u2 = tickets.add_ticket(sf, "UI risky auth", size="risky", lane="ui", accept="auth passes", actor="@frog", role="lead", db=aa_db)
     u3 = tickets.add_ticket(sf, "UI trivial fix", size="trivial", lane="ui", accept="", actor="@frog", role="lead", db=aa_db)
     tickets.claim_ticket(sf, u1["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
+    sf_unit = os.path.join(sf, "tests", "test_ui_refactor.py")   # unit test required before the QA handoff
+    os.makedirs(os.path.dirname(sf_unit), exist_ok=True)
+    open(sf_unit, "w", encoding="utf-8").write("def test_ui(): assert True\n")
     r_u1 = tickets.ready_qa(sf, u1["id"], actor="@mole", role="swe", db=aa_db)
     assert r_u1["status"] == "qa", f"normal ui must still go through QA: {r_u1['status']}"
     # Simulate QA running next build mutating next-env.d.ts before qa-pass -> must NOT drift!
@@ -1017,6 +1026,7 @@ try:
     tickets.claim_ticket(sf, u4["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
     r_u4 = tickets.ready_qa(sf, u4["id"], actor="@mole", role="swe", db=aa_db)
     assert r_u4["status"] == "wait_user", f"auto-approve off must restore wait_user: {r_u4['status']}"
+    os.remove(sf_unit); os.rmdir(os.path.dirname(sf_unit))
 
     # 6b. Global ticket-auto-approve default + per-project inherit / override
     gset = os.path.join(tdir, "global-aa-settings")
