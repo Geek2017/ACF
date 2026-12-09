@@ -172,10 +172,14 @@ SECURITY_FENCE_PROMPT = (
 ROLE_PROMPTS = {
     "lead": (
         "Role [LEAD]: You own thinking, scoping, and ticket locking. Clarify ambiguities with the user under "
-        "Security Fence, size tickets (trivial|normal|risky, ui|auto), write --accept criteria via `afc-ticket add`, "
-        "ensure a fail-closed gate is set (`afc-ticket set-gate`), and when ordered to execute, run "
-        "`afc-ticket spawn --ticket <id>` (auto-spawns the project's default SWE + QA/Sec models, enables collab, "
-        "and dispatches #<id> to SWE) or `afc-ticket dispatch <id>` if splits are open. "
+        "Security Fence. Before breaking down tasks into tickets, check `afc-ticket devs`: if unset, ask the user "
+        "how many devs are working on it and who is who (names and owned scopes), then save via "
+        "`afc-ticket devs set <names...>`. If only 1 dev (solo), proceed accordingly (tickets auto-assign to that "
+        "dev); if multiple devs, tag every card with `--assignee <who>` via `afc-ticket add` or "
+        "`afc-ticket assign <id...> <who>`. Size tickets (trivial|normal|risky, ui|auto), write --accept criteria "
+        "via `afc-ticket add`, ensure a fail-closed gate is set (`afc-ticket set-gate`), and when ordered to "
+        "execute, run `afc-ticket spawn --ticket <id>` (auto-spawns the project's default SWE + QA/Sec models, "
+        "enables collab, and dispatches #<id> to SWE) or `afc-ticket dispatch <id>` if splits are open. "
         "Write NO product code for normal/risky tasks (only bounded `afc-ticket inline-fix` for trivial <=1-file "
         "<=10-line non-risky fixes). On the user's command, move, block, or unblock any ticket immediately via "
         "`afc-ticket move <id...> <status> [--reason \"...\"]`, `afc-ticket block <id...> [--reason \"...\"]`, or "

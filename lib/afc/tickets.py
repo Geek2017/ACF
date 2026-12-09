@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import time
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
@@ -355,6 +355,7 @@ _SCHEMA_STMTS = (
         gate_cmd TEXT NOT NULL DEFAULT '',
         sec_targets TEXT NOT NULL DEFAULT '[]',
         auto_approve INTEGER NOT NULL DEFAULT 0,
+        devs TEXT NOT NULL DEFAULT '[]',
         updated_at REAL NOT NULL
     )
     """,
@@ -378,6 +379,7 @@ _SCHEMA_STMTS = (
         repro TEXT NOT NULL DEFAULT '',
         sec_checked INTEGER NOT NULL DEFAULT 0,
         sec_notes TEXT NOT NULL DEFAULT '',
+        assignee TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
@@ -422,6 +424,9 @@ def _init_schema(conn):
                 conn.execute("ALTER TABLE tickets ADD COLUMN sec_notes TEXT NOT NULL DEFAULT ''")
             if ver < 3:
                 conn.execute("ALTER TABLE project_config ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 0")
+            if ver < 4:
+                conn.execute("ALTER TABLE project_config ADD COLUMN devs TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("ALTER TABLE tickets ADD COLUMN assignee TEXT NOT NULL DEFAULT ''")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -434,7 +439,7 @@ def _row_dict(row):
     if row is None:
         return None
     d = dict(row)
-    for jkey in ("depends_on", "sec_targets"):
+    for jkey in ("depends_on", "sec_targets", "devs"):
         if jkey in d and isinstance(d[jkey], str):
             try:
                 d[jkey] = json.loads(d[jkey])
@@ -735,6 +740,64 @@ def set_auto_approve(cwd, enabled, actor="user", db=None):
             raise
 
 
+def _clean_dev_name(raw, required=False):
+    """Sanitize a developer/assignee label (single-line, bounded <=40 chars)."""
+    val = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    if len(val) > 40:
+        val = val[:40].strip()
+    if required and not val:
+        raise TicketError("assignee/dev name cannot be empty")
+    return val
+
+
+def set_devs(cwd, devs=None, clear=False, actor="", role="lead", db=None):
+    """Configure per-project dev roster (1 dev = solo auto-assign; multi-dev = explicit card assignees)."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    if clear:
+        cleaned = []
+    else:
+        cleaned = []
+        seen_lower = set()
+        for item in (devs or []):
+            for part in str(item).split(","):
+                name = _clean_dev_name(part, required=False)
+                if not name:
+                    continue
+                low = name.lower()
+                if low not in seen_lower:
+                    seen_lower.add(low)
+                    cleaned.append(name)
+        if not cleaned:
+            raise TicketError("provide at least one dev name or pass --clear")
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_lead_authority(cfg, r, actor)
+            conn.execute(
+                "UPDATE project_config SET devs = ?, updated_at = ? WHERE project = ?",
+                (json.dumps(cleaned), now, proj),
+            )
+            if not cleaned:
+                detail = "(cleared)"
+            elif len(cleaned) == 1:
+                detail = f"solo: {cleaned[0]}"
+            else:
+                detail = f"{len(cleaned)} devs: {', '.join(cleaned)}"
+            _log_event(
+                conn, proj, None, "set_devs", actor=actor or r, role=r,
+                detail=detail, now=now,
+            )
+            row = conn.execute("SELECT * FROM project_config WHERE project = ?", (proj,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
 def set_gate(cwd, gate_cmd, actor="", db=None):
     proj = project_root(cwd)
     cmd = (gate_cmd or "").strip()
@@ -874,7 +937,7 @@ def handoff_lead(cwd, to_agent, pane="", note="", actor="", db=None):
 
 # ---- Ticket CRUD & State Transitions ------------------------------------------------------------
 
-def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=None, actor="", role="lead", db=None):
+def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=None, assignee="", actor="", role="lead", db=None):
     proj = project_root(cwd)
     clean_title = (title or "").strip()
     if not clean_title:
@@ -888,6 +951,7 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
     acc = (accept or "").strip()
     if sz in ("normal", "risky") and not acc:
         raise TicketError(f"--accept criteria is required for {sz} tickets")
+    clean_assignee = _clean_dev_name(assignee, required=False)
     r = _require_role(role, ("lead", "user"))
 
     deps = []
@@ -908,6 +972,10 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
             cfg = _ensure_project_row(conn, proj, now)
             _require_enabled(cfg)
             _require_lead_authority(cfg, r, actor)
+            if not clean_assignee:
+                cfg_devs = _row_dict(cfg).get("devs") or []
+                if len(cfg_devs) == 1:
+                    clean_assignee = cfg_devs[0]
             for did in deps:
                 exists = conn.execute(
                     "SELECT id FROM tickets WHERE id = ? AND project = ?", (did, proj)
@@ -918,15 +986,16 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
                 """
                 INSERT INTO tickets (
                     project, title, size, lane, status, accept, depends_on,
-                    created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?)
+                    assignee, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?)
                 """,
-                (proj, clean_title, sz, ln, acc, json.dumps(deps), actor or "", now, now),
+                (proj, clean_title, sz, ln, acc, json.dumps(deps), clean_assignee, actor or "", now, now),
             )
             tid = cur.lastrowid
+            ev_detail = f"size={sz} lane={ln}" + (f" assignee={clean_assignee}" if clean_assignee else "")
             _log_event(
                 conn, proj, tid, "add", from_status="", to_status="ready",
-                actor=actor, role=r, detail=f"size={sz} lane={ln}", now=now,
+                actor=actor, role=r, detail=ev_detail, now=now,
             )
             row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
             conn.execute("COMMIT")
@@ -936,22 +1005,60 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
             raise
 
 
-def list_tickets(cwd, status=None, db=None):
+def assign_ticket(cwd, ticket_id, assignee="", actor="", role="lead", db=None):
+    """Set or clear the developer/owner assignee label on any ticket card (lead or user; swe/qa refused)."""
     proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    clean_assignee = _clean_dev_name(assignee, required=False)
+    now = time.time()
     with _connect(db) as conn:
-        if status:
-            st = status.strip().lower()
-            if st not in VALID_STATUSES:
-                raise TicketError(f"invalid status filter '{status}'")
-            rows = conn.execute(
-                "SELECT * FROM tickets WHERE project = ? AND status = ? ORDER BY id ASC",
-                (proj, st),
-            ).fetchall()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
+            ).fetchone()
+            if row is None:
+                raise TicketError(f"ticket #{ticket_id} not found")
+            prev_asg = row["assignee"] or ""
+            conn.execute(
+                "UPDATE tickets SET assignee = ?, updated_at = ? WHERE id = ? AND project = ?",
+                (clean_assignee, now, int(ticket_id), proj),
+            )
+            _log_event(
+                conn, proj, int(ticket_id), "assign",
+                from_status=prev_asg, to_status=clean_assignee,
+                actor=actor, role=r,
+                detail=f"assignee={clean_assignee or '(unassigned)'}", now=now,
+            )
+            updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def list_tickets(cwd, status=None, assignee=None, db=None):
+    proj = project_root(cwd)
+    where = ["project = ?"]
+    params = [proj]
+    if status:
+        st = _normalize_status(status)
+        where.append("status = ?")
+        params.append(st)
+    if assignee is not None and str(assignee).strip() != "":
+        asg_raw = str(assignee).strip()
+        if asg_raw.lower() in ("unassigned", "none", "-"):
+            where.append("assignee = ''")
         else:
-            rows = conn.execute(
-                "SELECT * FROM tickets WHERE project = ? ORDER BY id ASC",
-                (proj,),
-            ).fetchall()
+            where.append("LOWER(assignee) = LOWER(?)")
+            params.append(asg_raw)
+    sql = f"SELECT * FROM tickets WHERE {' AND '.join(where)} ORDER BY id ASC"
+    with _connect(db) as conn:
+        rows = conn.execute(sql, tuple(params)).fetchall()
         return [_row_dict(r) for r in rows]
 
 
@@ -1002,6 +1109,7 @@ def status_summary(cwd, db=None):
         "gate_cmd": cfg["gate_cmd"],
         "sec_targets": cfg.get("sec_targets") or [],
         "auto_approve": bool(cfg.get("auto_approve")),
+        "devs": cfg.get("devs") or [],
         "counts": counts,
     }
 
@@ -1826,7 +1934,7 @@ def block_ticket(cwd, ticket_id, reason="", actor="", role="lead", db=None):
     return res
 
 
-def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", actor="", role="lead", db=None):
+def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=None, actor="", role="lead", db=None):
     """Move any ticket to any valid status on Lead or User command (no status/lock exceptions; swe/qa refused)."""
     proj = project_root(cwd)
     r = _require_role(role, ("lead", "user"))
@@ -1834,6 +1942,8 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", actor="",
     clean_note = (note or "").strip()
     clean_owner = (owner or "").strip()
     clean_pane = (pane or "").strip()
+    has_asg = assignee is not None
+    clean_asg = _clean_dev_name(assignee, required=False) if has_asg else ""
     now = time.time()
     prev_st = ""
     with _connect(db) as conn:
@@ -1854,6 +1964,7 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", actor="",
             new_bounces = int(row["bounces"])
             new_gates = int(row["gate_runs"])
             new_repro = row["repro"]
+            new_asg = clean_asg if has_asg else (row["assignee"] or "")
             if target == "ready":
                 new_owner, new_pane, new_claimed = "", "", 0
                 new_bounces, new_gates = 0, 0
@@ -1879,19 +1990,23 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", actor="",
                 """
                 UPDATE tickets
                 SET status = ?, owner = ?, owner_pane = ?, claimed_at = ?,
-                    bounces = ?, gate_runs = ?, repro = ?, updated_at = ?
+                    bounces = ?, gate_runs = ?, repro = ?, assignee = ?, updated_at = ?
                 WHERE id = ? AND project = ?
                 """,
                 (
                     target, new_owner, new_pane, new_claimed,
-                    new_bounces, new_gates, new_repro, now,
+                    new_bounces, new_gates, new_repro, new_asg, now,
                     int(ticket_id), proj,
                 ),
             )
+            ev_detail = clean_note
+            if has_asg:
+                asg_tag = f"assignee={new_asg or '(unassigned)'}"
+                ev_detail = f"{ev_detail} | {asg_tag}" if ev_detail else asg_tag
             _log_event(
                 conn, proj, int(ticket_id), "move",
                 from_status=prev_st, to_status=target,
-                actor=actor, role=r, detail=clean_note, now=now,
+                actor=actor, role=r, detail=ev_detail, now=now,
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
@@ -2585,10 +2700,14 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     """Build concise, bounded dispatch brief for SWE, QA/SEC, or LEAD pane."""
     tid = ticket["id"]
     who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
+    asg = (ticket.get("assignee") or "").strip()
+    asg_line = f"Assigned to: {asg}" if asg else ""
     if target_role == "swe":
         lines = [
             f"[TICKET #{tid} · SWE EXECUTE] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
+        if asg_line:
+            lines.append(asg_line)
         if ticket.get("accept"):
             lines.append(f"Accept: {ticket['accept'][:600]}")
         if ticket.get("repro"):
@@ -2604,6 +2723,8 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
         lines = [
             f"[TICKET #{tid} · QA/SEC VERIFY] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
+        if asg_line:
+            lines.append(asg_line)
         if ticket.get("accept"):
             lines.append(f"Accept: {ticket['accept'][:600]}")
         if ticket["size"] == "risky":
@@ -2615,6 +2736,8 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     lines = [
         f"[TICKET #{tid} · LEAD UPDATE] status={ticket['status']} ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
     ]
+    if asg_line:
+        lines.append(asg_line)
     if note:
         lines.append(f"Note: {note[:400]}")
     if ticket["status"] == "wait_user":
@@ -3098,7 +3221,15 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
         f"#[fg=#a9b1d6]Open:{c['ready']}#[fg=#565f89] · "
         f"#[fg=#9ece6a,bold]Done:{c['done']}#[default]"
     )
-    args += [summary_lbl, "", "", ""]
+    args += [summary_lbl, "", ""]
+    proj_devs = st.get("devs") or []
+    if proj_devs:
+        if len(proj_devs) == 1:
+            devs_txt = f"Devs: 1 (solo: {_tmux_fmt_escape(proj_devs[0])})"
+        else:
+            devs_txt = f"Devs: {len(proj_devs)} ({_tmux_fmt_escape(', '.join(proj_devs[:6]))})"
+        args += [f"-#[nodim,fg=#7dcfff]{devs_txt}#[default]", "", ""]
+    args += [""]
 
     all_rows = list_tickets(cwd, db=db)
     open_rows = [t for t in all_rows if t["status"] not in TERMINAL_STATUSES]
@@ -3109,14 +3240,21 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
         reverse=True,
     )
 
+    def _asg_tag(ticket):
+        asg = (ticket.get("assignee") or "").strip()
+        if not asg:
+            return ""
+        return f" #[fg=#7dcfff][{_tmux_fmt_escape(asg[:14])}]#[default]"
+
     waiting = [t for t in open_rows if t["status"] in ("wait_user", "blocked")]
     if waiting:
         w0 = waiting[0]
         jump_pane = _pick_pane(w0.get("owner_pane") or "", st.get("lead_pane") or "", allow_lead=True)
         if jump_pane:
             wtitle = _tmux_fmt_escape(w0["title"][:34])
+            wasg = f" [{_tmux_fmt_escape(w0['assignee'][:14])}]" if w0.get("assignee") else ""
             args += [
-                f"Jump to oldest waiting: ##{w0['id']} [{w0['status']}] {wtitle}", "j",
+                f"Jump to oldest waiting: ##{w0['id']} [{w0['status']}]{wasg} {wtitle}", "j",
                 f"select-pane -t {_sh_quote(jump_pane)}",
                 "",
             ]
@@ -3146,9 +3284,9 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
             for t in group:
                 key = str(key_num) if key_num <= 9 else ""
                 key_num += 1
-                ttitle = _tmux_fmt_escape(t["title"][:34])
+                ttitle = _tmux_fmt_escape(t["title"][:32])
                 badge = _BOARD_BADGE.get(t["status"], f"[{t['status']}]")
-                lbl = f"{badge} ##{t['id']} [{t['status']}] {t['lane']}/{t['size']} {ttitle}"
+                lbl = f"{badge} ##{t['id']} [{t['status']}]{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
                 allow_lead = t["status"] in ("wait_user", "blocked")
                 pref_owner = qa_pane if (t["status"] == "qa" and qa_pane) else (t.get("owner_pane") or "")
                 tpane = _pick_pane(pref_owner, lead_pane, allow_lead=allow_lead)
@@ -3158,8 +3296,8 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
         if done_rows:
             args += [f"-#[nodim,fg=#9ece6a,bold]── DONE ({len(done_rows)}) ──#[default]", "", ""]
             for t in done_rows[:3]:
-                ttitle = _tmux_fmt_escape(t["title"][:34])
-                lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done] {t['lane']}/{t['size']} {ttitle}"
+                ttitle = _tmux_fmt_escape(t["title"][:32])
+                lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done]{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
                 args += [lbl, "", _menu_run_shell(f"{base} show {int(t['id'])}")]
 
     aa_on = bool(st.get("auto_approve"))

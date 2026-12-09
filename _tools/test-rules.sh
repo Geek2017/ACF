@@ -930,8 +930,8 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* ]] \
-  && ok "role=lead injects LEAD thinking/scoping/spawn directive" || bad "role lead" "$ctx"
+[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"afc-ticket devs"* && "$ctx" == *"--assignee"* && "$ctx" == *"only 1 dev"* && "$ctx" == *"Plan-Execute [on]"* ]] \
+  && ok "role=lead injects LEAD thinking/scoping/dev-roster/spawn directive" || bad "role lead" "$ctx"
 
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl2\",\"cwd\":\"$OG\",\"prompt\":\"implement ticket\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")

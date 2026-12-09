@@ -71,8 +71,8 @@ ver = c.execute('PRAGMA user_version').fetchone()[0]
 jm = c.execute('PRAGMA journal_mode').fetchone()[0]
 print(f'ok ver={ver} jm={jm}')
 ")
-[[ "$out" == *"ok ver=3 jm=wal"* ]] \
-  && ok "schema user_version=3, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+[[ "$out" == *"ok ver=4 jm=wal"* ]] \
+  && ok "schema user_version=4, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
 
 echo "2. Project ON/OFF toggle"
 tk off >/dev/null
@@ -761,11 +761,11 @@ c.close()
 cfg = tickets.get_project_config('$REPO', db=p)
 assert cfg['sec_targets'] == [] and cfg['auto_approve'] is False
 c2 = sqlite3.connect(p)
-assert c2.execute('PRAGMA user_version').fetchone()[0] == 3
+assert c2.execute('PRAGMA user_version').fetchone()[0] == 4
 print('OK')
 " 2>&1)
 [[ "$mig_ok" == "OK" ]] \
-  && ok "schema migrates cleanly in place from v1 to v3" || bad "v1->v3 migration" "$mig_ok"
+  && ok "schema migrates cleanly in place from v1 to v4" || bad "v1->v4 migration" "$mig_ok"
 
 # CLI smoke check for afc-ticket auto-approve on/off & status output
 aa_on_out=$(tk auto-approve on 2>&1)
@@ -1144,6 +1144,120 @@ PY
 )
 [[ "$mv_ok" == "OK" ]] \
   && ok "Lead/user block, move (any status/alias/batch/terminal/UI-override), and unblock work; SWE/QA/wrong Lead/bad input refused" || bad "lead block/move/unblock" "$mv_ok"
+
+# Regression: card assignee + project dev roster (solo auto-assign, multi-dev explicit tagging, batch assign/clear, list filter, Alt+B & brief display, role gates)
+dev_ok=$(T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" python3 -I - <<'PY' 2>&1
+import json, os, sqlite3, subprocess, sys
+sys.path.insert(0, os.environ["LIB_DIR"])
+import tickets
+
+tdir = os.environ["T_DIR"]
+tk_bin = os.environ["TICKET_BIN"]
+proj = os.path.join(tdir, "dev-proj")
+os.makedirs(proj, exist_ok=True)
+subprocess.run(["git", "init", "-q", proj], check=True)
+ddb = os.path.join(tdir, "devs.db")
+
+# Verify v3 -> v4 in-place migration preserves existing rows cleanly
+c3 = sqlite3.connect(ddb)
+c3.execute("CREATE TABLE project_config (project TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, lead_agent TEXT NOT NULL DEFAULT '', lead_pane TEXT NOT NULL DEFAULT '', lead_assigned_at REAL NOT NULL DEFAULT 0, lead_handoff_note TEXT NOT NULL DEFAULT '', gate_cmd TEXT NOT NULL DEFAULT '', sec_targets TEXT NOT NULL DEFAULT '[]', auto_approve INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL)")
+c3.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL, size TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL, accept TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL DEFAULT '', owner_pane TEXT NOT NULL DEFAULT '', claimed_at REAL NOT NULL DEFAULT 0, bounces INTEGER NOT NULL DEFAULT 0, gate_runs INTEGER NOT NULL DEFAULT 0, commit_sha TEXT NOT NULL DEFAULT '', tree_fp TEXT NOT NULL DEFAULT '', repro TEXT NOT NULL DEFAULT '', sec_checked INTEGER NOT NULL DEFAULT 0, sec_notes TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+c3.execute("CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket_id INTEGER, event TEXT NOT NULL, from_status TEXT NOT NULL DEFAULT '', to_status TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL)")
+c3.execute("INSERT INTO project_config (project, enabled, updated_at) VALUES (?, 1, 1.0)", (os.path.realpath(proj),))
+c3.execute("INSERT INTO tickets (project, title, size, lane, status, created_at, updated_at) VALUES (?, 'Legacy card', 'trivial', 'auto', 'ready', 1.0, 1.0)", (os.path.realpath(proj),))
+c3.execute("PRAGMA user_version = 3")
+c3.commit(); c3.close()
+
+def run_tk(*args, env_extra=None):
+    env = os.environ.copy()
+    env.pop("TMUX_PANE", None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [tk_bin, "--cwd", proj, "--db", ddb, *args],
+        capture_output=True, text=True, env=env,
+    )
+
+legacy = tickets.list_tickets(proj, db=ddb)[0]
+assert legacy["assignee"] == "" and tickets.get_project_config(proj, db=ddb)["devs"] == []
+
+tickets.assign_lead(proj, "@frog", pane="%5", actor="user", db=ddb)
+# 1. Unset devs shows unset prompt in status
+r = run_tk("status")
+assert r.returncode == 0 and "Devs:     (unset" in r.stdout, r.stdout
+
+# 2. Solo dev (1 dev): set via Lead pane -> add auto-assigns to solo dev!
+r = run_tk("devs", "set", "JMG", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0 and json.loads(r.stdout)["devs"] == ["JMG"], r.stderr
+r = run_tk("status")
+assert "Devs:     1 (solo: JMG)" in r.stdout, r.stdout
+r = run_tk("add", "Solo feature", "--size", "trivial", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0, r.stderr
+t_solo = json.loads(r.stdout)
+assert t_solo["assignee"] == "JMG", f"solo dev did not auto-assign: {t_solo}"
+
+# 3. Multi-dev roster (3 devs, deduped case-insensitively): explicit --assignee works; omitted stays unassigned
+r = run_tk("devs", "set", "JMG", "CN", "CJ", "cn", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0 and json.loads(r.stdout)["devs"] == ["JMG", "CN", "CJ"], r.stderr
+r_cn = run_tk("add", "Builder API", "--size", "normal", "--accept", "ok", "--assignee", "CN", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r_cn.returncode == 0 and json.loads(r_cn.stdout)["assignee"] == "CN", r_cn.stderr
+t_cn = json.loads(r_cn.stdout)["id"]
+r_un = run_tk("add", "Unassigned multi task", "--size", "trivial", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r_un.returncode == 0 and json.loads(r_un.stdout)["assignee"] == "", r_un.stderr
+t_un = json.loads(r_un.stdout)["id"]
+
+# 4. Batch assign + --to + --clear + assignee persists across claim/block/unblock + move --assignee
+r = run_tk("assign", f"#{legacy['id']},#{t_un}", "CJ", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0 and all(x["assignee"] == "CJ" for x in json.loads(r.stdout)), r.stderr
+r = run_tk("assign", str(legacy["id"]), "--clear", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0 and json.loads(r.stdout)["assignee"] == "", r.stderr
+tickets.claim_ticket(proj, t_cn, owner="@mole", pane="%7", role="swe", db=ddb)
+tickets.block_ticket(proj, t_cn, reason="External CN", actor="@frog", role="lead", db=ddb)
+assert tickets.get_ticket(proj, t_cn, db=ddb)["assignee"] == "CN", "assignee lost after block"
+r = run_tk("move", str(t_un), "done", "--assignee", "JMG", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0 and json.loads(r.stdout)["status"] == "done" and json.loads(r.stdout)["assignee"] == "JMG", r.stderr
+
+# 5. List filtering by --assignee (case-insensitive + unassigned) & formatted output shows to=<who>
+r_lcn = run_tk("list", "--assignee", "cn", "--json")
+assert [x["id"] for x in json.loads(r_lcn.stdout)] == [t_cn], r_lcn.stdout
+r_lun = run_tk("list", "--assignee", "unassigned", "--json")
+assert [x["id"] for x in json.loads(r_lun.stdout)] == [legacy["id"]], r_lun.stdout
+r_txt = run_tk("list")
+assert "to=CN" in r_txt.stdout and "to=JMG" in r_txt.stdout, r_txt.stdout
+
+# 6. Alt+B board shows Devs roster and [assignee] badge on blocked, open, and done cards; dispatch brief includes Assigned to
+bm = tickets.build_board_menu_args("c1", "%5", proj, db=ddb, live_panes={"%5"})
+bm_joined = " ".join(str(x) for x in bm)
+assert "Devs: 3 (JMG, CN, CJ)" in bm_joined, bm[:12]
+assert "[CN]" in bm_joined and "[JMG]" in bm_joined, bm
+brief = tickets._build_ticket_brief(tickets.get_ticket(proj, t_cn, db=ddb), "swe", pane_id="%7", agent="mole")
+assert "Assigned to: CN" in brief, brief
+
+# 7. Devs clear + failure paths (SWE/QA/wrong Lead/bad args/workflow OFF)
+r = run_tk("devs", "clear", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0 and json.loads(r.stdout)["devs"] == [], r.stderr
+for bad_args, needle in (
+    (["devs", "set", "X", "--role", "swe", "--actor", "@mole"], "not allowed"),
+    (["devs", "set", "X", "--role", "qa", "--actor", "@lark"], "not allowed"),
+    (["devs", "set", "X", "--role", "lead", "--actor", "@other"], "not the current Lead"),
+    (["devs", "set", "--actor", "@frog"], "at least one dev"),
+    (["assign", str(t_cn), "CN", "--role", "swe", "--actor", "@mole"], "not allowed"),
+    (["assign", str(t_cn), "CN", "--role", "qa", "--actor", "@lark"], "not allowed"),
+    (["assign", str(t_cn), "CN", "--role", "lead", "--actor", "@other"], "not the current Lead"),
+    (["assign", str(t_cn), "--actor", "@frog"], "assign requires"),
+    (["assign", "99999", "CN", "--actor", "@frog"], "not found"),
+):
+    rr = run_tk(*bad_args)
+    assert rr.returncode == 1 and needle in rr.stderr, f"expected fail ({needle}) for {bad_args}: rc={rr.returncode} err={rr.stderr}"
+
+tickets.set_enabled(proj, False, actor="user", db=ddb)
+rr = run_tk("assign", str(t_cn), "JMG", "--actor", "@frog")
+assert rr.returncode == 1 and "workflow is OFF" in rr.stderr, rr.stderr
+print("OK")
+PY
+)
+[[ "$dev_ok" == "OK" ]] \
+  && ok "card assignee + dev roster (solo auto-assign, multi-dev tagging, batch assign, list filter, Alt+B/brief display, role gates) work" || bad "card assignee / devs" "$dev_ok"
 
 echo
 echo "$pass passed, $fail failed"
