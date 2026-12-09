@@ -3177,6 +3177,9 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         res_on=1
         AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-resume" tick >/dev/null 2>&1 || true
       fi
+      if [[ -x "$HOME/.local/bin/afc-collab" ]]; then
+        AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-collab" tick >/dev/null 2>&1 || true
+      fi
       if (( EPOCHSECONDS - slp_at >= 60 )) && [[ "$(setting auto-sleep 4)" != off && -x "$HOME/.local/bin/afc-sleep" ]]; then
         slp_at=$EPOCHSECONDS
         AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-sleep" tick >/dev/null 2>&1 || true

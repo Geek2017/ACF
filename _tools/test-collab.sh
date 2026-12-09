@@ -1081,6 +1081,90 @@ assert collab._payload_still_in_box(payload, draft, narrow_screen) is True
 assert collab._payload_still_in_box(payload, "unrelated user draft…", narrow_screen) is False
 PY
 
+# 8. Stop hook drains unread collab inbox even after a CLS/SAS bounce (stop_hook_active / continuationActive / sent_turn)
+inpane "$A" collab stop >/dev/null 2>&1 || true
+hook claude "$A" "/collab on" >/dev/null
+tm set -p -t "$B" @busy 1
+inpane "$A" collab send "@$nb" "retry-after-cls-bounce-msg" >/dev/null
+sout_act=$(printf '{"session_id":"s-cls-act","cwd":"%s","stop_hook_active":true}' "$T/projA" | inpane "$B" python3 -I "$HERE/bin/afc-rules" hook claude stop 2>"$T/err")
+[[ "$(j '["decision"]' "$sout_act")" == block && "$(j '["reason"]' "$sout_act")" == *"retry-after-cls-bounce-msg"* ]] \
+  && ok "Claude Stop hook drains unread collab inbox even when stop_hook_active=true" || bad "stop inbox active claude" "$sout_act $(cat "$T/err")"
+
+# Exact @lark scenario: real CLS bounce on Stop #1 sets sent_turn=1; Stop #2 on same turn STILL drains queued collab msg
+C_CLS_BOUNCE="$T/cls-bounce-b.jsonl"
+printf 'style-ste on\nrules off\n' > "$T/cls-on-settings"
+cat > "$C_CLS_BOUNCE" <<'EOF'
+{"type":"user","message":{"role":"user","content":"verify 17"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"```\n+--------------------------------------------------------------------------+\n| too wide                                                                 |\n+--------------------------------------------------------------------------+\n```\nDone."}]}}
+EOF
+inpane "$A" collab send "@$nb" "post-cls-bounce-lark-msg" >/dev/null
+s1_cls=$(printf '{"session_id":"s-lark-sim","transcript_path":"%s","cwd":"%s","stop_hook_active":false}' "$C_CLS_BOUNCE" "$T/projA" | inpane "$B" env AGENTS_SETTINGS="$T/cls-on-settings" python3 -I "$HERE/bin/afc-rules" hook claude stop 2>"$T/err")
+s2_cls=$(printf '{"session_id":"s-lark-sim","transcript_path":"%s","cwd":"%s","stop_hook_active":true}' "$C_CLS_BOUNCE" "$T/projA" | inpane "$B" env AGENTS_SETTINGS="$T/cls-on-settings" python3 -I "$HERE/bin/afc-rules" hook claude stop 2>"$T/err")
+[[ "$(j '["decision"]' "$s1_cls")" == block && "$(j '["reason"]' "$s1_cls")" == *"limit <=70"* && "$(j '["decision"]' "$s2_cls")" == block && "$(j '["reason"]' "$s2_cls")" == *"post-cls-bounce-lark-msg"* ]] \
+  && ok "Stop #1 bounces wide CLS diagram and Stop #2 (stop_hook_active=true) drains waiting collab message instead of deadlocking" || bad "cls then collab drain" "s1=$s1_cls | s2=$s2_cls"
+
+inpane "$A" collab send "@$nb" "agy-cont-active-msg" >/dev/null
+aout_act=$(printf '{"conversationId":"agy-cont-1","cwd":"%s","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}' "$T/projA" | inpane "$B" python3 -I "$HERE/bin/afc-rules" hook agy stop 2>"$T/err")
+[[ "$(j '["decision"]' "$aout_act")" == continue && "$(j '["reason"]' "$aout_act")" == *"agy-cont-active-msg"* ]] \
+  && ok "Antigravity Stop hook drains unread collab inbox even when continuationActive=true" || bad "stop inbox active agy" "$aout_act"
+
+# Bounded cap: >6 continuous Stop-hook collab drains cap out; clean stop resets counter
+cap_ok=1
+for _c in 1 2 3 4 5 6; do
+  inpane "$A" collab send "@$nb" "burst-$_c" >/dev/null
+  _o=$(printf '{"conversationId":"agy-cap-1","cwd":"%s","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}' "$T/projA" | inpane "$B" python3 -I "$HERE/bin/afc-rules" hook agy stop 2>"$T/err")
+  [[ "$(j '["decision"]' "$_o")" == continue ]] || cap_ok=0
+done
+inpane "$A" collab send "@$nb" "burst-7-capped" >/dev/null
+_o7=$(printf '{"conversationId":"agy-cap-1","cwd":"%s","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}' "$T/projA" | inpane "$B" python3 -I "$HERE/bin/afc-rules" hook agy stop 2>"$T/err")
+[[ "$cap_ok" == 1 && "$(j '["decision"]' "$_o7")" != continue && "$(inpane "$B" collab inbox)" == *"burst-7-capped"* ]] \
+  && ok "Stop-hook collab drain caps cleanly at MAX_COLLAB_STOP_DRAINS (6) to prevent infinite ping-pong" || bad "stop drain cap" "cap_ok=$cap_ok o7=$_o7 ib=$(inpane "$B" collab inbox)"
+inpane "$A" collab stop >/dev/null 2>&1 || true
+hook claude "$A" "/collab on" >/dev/null
+
+# Aborted Antigravity turn (USER_CANCELLED) must NOT drain or force-continue
+inpane "$A" collab send "@$nb" "aborted-turn-stay-unread" >/dev/null
+aout_ab=$(printf '{"conversationId":"agy-cont-2","cwd":"%s","continuationActive":false,"terminationReason":"USER_CANCELLED"}' "$T/projA" | inpane "$B" python3 -I "$HERE/bin/afc-rules" hook agy stop 2>"$T/err")
+[[ "$(j '["decision"]' "$aout_ab")" != continue && "$(inpane "$B" collab inbox)" == *"aborted-turn-stay-unread"* ]] \
+  && ok "aborted Antigravity turn does not drain or continue unread collab inbox" || bad "aborted agy stop" "$aout_ab | $(inpane "$B" collab inbox)"
+
+# 9. Idle inbox auto-flush safety net (afc-collab flush & tick): delivers stranded unread msgs once idle, skips busy panes, expires dead panes
+rm -f "$T/in-B"
+# Busy pane must NOT be flushed by tick
+inpane "$A" collab tick >/dev/null
+[[ ! -s "$T/in-B" && "$(inpane "$B" collab inbox)" == *"aborted-turn-stay-unread"* ]] \
+  && ok "afc-collab tick skips busy panes (no mid-turn TUI clobber)" || bad "tick busy skip" "$(cat "$T/in-B" 2>/dev/null)"
+
+# Mark pane idle -> afc-collab flush delivers the stranded unread message immediately
+tm set -pu -t "$B" @busy
+fl_out=$(inpane "$A" collab flush "@$nb" 2>&1); sleep 0.4
+[[ "$fl_out" == *"flushed 1 msg(s)"* && "$(cat "$T/in-B" 2>/dev/null)" == *"aborted-turn-stay-unread"* && "$(inpane "$B" collab inbox)" == *"inbox empty"* ]] \
+  && ok "afc-collab flush delivers stranded unread message to idle pane and marks delivered" || bad "collab flush idle" "$fl_out | inB=$(cat "$T/in-B" 2>/dev/null) | ib=$(inpane "$B" collab inbox)"
+
+# Long stranded message caps retries at MAX_FLUSH_ATTEMPTS (3) if prompt hook never drains it
+tm set -p -t "$B" @busy 1
+LONG_STRAND="STRANDED_LONG_$(printf 'Z%.0s' {1..180})_END"
+inpane "$A" collab send "@$nb" "$LONG_STRAND" >/dev/null
+tm set -pu -t "$B" @busy
+rm -f "$T/in-B"
+f1=$(inpane "$A" collab flush "@$nb" 2>&1)
+f2=$(inpane "$A" collab flush "@$nb" 2>&1)
+f3=$(inpane "$A" collab flush "@$nb" 2>&1)
+f4=$(inpane "$A" collab flush "@$nb" 2>&1)
+[[ "$f1" == *"flushed 1 msg(s)"* && "$f2" == *"flushed 1 msg(s)"* && "$f3" == *"flushed 1 msg(s)"* && "$f4" == "nothing to flush" ]] \
+  && ok "afc-collab flush caps pointer redelivery at MAX_FLUSH_ATTEMPTS (3)" || bad "flush retry cap" "f1=$f1 | f2=$f2 | f3=$f3 | f4=$f4"
+
+# Dead-pane unread cleanup via flush_unread
+python3 -I -B - "$HERE/lib/afc" <<'PY' && ok "flush_unread expires unread rows for dead panes cleanly" || bad "flush_unread dead"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+mid = collab.enqueue("dead-proj", "ghost", "%99998", "gone", "%99999", "orphan msg", status="unread")
+res = collab.flush_unread(min_age=0.0, target_pane="%99999", project="dead-proj")
+assert res == [], res
+assert collab.peek_inbox("%99999", project="dead-proj") == [], "dead pane unread row was not expired"
+PY
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import time
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
@@ -325,6 +325,7 @@ _SCHEMA_STMTS = (
         lead_handoff_note TEXT NOT NULL DEFAULT '',
         gate_cmd TEXT NOT NULL DEFAULT '',
         sec_targets TEXT NOT NULL DEFAULT '[]',
+        auto_approve INTEGER NOT NULL DEFAULT 0,
         updated_at REAL NOT NULL
     )
     """,
@@ -385,10 +386,13 @@ def _init_schema(conn):
             for stmt in _SCHEMA_STMTS:
                 conn.execute(stmt)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        elif ver == 1:
-            conn.execute("ALTER TABLE project_config ADD COLUMN sec_targets TEXT NOT NULL DEFAULT '[]'")
-            conn.execute("ALTER TABLE tickets ADD COLUMN sec_checked INTEGER NOT NULL DEFAULT 0")
-            conn.execute("ALTER TABLE tickets ADD COLUMN sec_notes TEXT NOT NULL DEFAULT ''")
+        else:
+            if ver < 2:
+                conn.execute("ALTER TABLE project_config ADD COLUMN sec_targets TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("ALTER TABLE tickets ADD COLUMN sec_checked INTEGER NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE tickets ADD COLUMN sec_notes TEXT NOT NULL DEFAULT ''")
+            if ver < 3:
+                conn.execute("ALTER TABLE project_config ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 0")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -407,7 +411,7 @@ def _row_dict(row):
                 d[jkey] = json.loads(d[jkey])
             except ValueError:
                 d[jkey] = []
-    for bkey in ("enabled", "sec_checked"):
+    for bkey in ("enabled", "sec_checked", "auto_approve"):
         if bkey in d:
             d[bkey] = bool(d[bkey])
     return d
@@ -481,15 +485,49 @@ def _git(cwd, args, text=True, timeout=15):
     return r.stdout
 
 
+VOLATILE_ARTIFACT_NAMES = frozenset(("next-env.d.ts", ".DS_Store", "Thumbs.db"))
+VOLATILE_ARTIFACT_SUFFIXES = (".tsbuildinfo", ".pyc", ".pyo")
+VOLATILE_ARTIFACT_DIRS = frozenset((
+    ".next", ".nuxt", ".svelte-kit", ".turbo", ".vite", ".parcel-cache",
+    ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+))
+
+
+def _is_volatile_artifact(rel_path):
+    """True for auto-generated build/typegen/cache artifacts rewritten by QA builds without source edits."""
+    norm = (rel_path or "").replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if any(seg in VOLATILE_ARTIFACT_DIRS for seg in parts[:-1]):
+        return True
+    base = parts[-1]
+    if base in VOLATILE_ARTIFACT_NAMES or base in VOLATILE_ARTIFACT_DIRS:
+        return True
+    return base.endswith(VOLATILE_ARTIFACT_SUFFIXES)
+
+
 def compute_tree_fingerprint(cwd):
-    """Deterministic sha256 of `git diff HEAD --binary` plus sorted untracked non-ignored file hashes."""
+    """Deterministic sha256 of scoped `git diff HEAD --binary` plus sorted untracked non-ignored files,
+    excluding volatile build/typegen artifacts (next-env.d.ts, *.tsbuildinfo, .next/, __pycache__/)."""
     h = hashlib.sha256()
-    diff_bytes = _git(cwd, ["diff", "HEAD", "--binary"], text=False)
+    raw_tracked = _git(cwd, ["diff", "HEAD", "--name-only", "--no-renames", "--relative", "-z", "--", "."], text=False)
+    tracked_paths = sorted(
+        p.decode("utf-8", errors="surrogateescape")
+        for p in raw_tracked.split(b"\0")
+        if p and not _is_volatile_artifact(p.decode("utf-8", errors="surrogateescape"))
+    )
     h.update(b"DIFF\0")
-    h.update(diff_bytes)
+    for i in range(0, len(tracked_paths), 200):
+        chunk = tracked_paths[i : i + 200]
+        diff_bytes = _git(cwd, ["diff", "HEAD", "--binary", "--no-renames", "--relative", "--"] + chunk, text=False)
+        h.update(diff_bytes)
     h.update(b"\0UNTRACKED\0")
-    raw_untracked = _git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], text=False)
-    paths = sorted(p for p in raw_untracked.split(b"\0") if p)
+    raw_untracked = _git(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], text=False)
+    paths = sorted(
+        p for p in raw_untracked.split(b"\0")
+        if p and not _is_volatile_artifact(p.decode("utf-8", errors="surrogateescape"))
+    )
     for rel_b in paths:
         rel = rel_b.decode("utf-8", errors="surrogateescape")
         full = os.path.join(cwd, rel)
@@ -628,6 +666,34 @@ def set_enabled(cwd, enabled, actor="", db=None):
             )
             _log_event(
                 conn, proj, None, "enable" if val else "disable",
+                from_status="on" if prev else "off",
+                to_status="on" if val else "off",
+                actor=actor, role="user", now=now,
+            )
+            row = conn.execute("SELECT * FROM project_config WHERE project = ?", (proj,)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def set_auto_approve(cwd, enabled, actor="user", db=None):
+    """Enable/disable per-project auto-approve after QA pass (still enforces QA + risky sec-check)."""
+    proj = project_root(cwd)
+    now = time.time()
+    val = 1 if enabled else 0
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            prev = bool(cfg["auto_approve"])
+            conn.execute(
+                "UPDATE project_config SET auto_approve = ?, updated_at = ? WHERE project = ?",
+                (val, now, proj),
+            )
+            _log_event(
+                conn, proj, None, "set_auto_approve",
                 from_status="on" if prev else "off",
                 to_status="on" if val else "off",
                 actor=actor, role="user", now=now,
@@ -906,6 +972,7 @@ def status_summary(cwd, db=None):
         "lead_pane": cfg["lead_pane"],
         "gate_cmd": cfg["gate_cmd"],
         "sec_targets": cfg.get("sec_targets") or [],
+        "auto_approve": bool(cfg.get("auto_approve")),
         "counts": counts,
     }
 
@@ -1073,15 +1140,17 @@ def reclaim_ticket(cwd, ticket_id, actor="", role="lead", is_pane_alive=None, db
             raise
 
 
-def _next_status_after_gate(size, lane):
-    """Single routing table (S6): trivial skips QA; ui or risky routes through wait_user."""
+def _next_status_after_gate(size, lane, auto_approve=False):
+    """Single routing table (S6): trivial skips QA; ui/risky route via wait_user unless auto_approve is on."""
     if size == "trivial":
-        return "wait_user" if lane == "ui" else "done"
+        return "done" if (lane != "ui" or auto_approve) else "wait_user"
     return "qa"
 
 
-def _next_status_after_qa_pass(size, lane):
-    """Single routing table (S6) for qa-pass."""
+def _next_status_after_qa_pass(size, lane, auto_approve=False):
+    """Single routing table (S6) for qa-pass; auto_approve completes directly to done after QA + sec-check."""
+    if auto_approve:
+        return "done"
     if lane == "ui" or size == "risky":
         return "wait_user"
     return "passed"
@@ -1177,7 +1246,9 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
                 conn.execute("COMMIT")
                 raise TicketError(f"gate failed (rc={rc}, attempt {new_runs}/{MAX_GATE_RUNS}): {tail}")
 
-            target_status = _next_status_after_gate(size, lane)
+            cfg_now = _ensure_project_row(conn, proj, now2)
+            auto_app = bool(cfg_now["auto_approve"])
+            target_status = _next_status_after_gate(size, lane, auto_approve=auto_app)
             conn.execute(
                 """
                 UPDATE tickets
@@ -1193,6 +1264,12 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
                 detail=f"gate=pass run={new_runs}/{MAX_GATE_RUNS} fp={tree_fp[:12] if tree_fp else commit_sha[:12]}",
                 now=now2,
             )
+            if target_status == "done" and lane == "ui" and auto_app:
+                _log_event(
+                    conn, proj, int(ticket_id), "auto_approve",
+                    from_status="doing", to_status="done",
+                    actor="auto", role="lead", detail="auto-approved trivial UI fix after gate", now=now2,
+                )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
             res = _row_dict(updated)
@@ -1204,6 +1281,8 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
         _auto_handoff_notify(cwd, res, "qa", note=f"gate passed by {actor or 'swe'}", db=db)
     elif res["status"] == "wait_user":
         _auto_handoff_notify(cwd, res, "lead", note="trivial UI fix gated; ready for user preview", db=db)
+    elif res["status"] == "done":
+        _auto_handoff_notify(cwd, res, "lead", note=f"trivial ticket auto-approved after gate by {actor or 'swe'}", db=db)
     return res
 
 
@@ -1232,6 +1311,7 @@ def inline_fix(cwd, ticket_id, actor="", role="lead", workdir=None, gate_runner=
         if row["size"] != "trivial":
             raise TicketError("Lead inline-fix refused: only 'trivial' tickets allowed; route to SWE")
         lane = row["lane"]
+        auto_app = bool(cfg["auto_approve"])
 
     files, total_lines = _working_tree_diff_stats(wdir)
     if not files:
@@ -1252,7 +1332,7 @@ def inline_fix(cwd, ticket_id, actor="", role="lead", workdir=None, gate_runner=
         raise TicketError(f"Lead inline-fix refused: gate failed (rc={rc}): {tail}")
 
     tree_fp = compute_tree_fingerprint(wdir) if lane == "ui" else ""
-    target_status = "wait_user" if lane == "ui" else "done"
+    target_status = "done" if (lane != "ui" or auto_app) else "wait_user"
     now2 = time.time()
 
     with _connect(db) as conn:
@@ -1449,7 +1529,8 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
                 raise TicketError(
                     f"risky ticket #{ticket_id} requires White-Hat security check first (run 'afc-ticket sec-check {ticket_id} --target <host> --note \"...\"')"
                 )
-            target = _next_status_after_qa_pass(row["size"], row["lane"])
+            auto_app = bool(cfg["auto_approve"])
+            target = _next_status_after_qa_pass(row["size"], row["lane"], auto_approve=auto_app)
             conn.execute(
                 "UPDATE tickets SET status = ?, sec_checked = ?, sec_notes = ?, updated_at = ? WHERE id = ? AND project = ?",
                 (target, 1 if sec_done else 0, sec_notes, now, int(ticket_id), proj),
@@ -1459,6 +1540,18 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
                 from_status="qa", to_status=target,
                 actor=actor, role=r, detail=note or (sec_notes if sec_done else ""), now=now,
             )
+            if auto_app and target == "done":
+                _log_event(
+                    conn, proj, int(ticket_id), "auto_approve",
+                    from_status="qa", to_status="done",
+                    actor="auto", role="lead", detail="auto-approved after QA pass", now=now,
+                )
+            ready_ids = [
+                int(x["id"]) for x in conn.execute(
+                    "SELECT id FROM tickets WHERE project = ? AND status = 'ready' ORDER BY id ASC LIMIT 8",
+                    (proj,),
+                ).fetchall()
+            ]
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
             res = _row_dict(updated)
@@ -1466,7 +1559,10 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
             conn.execute("ROLLBACK")
             raise
     _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", "", proj=proj)
-    _auto_handoff_notify(cwd, res, "lead", note=note or (sec_notes if sec_done else "QA passed"), db=db)
+    lead_note = note or (sec_notes if sec_done else "QA passed")
+    if res["status"] == "done" and ready_ids:
+        lead_note = f"{lead_note} | Ready queue: {', '.join('#' + str(i) for i in ready_ids)}"
+    _auto_handoff_notify(cwd, res, "lead", note=lead_note, db=db)
     return res
 
 
@@ -2368,8 +2464,10 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
         lines.append(f"Note: {note[:400]}")
     if ticket["status"] == "wait_user":
         lines.append(f"Ready for user preview/approval. After user confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")
+    elif ticket["status"] == "done":
+        lines.append("Auto-approved (done); lane lock released. Dispatch the next planned ticket immediately via `afc-ticket dispatch <next_id>`, or report final summary if all planned tickets are done.")
     elif ticket["status"] == "passed":
-        lines.append(f"QA passed. Review and run `afc-ticket approve {tid}`.")
+        lines.append(f"QA passed. Run `afc-ticket approve {tid}` and dispatch the next planned ticket immediately.")
     elif ticket["status"] == "blocked":
         lines.append(f"Ticket blocked (cap reached). Escalate to user for `afc-ticket unblock {tid}`.")
     return "\n".join(lines)
@@ -2757,6 +2855,9 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     title = f"#[align=centre] Role: {cur_r.upper()} · Lead: {lead_lbl} · Ticket: {'ON' if wf_on else 'OFF'} "
     toggle_cmd = "off" if wf_on else "on"
     toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
+    aa_on = bool(cfg.get("auto_approve"))
+    aa_cmd = "auto-approve off" if aa_on else "auto-approve on"
+    aa_lbl = "Auto-approve after QA: ON (turn OFF)" if aa_on else "Auto-approve after QA: OFF (turn ON)"
     rmodels = resolve_role_models(cwd)
     swe_lbl = _tmux_fmt_escape(f"{rmodels['swe']['spec']}/{rmodels['swe']['effort']}")
     qa_lbl = _tmux_fmt_escape(f"{rmodels['qa']['spec']}/{rmodels['qa']['effort']}")
@@ -2774,6 +2875,8 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
         "",
         f"Spawn SWE + QA/Sec ({swe_lbl} / {qa_lbl})", "w",
         _menu_run_shell(f"{base} spawn --pane {_sh_quote(pane_id)} --role user"),
+        aa_lbl, "a",
+        _menu_run_shell(f"{base} {aa_cmd}"),
         toggle_lbl, "t",
         _menu_run_shell(f"{base} {toggle_cmd}"),
     ]
@@ -2904,7 +3007,10 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
                 lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done] {t['lane']}/{t['size']} {ttitle}"
                 args += [lbl, "", _menu_run_shell(f"{base} show {int(t['id'])}")]
 
+    aa_on = bool(st.get("auto_approve"))
+    aa_cmd = "auto-approve off" if aa_on else "auto-approve on"
+    aa_lbl = "Auto-approve after QA: ON (turn OFF)" if aa_on else "Auto-approve after QA: OFF (turn ON)"
     toggle_cmd = "off" if wf_on else "on"
     toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"
-    args += ["", toggle_lbl, "t", _menu_run_shell(f"{base} {toggle_cmd}")]
+    args += ["", aa_lbl, "a", _menu_run_shell(f"{base} {aa_cmd}"), toggle_lbl, "t", _menu_run_shell(f"{base} {toggle_cmd}")]
     return args

@@ -177,7 +177,9 @@ ROLE_PROMPTS = {
         "`afc-ticket spawn --ticket <id>` (auto-spawns the project's default SWE + QA/Sec models, enables collab, "
         "and dispatches #<id> to SWE) or `afc-ticket dispatch <id>` if splits are open. "
         "Write NO product code for normal/risky tasks (only bounded `afc-ticket inline-fix` for trivial <=1-file "
-        "<=10-line non-risky fixes). Approve or reject wait_user tickets on the user's word."
+        "<=10-line non-risky fixes). If a peer sits idle with unread collab messages, run `afc-collab flush @peer` "
+        "yourself (never ask the user to nudge or press Enter). When a ticket reaches done/passed and more planned "
+        "tickets remain ready, dispatch the next ticket immediately; approve or reject wait_user tickets on the user's word."
     ),
     "swe": (
         "Role [SWE — Execution Only]: Do NOT re-plan Lead's locked ticket. Claim via `afc-ticket claim`, "
@@ -1676,6 +1678,30 @@ def collab_prompt(tool, data, cwd="", handled_key=None):
         return "", None, "", None, None, prompt_key
 
 
+MAX_COLLAB_STOP_DRAINS = 6
+
+
+def _drain_collab_stop(tool, cwd, st, key, turn=0, aborted=False):
+    """Drain queued collab inbox at Stop even after a CLS/SAS bounce, bounded per continuous chain."""
+    if aborted:
+        return None
+    prev_turn = st.get("collab_drain_turn")
+    drains = int(st.get("collab_drains") or 0) if (turn == prev_turn) else 0
+    if drains >= MAX_COLLAB_STOP_DRAINS:
+        return None
+    inbox_msg = collab_stop(tool, cwd=cwd)
+    if inbox_msg:
+        st["collab_drains"] = drains + 1
+        st["collab_drain_turn"] = turn
+        save_state(key, st)
+        return inbox_msg
+    if drains:
+        st["collab_drains"] = 0
+        st["collab_drain_turn"] = turn
+        save_state(key, st)
+    return None
+
+
 def collab_stop(tool, cwd=""):
     """Drain any unread collab.db inbox messages for this pane at turn end."""
     try:
@@ -1837,15 +1863,21 @@ def hook(tool, event):
     core_on = bool(eff.get("style-ste") or eff.get("code-do178c") or eff.get("auto-commit") or eff.get("auto-push"))
     if tool == "devin":
         # no chat reader for Devin: its turn end only hands over waiting collab messages, as Claude's does
-        inbox_msg = collab_stop(tool, cwd=cwd) if not data.get("stop_hook_active") else None
+        key = state_key(tool, data)
+        st = load_state(key)
+        inbox_msg = _drain_collab_stop(tool, cwd, st, key, turn=0, aborted=False)
         return emit({"decision": "block", "reason": inbox_msg}) if inbox_msg else allow(tool)
     if tool not in TOOLS:
         return allow(tool)
-    active = bool(data.get("stop_hook_active") or data.get("continuationActive"))
-    if tool == "agy" and data.get("terminationReason") not in (None, "", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE"):
-        active = True       # cancelled, failed or out of budget: not the moment to send it back
+    aborted = (
+        tool == "agy"
+        and data.get("terminationReason") not in (None, "", "NO_TOOL_CALL", "TERMINAL_STEP_TYPE")
+    )
+    active = bool(data.get("stop_hook_active") or data.get("continuationActive") or aborted)
+    key = state_key(tool, data)
+    st = load_state(key)
     if not root and not core_on:
-        inbox_msg = collab_stop(tool, cwd=cwd) if not active else None
+        inbox_msg = _drain_collab_stop(tool, cwd, st, key, turn=0, aborted=aborted)
         if not inbox_msg:
             return allow(tool)
         if tool == "gemini":
@@ -1854,12 +1886,10 @@ def hook(tool, event):
             return emit({"decision": "continue", "reason": inbox_msg})
         return emit({"decision": "block", "reason": inbox_msg})
     P = Project(root) if root else PlainProject(project_key_for(cwd) or cwd)
-    key = state_key(tool, data)
-    st = load_state(key)
     # stop
     path = chat_file(tool, data)
     if not path:
-        inbox_msg = collab_stop(tool, cwd=cwd) if not active else None
+        inbox_msg = _drain_collab_stop(tool, cwd, st, key, turn=0, aborted=aborted)
         if not inbox_msg:
             return allow(tool)
         if tool == "gemini":
@@ -1895,7 +1925,8 @@ def hook(tool, event):
     shown = {"systemMessage": recap(P, tool, F, found, sent, eff=eff)} \
         if setting("rules-recap", "on") != "off" and tool != "agy" and F.prompts else {}
     if not sent:
-        inbox_msg = collab_stop(tool, cwd=cwd) if not active else None
+        # Drain unread collab inbox even when `active` capped a prior CLS/SAS rule bounce on this turn.
+        inbox_msg = _drain_collab_stop(tool, cwd, st, key, turn=F.turn, aborted=aborted)
         if inbox_msg:
             if tool == "gemini":
                 return emit({"decision": "deny", "reason": inbox_msg, **shown})

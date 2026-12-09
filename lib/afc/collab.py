@@ -14,6 +14,7 @@ Used by bin/afc-collab (the command) and bin/afc-rules (the prompt hook of every
 import fcntl
 import functools
 import glob
+import json
 import os
 import random
 import re
@@ -1220,6 +1221,160 @@ def _credits_hint(name, reason):
     return (f"@{name} is out of credits ({reason}) and cannot respond. "
             f"Run `/collab takeover @{name}` in a live pane (or `afc-collab handoff @{name} @<target>`) "
             f"to pass its unfinished work, or press Alt+G in @{name}'s pane to switch accounts")
+
+
+MAX_FLUSH_ATTEMPTS = 3
+FLUSH_COOLDOWN = 8.0
+
+
+def _flush_state_path():
+    return os.path.join(os.path.dirname(_db_path()), "flush_state.json")
+
+
+def _load_flush_state():
+    try:
+        with open(_flush_state_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_flush_state(st):
+    if len(st) > 200:
+        keep = sorted(st.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0), reverse=True)[:200]
+        st = dict(keep)
+    p = _flush_state_path()
+    tmp = f"{p}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _expire_pane_unread(pane_id, project=""):
+    conn = _open_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if project:
+            conn.execute(
+                "UPDATE messages SET status='expired' WHERE to_pane=? AND project=? AND status='unread'",
+                (pane_id, project),
+            )
+        else:
+            conn.execute("UPDATE messages SET status='expired' WHERE to_pane=? AND status='unread'", (pane_id,))
+        conn.execute("COMMIT")
+    except sqlite3.Error:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _list_unread_older(cutoff, target_pane="", project=""):
+    dbp = _db_path()
+    if not os.path.exists(dbp):
+        return []
+    conn = _open_db()
+    try:
+        clauses = ["status='unread'", "ts <= ?"]
+        params = [int(cutoff)]
+        if target_pane:
+            clauses.append("to_pane=?")
+            params.append(target_pane)
+        if project:
+            clauses.append("project=?")
+            params.append(project)
+        sql = (
+            "SELECT id, ts, project, from_agent, from_pane, to_agent, to_pane, body "
+            f"FROM messages WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT 200"
+        )
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def flush_unread(min_age=3.0, target_pane="", project=""):
+    """Safety-net delivery for unread collab.db messages stranded on idle panes.
+
+    Runs safely from the fleet watcher (`min_age=3.0`, non-blocking lock) or explicitly via
+    `afc-collab flush` (`min_age=0.0`, blocking lock). Never interrupts busy panes or clobbers
+    user drafts; caps retries per message id to MAX_FLUSH_ATTEMPTS.
+    """
+    now = time.time()
+    age = max(0.0, float(min_age))
+    cutoff = (now + 1.0) if age == 0.0 else (now - age)
+    if not _list_unread_older(cutoff, target_pane=target_pane, project=project):
+        return []
+    delivered = []
+    with open(_lock_path("send.lock"), "w") as lock:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if age > 0.0 else 0)
+        try:
+            fcntl.flock(lock, flags)
+        except BlockingIOError:
+            return []
+        rows = _list_unread_older(cutoff, target_pane=target_pane, project=project)
+        if not rows:
+            return []
+        panes = list_panes()
+        if not panes:
+            return []
+        by_pane = {p["pane"]: p for p in panes}
+        grouped = {}
+        for r in rows:
+            grouped.setdefault((r["to_pane"], r["project"]), []).append(r)
+        fst = _load_flush_state()
+        fst_dirty = False
+        for (pid, proj), msgs in grouped.items():
+            p = by_pane.get(pid)
+            if not p:
+                _expire_pane_unread(pid, proj)
+                continue
+            if group_key(p) != proj or p.get("busy") == "1" or asleep_spec(p.get("pid", "")):
+                continue
+            lead_msg = msgs[0]
+            key = str(lead_msg["id"])
+            rec = fst.get(key) or {}
+            attempts = int(rec.get("n") or 0)
+            last_ts = float(rec.get("ts") or 0.0)
+            if attempts >= MAX_FLUSH_ATTEMPTS:
+                continue
+            if age > 0.0 and (now - last_ts) < FLUSH_COOLDOWN:
+                continue
+            screen = _pane_tail(p["pane"])
+            flat_first = _flat(lead_msg["body"])
+            inline = len(msgs) == 1 and len(flat_first) <= WAKE_INLINE_MAX
+            if inline:
+                wake = f"[collab from @{lead_msg['from_agent']}] {flat_first}"
+            else:
+                extra = f" (+{len(msgs) - 1} more)" if len(msgs) > 1 else ""
+                wake = f"[collab #{lead_msg['id']} from @{lead_msg['from_agent']}]{extra} {flat_first[:110].rstrip()}…"
+            if _deliver(p, wake, screen, pointer=not inline):
+                if inline:
+                    mark_delivered([lead_msg["id"]])
+                    fst.pop(key, None)
+                else:
+                    fst[key] = {"n": attempts + 1, "ts": now}
+                fst_dirty = True
+                delivered.append((p["pane"], p.get("agent") or p["pane"], [m["id"] for m in msgs]))
+        if fst_dirty:
+            _save_flush_state(fst)
+    return delivered
 
 
 def send(from_pane, target, text, auto_on=False, one_shot=False, skipped=None):

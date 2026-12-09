@@ -3,6 +3,7 @@
 
 Usage:
   afc-ticket on | off                                              enable/disable workflow for project
+  afc-ticket auto-approve on | off                                 auto-approve tickets after QA pass (no wait_user stall)
   afc-ticket set-gate "<cmd>"                                      configure fail-closed gate command
   afc-ticket set-targets <host...> | --clear                       allowlist owned hosts for QA White-Hat probes
   afc-ticket lead                                                  show assigned Lead & handoff context
@@ -83,11 +84,12 @@ def _out(data, as_json, formatter=None):
 def _print_status(s):
     c = s["counts"]
     state = "ON" if s["enabled"] else "OFF"
+    auto_app = "ON" if s.get("auto_approve") else "OFF"
     lead = s["lead_agent"] or "(unassigned)"
     gate = s["gate_cmd"] or "(not set — fail-closed)"
     targets = ", ".join(s.get("sec_targets") or []) or "(local only)"
     print(f"Project:  {s['project']}")
-    print(f"Workflow: {state}  |  Lead: {lead}  |  Gate: {gate}")
+    print(f"Workflow: {state}  |  AutoApprove: {auto_app}  |  Lead: {lead}  |  Gate: {gate}")
     print(f"SecTgts:  {targets}")
     print(
         f"Counts:   ready={c['ready']}  doing={c['doing']}  qa={c['qa']}  "
@@ -123,6 +125,10 @@ def _build_parser():
         sp = sub.add_parser(name, parents=[common])
         sp.add_argument("--actor", default="user")
 
+    sp_aa = sub.add_parser("auto-approve", parents=[common])
+    sp_aa.add_argument("state", choices=("on", "off"))
+    sp_aa.add_argument("--actor", default="user")
+
     sp_gate = sub.add_parser("set-gate", parents=[common])
     sp_gate.add_argument("gate_cmd")
     sp_gate.add_argument("--actor", default="user")
@@ -141,6 +147,7 @@ def _build_parser():
     sp_spawn.add_argument("--ticket", type=int, default=None)
     sp_spawn.add_argument("--actor", default="")
     sp_spawn.add_argument("--role", default="lead")
+    sp_spawn.add_argument("--auto-approve", action="store_true", dest="auto_approve")
     sp_spawn.add_argument("--dry-run", action="store_true")
 
     sp_disp = sub.add_parser("dispatch", parents=[common])
@@ -339,6 +346,13 @@ def main(argv):
             _out(res, as_json, lambda d: print(f"ticket workflow OFF ({d['project']})"))
             if notify:
                 _notify_tmux(f"Ticket workflow OFF ({os.path.basename(res['project'])})", 2500)
+        elif cmd == "auto-approve":
+            want = ns.state == "on"
+            res = tickets.set_auto_approve(cwd, want, actor=ns.actor, db=db)
+            lbl = "ON" if res["auto_approve"] else "OFF"
+            _out(res, as_json, lambda d: print(f"auto-approve {lbl} ({d['project']})"))
+            if notify:
+                _notify_tmux(f"Ticket auto-approve {lbl} ({os.path.basename(res['project'])})", 2500)
         elif cmd == "set-gate":
             res = tickets.set_gate(cwd, ns.gate_cmd, actor=ns.actor, db=db)
             _out(res, as_json, lambda d: print(f"gate_cmd = {d['gate_cmd'] or '(cleared)'}"))
@@ -350,6 +364,8 @@ def main(argv):
             _out(res, as_json, lambda d: print(f"#{d['id']} sec_checked=True {d['sec_notes']}"))
         elif cmd == "spawn":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            if getattr(ns, "auto_approve", False) and not ns.dry_run:
+                tickets.set_auto_approve(cwd, True, actor=act or "user", db=db)
             res = tickets.spawn_workers(
                 cwd, lead_pane=ns.pane, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
                 swe_effort=ns.swe_effort, qa_effort=ns.qa_effort,

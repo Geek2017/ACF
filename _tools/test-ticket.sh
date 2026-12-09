@@ -71,8 +71,8 @@ ver = c.execute('PRAGMA user_version').fetchone()[0]
 jm = c.execute('PRAGMA journal_mode').fetchone()[0]
 print(f'ok ver={ver} jm={jm}')
 ")
-[[ "$out" == *"ok ver=2 jm=wal"* ]] \
-  && ok "schema user_version=2, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+[[ "$out" == *"ok ver=3 jm=wal"* ]] \
+  && ok "schema user_version=3, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
 
 echo "2. Project ON/OFF toggle"
 tk off >/dev/null
@@ -738,7 +738,7 @@ PY
 [[ "$dollar_ok" == "OK" ]] \
   && ok "real tmux PTY display-menu preserves \$\$AFocus and #, blocks #(cmd), copy-mode bound, and infers Lead pane actor" || bad "dollar-path regression" "$dollar_ok"
 
-# Test v1 -> v2 schema migration on an existing v1 DB
+# Test v1 -> v3 schema migration on an existing v1 DB
 mig_ok=$(python3 -I -c "
 import sqlite3, sys
 sys.path.insert(0, '$LIB')
@@ -753,13 +753,21 @@ PRAGMA user_version = 1;
 ''')
 c.close()
 cfg = tickets.get_project_config('$REPO', db=p)
-assert cfg['sec_targets'] == []
+assert cfg['sec_targets'] == [] and cfg['auto_approve'] is False
 c2 = sqlite3.connect(p)
-assert c2.execute('PRAGMA user_version').fetchone()[0] == 2
+assert c2.execute('PRAGMA user_version').fetchone()[0] == 3
 print('OK')
 " 2>&1)
 [[ "$mig_ok" == "OK" ]] \
-  && ok "schema migrates cleanly in place from v1 to v2" || bad "v1->v2 migration" "$mig_ok"
+  && ok "schema migrates cleanly in place from v1 to v3" || bad "v1->v3 migration" "$mig_ok"
+
+# CLI smoke check for afc-ticket auto-approve on/off & status output
+aa_on_out=$(tk auto-approve on 2>&1)
+aa_st_on=$(tk status 2>&1)
+aa_off_out=$(tk auto-approve off 2>&1)
+aa_st_off=$(tk status 2>&1)
+[[ "$aa_on_out" == *"auto-approve ON"* && "$aa_st_on" == *"AutoApprove: ON"* && "$aa_off_out" == *"auto-approve OFF"* && "$aa_st_off" == *"AutoApprove: OFF"* ]] \
+  && ok "afc-ticket auto-approve on/off toggles cleanly and prints in status" || bad "cli auto-approve" "$aa_on_out | $aa_st_on | $aa_off_out | $aa_st_off"
 
 # Regression: sibling fleet projects inside one shared .git repo must have isolated boards & Leads; Alt+B/Alt+R pass -M and fall back from dead owner_pane to live lead_pane
 iso_ok=$(T_DIR="$T" LIB_DIR="$LIB" python3 -I - <<'PY' 2>&1
@@ -881,6 +889,88 @@ try:
     os.environ["AGENTS_PROJECT_MODES"] = pm_file
     assert tickets.resolve_role_models(sf)["swe"]["spec"] == "claude:opus"
     assert tickets.resolve_role_models(oms)["swe"]["spec"] == "codex:astra"
+
+    # 5. compute_tree_fingerprint isolates subfolder from sibling edits & ignores volatile build/typegen artifacts
+    sf_next_env = os.path.join(sf_deep, "next-env.d.ts")
+    sf_tsinfo = os.path.join(sf_deep, "tsconfig.tsbuildinfo")
+    sf_next_dir = os.path.join(sf_deep, ".next", "types")
+    os.makedirs(sf_next_dir, exist_ok=True)
+    with open(sf_next_env, "w", encoding="utf-8") as f:
+        f.write('/// <reference path="./.next/dev/types/routes.d.ts" />\n')
+    fp_base = tickets.compute_tree_fingerprint(sf)
+    # Rewrite next-env.d.ts (as `next build` does), write tsconfig.tsbuildinfo & .next/ files, edit sibling OMS folder
+    with open(sf_next_env, "w", encoding="utf-8") as f:
+        f.write('/// <reference path="./.next/types/routes.d.ts" />\n')
+    with open(sf_tsinfo, "w", encoding="utf-8") as f:
+        f.write('{"version":"5.8"}\n')
+    with open(os.path.join(sf_next_dir, "routes.d.ts"), "w", encoding="utf-8") as f:
+        f.write("export {};\n")
+    with open(os.path.join(oms, "sibling_change.ts"), "w", encoding="utf-8") as f:
+        f.write("export const sibling = true;\n")
+    fp_after_noise = tickets.compute_tree_fingerprint(sf)
+    assert fp_after_noise == fp_base, f"tree_fp drifted on volatile artifacts / sibling edits: {fp_base} != {fp_after_noise}"
+    # Real source edit inside sf MUST still drift tree_fp (fail-closed)
+    with open(os.path.join(sf_deep, "a.ts"), "w", encoding="utf-8") as f:
+        f.write("export const x = 2;\n")
+    fp_after_src = tickets.compute_tree_fingerprint(sf)
+    assert fp_after_src != fp_base, "tree_fp failed to drift on real source edit"
+    with open(os.path.join(sf_deep, "a.ts"), "w", encoding="utf-8") as f:
+        f.write("export const x = 1;\n")
+
+    # 6. auto-approve mode: UI & risky tickets complete directly to done after QA (+ mandatory sec-check), unlocking UI lane
+    aa_db = os.path.join(tdir, "auto-approve.db")
+    # Also verify v2 -> v3 schema migration works cleanly on an existing DB
+    import sqlite3 as _sq
+    c2 = _sq.connect(aa_db)
+    c2.execute("CREATE TABLE project_config (project TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, lead_agent TEXT NOT NULL DEFAULT '', lead_pane TEXT NOT NULL DEFAULT '', lead_assigned_at REAL NOT NULL DEFAULT 0, lead_handoff_note TEXT NOT NULL DEFAULT '', gate_cmd TEXT NOT NULL DEFAULT '', sec_targets TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL)")
+    c2.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL, size TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL, accept TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL DEFAULT '', owner_pane TEXT NOT NULL DEFAULT '', claimed_at REAL NOT NULL DEFAULT 0, bounces INTEGER NOT NULL DEFAULT 0, gate_runs INTEGER NOT NULL DEFAULT 0, commit_sha TEXT NOT NULL DEFAULT '', tree_fp TEXT NOT NULL DEFAULT '', repro TEXT NOT NULL DEFAULT '', sec_checked INTEGER NOT NULL DEFAULT 0, sec_notes TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+    c2.execute("CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket_id INTEGER, event TEXT NOT NULL, from_status TEXT NOT NULL DEFAULT '', to_status TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL)")
+    c2.execute("PRAGMA user_version = 2")
+    c2.commit(); c2.close()
+    cfg_migr = tickets.get_project_config(sf, db=aa_db)
+    assert cfg_migr["auto_approve"] is False
+    tickets.set_gate(sf, "true", actor="user", db=aa_db)
+    tickets.assign_lead(sf, "@frog", pane="%5", actor="user", db=aa_db)
+    tickets.set_auto_approve(sf, True, actor="user", db=aa_db)
+    assert tickets.status_summary(sf, db=aa_db)["auto_approve"] is True
+    bm_aa = tickets.build_board_menu_args("c1", "%5", sf, db=aa_db, live_panes={"%5"})
+    assert "Auto-approve after QA: ON (turn OFF)" in bm_aa, f"board menu missing auto-approve toggle: {bm_aa}"
+
+    u1 = tickets.add_ticket(sf, "UI refactor", size="normal", lane="ui", accept="tests pass", actor="@frog", role="lead", db=aa_db)
+    u2 = tickets.add_ticket(sf, "UI risky auth", size="risky", lane="ui", accept="auth passes", actor="@frog", role="lead", db=aa_db)
+    u3 = tickets.add_ticket(sf, "UI trivial fix", size="trivial", lane="ui", accept="", actor="@frog", role="lead", db=aa_db)
+    tickets.claim_ticket(sf, u1["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
+    r_u1 = tickets.ready_qa(sf, u1["id"], actor="@mole", role="swe", db=aa_db)
+    assert r_u1["status"] == "qa", f"normal ui must still go through QA: {r_u1['status']}"
+    # Simulate QA running next build mutating next-env.d.ts before qa-pass -> must NOT drift!
+    with open(sf_next_env, "w", encoding="utf-8") as f:
+        f.write('/// <reference path="./.next/dev/types/routes.d.ts" />\n')
+    q_u1 = tickets.qa_pass(sf, u1["id"], actor="@lark", role="qa", db=aa_db)
+    assert q_u1["status"] == "done", f"auto-approve qa-pass must go straight to done: {q_u1['status']}"
+    ev_u1 = [e["event"] for e in tickets.list_events(sf, u1["id"], db=aa_db)]
+    assert "auto_approve" in ev_u1, f"missing auto_approve audit event: {ev_u1}"
+    # UI lock immediately released -> u2 can be claimed without manual approval!
+    tickets.claim_ticket(sf, u2["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
+    tickets.ready_qa(sf, u2["id"], actor="@mole", role="swe", db=aa_db)
+    # Risky ticket STILL requires sec-check even with auto-approve ON!
+    try:
+        tickets.qa_pass(sf, u2["id"], actor="@lark", role="qa", db=aa_db)
+        raise AssertionError("risky ticket passed without sec-check")
+    except tickets.TicketError as e:
+        assert "White-Hat security check" in str(e), str(e)
+    tickets.sec_check(sf, u2["id"], target="127.0.0.1", note="401/403 verified", actor="@lark", role="qa", db=aa_db)
+    q_u2 = tickets.qa_pass(sf, u2["id"], actor="@lark", role="qa", db=aa_db)
+    assert q_u2["status"] == "done", f"risky auto-approve after sec-check must go to done: {q_u2['status']}"
+    # Trivial UI with auto-approve ON goes straight to done after gate
+    tickets.claim_ticket(sf, u3["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
+    r_u3 = tickets.ready_qa(sf, u3["id"], actor="@mole", role="swe", db=aa_db)
+    assert r_u3["status"] == "done", f"trivial+ui auto-approve must go to done: {r_u3['status']}"
+    # Turning auto-approve OFF restores wait_user gate
+    tickets.set_auto_approve(sf, False, actor="user", db=aa_db)
+    u4 = tickets.add_ticket(sf, "UI manual check", size="trivial", lane="ui", accept="", actor="@frog", role="lead", db=aa_db)
+    tickets.claim_ticket(sf, u4["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
+    r_u4 = tickets.ready_qa(sf, u4["id"], actor="@mole", role="swe", db=aa_db)
+    assert r_u4["status"] == "wait_user", f"auto-approve off must restore wait_user: {r_u4['status']}"
     print("OK")
 finally:
     os.environ.pop("AGENTS_LIST", None)

@@ -7,6 +7,8 @@
   afc-collab send @name|@all TEXT...   message a peer of this project (collab must be on)
   afc-collab handoff @from [@to] [MSG] transfer unfinished work & unread inbox (e.g. when credits run dry)
   afc-collab inbox [@name|PANE]        show queued unread messages from collab.db (same project)
+  afc-collab flush [@name|PANE]        deliver stranded unread messages to idle pane(s) now
+  afc-collab tick                      watcher hook: auto-flush idle unread messages older than 3s
   afc-collab log [N]                   show last N collab messages for this project (default 20)
   afc-collab peek @name [LINES]        a peer's recent screen (same project only)
   afc-collab enter PANE                press Enter there; tmux.conf uses it so Codex takes /collab
@@ -183,6 +185,32 @@ def cmd_inbox(args):
     return 0
 
 
+def cmd_flush(args):
+    if len(args) > 1:
+        return usage()
+    if args:
+        target = scoped(args[0], "flush inbox")
+        res = collab.flush_unread(min_age=0.0, target_pane=target["pane"], project=collab.group_key(target))
+    else:
+        me = collab.find_pane(collab.list_panes(), here())
+        if not me:
+            raise collab.CollabError("this pane is not in the fleet")
+        res = collab.flush_unread(min_age=0.0, project=collab.group_key(me))
+    if not res:
+        print("nothing to flush")
+        return 0
+    for pane_id, ag, ids in res:
+        print(f"flushed {len(ids)} msg(s) ({','.join('#' + str(i) for i in ids)}) to @{ag} ({pane_id})")
+    return 0
+
+
+def cmd_tick(args):
+    if args:
+        return usage()
+    collab.flush_unread(min_age=3.0)
+    return 0
+
+
 def cmd_log(args):
     if len(args) > 1 or (args and not (args[0].isdigit() and 1 <= int(args[0]) <= 100)):
         raise collab.CollabError("N must be a number from 1 to 100")
@@ -235,6 +263,10 @@ def main(argv):
         return cmd_handoff(args)
     if cmd == "inbox":
         return cmd_inbox(args)
+    if cmd == "flush":
+        return cmd_flush(args)
+    if cmd == "tick":
+        return cmd_tick(args)
     if cmd == "log":
         return cmd_log(args)
     if cmd == "peek":
