@@ -471,14 +471,25 @@ rm_cfg = tickets.resolve_role_models('$REPO')
 assert rm_cfg['lead']['spec'] == 'agy:neon' and rm_cfg['lead']['pane_what'] == 'agy-bypass' and rm_cfg['lead']['model'] == 'gemini-4-neon-xhigh' and rm_cfg['lead']['cli_effort'] == '' and rm_cfg['lead']['effort'] == 'xhigh'
 assert rm_cfg['swe']['spec'] == 'agy:carbon' and rm_cfg['swe']['pane_what'] == 'agy-bypass' and rm_cfg['swe']['model'] == 'gemini-4-carbon-medium' and rm_cfg['swe']['cli_effort'] == '' and rm_cfg['swe']['effort'] == 'medium'
 assert rm_cfg['qa']['spec'] == 'codex:astra' and rm_cfg['qa']['pane_what'] == 'codex-bypass' and rm_cfg['qa']['model'] == 'gpt-6.2-astra' and rm_cfg['qa']['cli_effort'] == 'xhigh'
-# Provider-qualified specs + bare aliases + GitHub Copilot + Claude rolling latest aliases
+# Provider-qualified specs + bare aliases + GitHub Copilot + Claude rolling latest aliases (all bypass by default)
 assert tickets.parse_role_model_spec('neon') == ('agy-bypass', 'gemini-4-neon-high', 'agy:neon')
 assert tickets.parse_role_model_spec('gemini:argon') == ('gemini-bypass', 'gemini-4-argon', 'gemini:argon')
-assert tickets.parse_role_model_spec('claude:opus') == ('claude', 'opus', 'claude:opus')
+assert tickets.parse_role_model_spec('claude:opus') == ('bypass', 'opus', 'claude:opus')
 assert tickets.parse_role_model_spec('copilot:opus') == ('copilot-bypass', 'claude-opus-5.5', 'copilot:opus')
 assert tickets.parse_role_model_spec('copilot:neon') == ('copilot-bypass', 'gemini-4-neon', 'copilot:neon')
+# Every role family, pinned spec, and bare provider defaults to bypass (explicit -plan still honored)
+for _k, _v in tickets.ROLE_MODEL_FAMILIES.items():
+    assert _v[0] == 'bypass' or _v[0].endswith('-bypass'), f'non-bypass family {_k}: {_v}'
+for _k, _v in tickets.ROLE_MODEL_PINNED.items():
+    assert _v[0] == 'bypass' or _v[0].endswith('-bypass'), f'non-bypass pinned {_k}: {_v}'
+for _tool in tickets.VALID_SPAWN_TOOLS:
+    _pw, _, _ = tickets.parse_role_model_spec(_tool)
+    assert _pw == ('bypass' if _tool == 'claude' else f'{_tool}-bypass'), f'bare {_tool} -> {_pw}'
+assert tickets.parse_role_model_spec('claude-plan')[0] == 'plan'
+assert tickets.parse_role_model_spec('agy-plan')[0] == 'agy-plan'
+assert tickets.describe_role_model_spec('claude:opus-4.8')['provider'] == 'claude'
 assert tickets.apply_role_effort('agy-bypass', 'gemini-4-carbon-high', 'xhigh') == ('gemini-4-carbon-high', '')
-assert tickets.apply_role_effort('claude', 'opus', 'max') == ('opus', 'max')
+assert tickets.apply_role_effort('bypass', 'opus', 'max') == ('opus', 'max')
 assert tickets.apply_role_effort('codex-bypass', 'gpt-6.2-astra', 'max') == ('gpt-6.2-astra', 'xhigh')
 assert tickets.apply_role_effort('copilot-bypass', 'claude-opus-5.5', 'high') == ('claude-opus-5.5', '')
 # Dynamic always-latest test: newer versions in provider catalogs auto-promote without code changes

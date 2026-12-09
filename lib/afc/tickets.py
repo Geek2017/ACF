@@ -45,10 +45,10 @@ ROLE_MODEL_FAMILIES = {
     "agy:opus": ("agy-bypass", "agy", "opus", "agy:opus", "claude-opus-5-5-high"),
     "agy:sonnet": ("agy-bypass", "agy", "sonnet", "agy:sonnet", "claude-sonnet-5-5-high"),
     # Claude Code (claude) — rolling CLI alias (`opus`/`sonnet`/`fable`/`haiku`) + live latest ID from ~/.claude.json
-    "claude:opus": ("claude", "claude", "opus", "claude:opus", "claude-opus-5-5"),
-    "claude:sonnet": ("claude", "claude", "sonnet", "claude:sonnet", "claude-sonnet-5-5"),
-    "claude:fable": ("claude", "claude", "fable", "claude:fable", "claude-fable-5-2"),
-    "claude:haiku": ("claude", "claude", "haiku", "claude:haiku", "claude-haiku-5-5"),
+    "claude:opus": ("bypass", "claude", "opus", "claude:opus", "claude-opus-5-5"),
+    "claude:sonnet": ("bypass", "claude", "sonnet", "claude:sonnet", "claude-sonnet-5-5"),
+    "claude:fable": ("bypass", "claude", "fable", "claude:fable", "claude-fable-5-2"),
+    "claude:haiku": ("bypass", "claude", "haiku", "claude:haiku", "claude-haiku-5-5"),
     # Codex (codex) — live from ~/.codex/models_cache.json
     "codex:sol": ("codex-bypass", "codex", "sol", "codex:sol", "gpt-6.2-sol"),
     "codex:astra": ("codex-bypass", "codex", "astra", "codex:astra", "gpt-6.2-astra"),
@@ -115,9 +115,9 @@ ROLE_MODEL_SHORTCUTS = {
 
 # Explicit pinned legacy specs that bypass latest-family resolution when named verbatim
 ROLE_MODEL_PINNED = {
-    "claude:opus-4.8": ("claude", "claude-opus-4-8", "claude:opus-4.8"),
-    "opus-4.8": ("claude", "claude-opus-4-8", "claude:opus-4.8"),
-    "claude-opus-4-8": ("claude", "claude-opus-4-8", "claude:opus-4.8"),
+    "claude:opus-4.8": ("bypass", "claude-opus-4-8", "claude:opus-4.8"),
+    "opus-4.8": ("bypass", "claude-opus-4-8", "claude:opus-4.8"),
+    "claude-opus-4-8": ("bypass", "claude-opus-4-8", "claude:opus-4.8"),
     "gpt-6.2-sol": ("codex-bypass", "gpt-6.2-sol", "codex:gpt-6.2-sol"),
     "gpt-6.2-astra": ("codex-bypass", "gpt-6.2-astra", "codex:gpt-6.2-astra"),
     "gpt-6-astra": ("codex-bypass", "gpt-6-astra", "codex:gpt-6-astra"),
@@ -2124,7 +2124,7 @@ def describe_role_model_spec(spec, effort="default", refresh=False):
         eff_model, cli_effort = apply_role_effort(pane_what, pinned_id, effort)
         return {
             "spec": canon,
-            "provider": pane_what.split("-", 1)[0],
+            "provider": "claude" if pane_what in ("claude", "bypass", "plan") else pane_what.split("-", 1)[0],
             "family": "",
             "pane_what": pane_what,
             "base_model": pinned_id,
@@ -2157,12 +2157,12 @@ def describe_role_model_spec(spec, effort="default", refresh=False):
         )
     if mp and not _MODEL_ID_RE.match(mp):
         raise TicketError(f"invalid model id '{mp}' (allowed: letters, digits, . _ : / -)")
-    if base_tool == "claude" and suffix == "-bypass":
+    if suffix == "-plan":
+        pane_what = "plan" if base_tool == "claude" else f"{base_tool}-plan"
+    elif base_tool == "claude":
         pane_what = "bypass"
-    elif base_tool == "claude" and suffix == "-plan":
-        pane_what = "plan"
     else:
-        pane_what = f"{base_tool}{suffix}"
+        pane_what = f"{base_tool}-bypass"
     canon = f"{base_tool}{suffix}:{mp}" if mp else f"{base_tool}{suffix}"
     rolling = base_tool == "claude" and mp.lower() in _CLAUDE_ROLLING_ALIASES
     latest_id = latest_model_for_family("claude", mp.lower(), fallback=mp, refresh=refresh) if rolling else mp
@@ -2185,7 +2185,7 @@ def parse_role_model_spec(spec, refresh=False):
 
     Examples:
       'agy:neon'       -> ('agy-bypass', '<latest gemini-*-neon-high>', 'agy:neon')
-      'claude:opus'    -> ('claude', 'opus', 'claude:opus')   # native Claude rolling latest alias
+      'claude:opus'    -> ('bypass', 'opus', 'claude:opus')   # native Claude rolling latest alias
       'codex:astra'    -> ('codex-bypass', '<latest gpt-*-astra>', 'codex:astra')
       'copilot:opus'   -> ('copilot-bypass', '<latest claude-opus-*>', 'copilot:opus')
     """
