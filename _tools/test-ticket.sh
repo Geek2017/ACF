@@ -29,6 +29,8 @@ ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 600; }
 
 export AFC_TICKETS_DB="$T/tickets.db"
+export AGENTS_SETTINGS="$T/test-settings"
+: > "$AGENTS_SETTINGS"
 unset XDG_STATE_HOME AFC_LIVE_PANES
 
 REPO="$T/repo"
@@ -932,6 +934,34 @@ try:
     with open(os.path.join(sf_deep, "a.ts"), "w", encoding="utf-8") as f:
         f.write("export const x = 1;\n")
 
+    # 5b. Non-JS runtime artifacts (Laravel logs/cache, Playwright/coverage) + .afc-fpignore ignored; real PHP edits drift
+    sf_api = os.path.join(sf, "3burton-three-api")
+    os.makedirs(os.path.join(sf_api, "storage", "logs"), exist_ok=True)
+    os.makedirs(os.path.join(sf_api, "storage", "framework", "views"), exist_ok=True)
+    os.makedirs(os.path.join(sf_api, "bootstrap", "cache"), exist_ok=True)
+    os.makedirs(os.path.join(sf, "playwright-report"), exist_ok=True)
+    os.makedirs(os.path.join(sf, "coverage"), exist_ok=True)
+    fp_pre_php = tickets.compute_tree_fingerprint(sf)
+    open(os.path.join(sf_api, "storage", "logs", "laravel.log"), "w").write("2026-12-09 INFO\n")
+    open(os.path.join(sf_api, "storage", "framework", "views", "compiled.php"), "w").write("<?php echo 1;\n")
+    open(os.path.join(sf_api, "bootstrap", "cache", "packages.php"), "w").write("<?php return [];\n")
+    open(os.path.join(sf, "playwright-report", "index.html"), "w").write("<html>ok</html>\n")
+    open(os.path.join(sf, "coverage", "lcov.info"), "w").write("SF:a.ts\n")
+    assert tickets.compute_tree_fingerprint(sf) == fp_pre_php, "Laravel/Playwright/coverage runtime artifacts drifted tree_fp"
+    # Custom .afc-fpignore pattern ignores matching generated files without hiding real source
+    open(os.path.join(sf, ".afc-fpignore"), "w").write("# custom build noise\ngenerated-schema.json\ntmp-out/\n")
+    fp_with_ignore = tickets.compute_tree_fingerprint(sf)
+    open(os.path.join(sf, "generated-schema.json"), "w").write('{"v":1}\n')
+    os.makedirs(os.path.join(sf, "tmp-out"), exist_ok=True)
+    open(os.path.join(sf, "tmp-out", "dump.txt"), "w").write("x\n")
+    assert tickets.compute_tree_fingerprint(sf) == fp_with_ignore, ".afc-fpignore patterns did not suppress drift"
+    # Real PHP source file edit MUST still drift tree_fp
+    os.makedirs(os.path.join(sf_api, "app"), exist_ok=True)
+    open(os.path.join(sf_api, "app", "Controller.php"), "w").write("<?php class C {}\n")
+    assert tickets.compute_tree_fingerprint(sf) != fp_with_ignore, "real PHP source file failed to drift tree_fp"
+    os.remove(os.path.join(sf_api, "app", "Controller.php"))
+    os.remove(os.path.join(sf, ".afc-fpignore"))
+
     # 6. auto-approve mode: UI & risky tickets complete directly to done after QA (+ mandatory sec-check), unlocking UI lane
     aa_db = os.path.join(tdir, "auto-approve.db")
     # Also verify v2 -> v3 schema migration works cleanly on an existing DB
@@ -987,6 +1017,34 @@ try:
     tickets.claim_ticket(sf, u4["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
     r_u4 = tickets.ready_qa(sf, u4["id"], actor="@mole", role="swe", db=aa_db)
     assert r_u4["status"] == "wait_user", f"auto-approve off must restore wait_user: {r_u4['status']}"
+
+    # 6b. Global ticket-auto-approve default + per-project inherit / override
+    gset = os.path.join(tdir, "global-aa-settings")
+    prev_set = os.environ.get("AGENTS_SETTINGS")
+    os.environ["AGENTS_SETTINGS"] = gset
+    try:
+        g_db = os.path.join(tdir, "global-aa.db")
+        tickets.set_auto_approve(sf, True, actor="user", db=g_db, global_scope=True)
+        # New project row inherits global ON automatically
+        cfg_new = tickets.get_project_config(oms, db=g_db)
+        assert cfg_new["auto_approve"] is True and cfg_new["auto_approve_source"] == "global", cfg_new
+        # Per-project OFF overrides global ON
+        cfg_off = tickets.set_auto_approve(oms, False, actor="user", db=g_db)
+        assert cfg_off["auto_approve"] is False and cfg_off["auto_approve_source"] == "project", cfg_off
+        # Per-project inherit restores global ON
+        cfg_inh = tickets.set_auto_approve(oms, "inherit", actor="user", db=g_db)
+        assert cfg_inh["auto_approve"] is True and cfg_inh["auto_approve_source"] == "global", cfg_inh
+        # --global inherit is refused fail-closed
+        try:
+            tickets.set_auto_approve(sf, "inherit", actor="user", db=g_db, global_scope=True)
+            raise AssertionError("global inherit should have failed")
+        except tickets.TicketError:
+            pass
+    finally:
+        if prev_set is None:
+            os.environ.pop("AGENTS_SETTINGS", None)
+        else:
+            os.environ["AGENTS_SETTINGS"] = prev_set
     print("OK")
 finally:
     os.environ.pop("AGENTS_LIST", None)

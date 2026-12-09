@@ -45,6 +45,7 @@
 #hot-reload on        # Localhost Dev Ops: keep watch/HMR/--reload & reload localhost services on edit (on | off; override per-project in project-modes.json)
 #local-first on       # Localhost first: a visible change goes to the localhost dev server; commit/push only after you confirm it there (on | off; override per-project in project-modes.json)
 #plan-execute on      # Execution flow: plan/analyze internally, then auto-execute without mid-way approval prompts (on | off; override per-project in project-modes.json)
+#ticket-auto-approve off  # Ticket workflow: fallback auto-approve after QA (+ risky sec-check) when project inherits (off | on; override via afc-ticket auto-approve or Alt+B -> a)
 #security-fence on    # Security fence: never guess; ask first and hard-stop work whenever unclear or risky (on | off; override per-project in project-modes.json)
 #lead-model agy:neon      # Default LEAD provider:model — always resolves latest (agy:neon, agy:carbon, claude:opus, codex:astra, gemini:argon, copilot:opus...)
 #lead-effort xhigh        # Default LEAD reasoning effort (default | low | medium | high | xhigh | max; override per-project in Alt+M Config)

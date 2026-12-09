@@ -4,6 +4,7 @@ Stores tickets, project config (on/off toggle, Lead assignment + handoff, fail-c
 command), and append-only audit events in a durable ext4 SQLite DB (WAL + BEGIN IMMEDIATE)
 shared across all CLI providers and Antigravity multi-home panes.
 """
+import fnmatch
 import hashlib
 import json
 import os
@@ -435,6 +436,29 @@ def _init_schema(conn):
         raise
 
 
+def _global_auto_approve():
+    """Global fallback from ~/.config/agents/settings (`ticket-auto-approve on|off`, default off)."""
+    try:
+        import state as afc_state  # noqa: PLC0415
+        val = (afc_state.load_settings().get("ticket-auto-approve") or "").strip().lower()
+        return val in ("on", "1", "true", "yes")
+    except (ImportError, OSError):
+        return False
+
+
+def _effective_auto_approve(cfg_row):
+    """Resolve tri-state auto_approve: 1=on, 0=off, -1=inherit global ticket-auto-approve."""
+    raw = cfg_row["auto_approve"]
+    if isinstance(raw, bool):
+        return raw
+    val = int(raw)
+    if val == 1:
+        return True
+    if val == 0:
+        return False
+    return _global_auto_approve()
+
+
 def _row_dict(row):
     if row is None:
         return None
@@ -445,9 +469,13 @@ def _row_dict(row):
                 d[jkey] = json.loads(d[jkey])
             except ValueError:
                 d[jkey] = []
-    for bkey in ("enabled", "sec_checked", "auto_approve"):
+    for bkey in ("enabled", "sec_checked"):
         if bkey in d:
             d[bkey] = bool(d[bkey])
+    if "auto_approve" in d:
+        raw_aa = d["auto_approve"]
+        d["auto_approve"] = _effective_auto_approve(d)
+        d["auto_approve_source"] = "project" if (isinstance(raw_aa, bool) or int(raw_aa) in (0, 1)) else "global"
     return d
 
 
@@ -455,7 +483,7 @@ def _ensure_project_row(conn, proj, now):
     row = conn.execute("SELECT * FROM project_config WHERE project = ?", (proj,)).fetchone()
     if row is None:
         conn.execute(
-            "INSERT INTO project_config (project, enabled, updated_at) VALUES (?, 1, ?)",
+            "INSERT INTO project_config (project, enabled, auto_approve, updated_at) VALUES (?, 1, -1, ?)",
             (proj, now),
         )
         row = conn.execute("SELECT * FROM project_config WHERE project = ?", (proj,)).fetchone()
@@ -519,37 +547,104 @@ def _git(cwd, args, text=True, timeout=15):
     return r.stdout
 
 
-VOLATILE_ARTIFACT_NAMES = frozenset(("next-env.d.ts", ".DS_Store", "Thumbs.db"))
-VOLATILE_ARTIFACT_SUFFIXES = (".tsbuildinfo", ".pyc", ".pyo")
+VOLATILE_ARTIFACT_NAMES = frozenset((
+    "next-env.d.ts", "nuxt.d.ts", ".DS_Store", "Thumbs.db",
+    ".eslintcache", ".stylelintcache",
+))
+VOLATILE_ARTIFACT_SUFFIXES = (".tsbuildinfo", ".pyc", ".pyo", ".log", ".pid", ".lcov")
 VOLATILE_ARTIFACT_DIRS = frozenset((
     ".next", ".nuxt", ".svelte-kit", ".turbo", ".vite", ".parcel-cache",
     ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".phpunit.cache", ".playwright-report", "playwright-report",
+    "test-results", "coverage", ".nyc_output",
 ))
+VOLATILE_ARTIFACT_SUBPATHS = (
+    ("storage", "logs"),
+    ("storage", "framework", "cache"),
+    ("storage", "framework", "sessions"),
+    ("storage", "framework", "views"),
+    ("bootstrap", "cache"),
+)
+MAX_FPIGNORE_PATTERNS = 100
 
 
-def _is_volatile_artifact(rel_path):
-    """True for auto-generated build/typegen/cache artifacts rewritten by QA builds without source edits."""
+def _load_fpignore_patterns(cwd):
+    """Load optional bounded glob patterns from .afc-fpignore in cwd or project_root(cwd)."""
+    patterns = []
+    seen = set()
+    roots = [os.path.realpath(os.path.expanduser(cwd))]
+    try:
+        pr = project_root(cwd)
+        if pr and pr not in roots:
+            roots.append(pr)
+    except TicketError:
+        pass
+    for root in roots:
+        fp = os.path.join(root, ".afc-fpignore")
+        if not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or line in seen:
+                        continue
+                    seen.add(line)
+                    patterns.append(line)
+                    if len(patterns) >= MAX_FPIGNORE_PATTERNS:
+                        return tuple(patterns)
+        except OSError:
+            continue
+    return tuple(patterns)
+
+
+def _matches_subpath(dir_parts, subpath):
+    n = len(subpath)
+    if len(dir_parts) < n:
+        return False
+    for i in range(len(dir_parts) - n + 1):
+        if tuple(dir_parts[i : i + n]) == subpath:
+            return True
+    return False
+
+
+def _is_volatile_artifact(rel_path, extra_patterns=()):
+    """True for auto-generated build/typegen/cache/runtime artifacts rewritten by QA without source edits."""
     norm = (rel_path or "").replace("\\", "/").strip("/")
     if not norm:
         return False
     parts = norm.split("/")
-    if any(seg in VOLATILE_ARTIFACT_DIRS for seg in parts[:-1]):
+    dir_parts = parts[:-1]
+    if any(seg in VOLATILE_ARTIFACT_DIRS for seg in dir_parts):
+        return True
+    if any(_matches_subpath(dir_parts, sp) for sp in VOLATILE_ARTIFACT_SUBPATHS):
         return True
     base = parts[-1]
     if base in VOLATILE_ARTIFACT_NAMES or base in VOLATILE_ARTIFACT_DIRS:
         return True
-    return base.endswith(VOLATILE_ARTIFACT_SUFFIXES)
+    if base.endswith(VOLATILE_ARTIFACT_SUFFIXES):
+        return True
+    for pat in extra_patterns:
+        p = pat.replace("\\", "/").lstrip("/")
+        if p.endswith("/"):
+            pref = p.rstrip("/")
+            if norm == pref or norm.startswith(pref + "/") or f"/{pref}/" in f"/{norm}":
+                return True
+        elif fnmatch.fnmatch(norm, p) or fnmatch.fnmatch(base, p):
+            return True
+    return False
 
 
 def compute_tree_fingerprint(cwd):
     """Deterministic sha256 of scoped `git diff HEAD --binary` plus sorted untracked non-ignored files,
-    excluding volatile build/typegen artifacts (next-env.d.ts, *.tsbuildinfo, .next/, __pycache__/)."""
+    excluding volatile build/typegen/runtime artifacts and optional .afc-fpignore globs."""
     h = hashlib.sha256()
+    extra = _load_fpignore_patterns(cwd)
     raw_tracked = _git(cwd, ["diff", "HEAD", "--name-only", "--no-renames", "--relative", "-z", "--", "."], text=False)
     tracked_paths = sorted(
         p.decode("utf-8", errors="surrogateescape")
         for p in raw_tracked.split(b"\0")
-        if p and not _is_volatile_artifact(p.decode("utf-8", errors="surrogateescape"))
+        if p and not _is_volatile_artifact(p.decode("utf-8", errors="surrogateescape"), extra)
     )
     h.update(b"DIFF\0")
     for i in range(0, len(tracked_paths), 200):
@@ -560,7 +655,7 @@ def compute_tree_fingerprint(cwd):
     raw_untracked = _git(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], text=False)
     paths = sorted(
         p for p in raw_untracked.split(b"\0")
-        if p and not _is_volatile_artifact(p.decode("utf-8", errors="surrogateescape"))
+        if p and not _is_volatile_artifact(p.decode("utf-8", errors="surrogateescape"), extra)
     )
     for rel_b in paths:
         rel = rel_b.decode("utf-8", errors="surrogateescape")
@@ -712,24 +807,42 @@ def set_enabled(cwd, enabled, actor="", db=None):
             raise
 
 
-def set_auto_approve(cwd, enabled, actor="user", db=None):
-    """Enable/disable per-project auto-approve after QA pass (still enforces QA + risky sec-check)."""
+def set_auto_approve(cwd, enabled, actor="user", db=None, global_scope=False):
+    """Enable/disable/inherit auto-approve after QA pass (still enforces QA + risky sec-check).
+
+    enabled: True (on), False (off), or None / 'inherit' (inherit global ticket-auto-approve).
+    global_scope=True writes `ticket-auto-approve on|off` to ~/.config/agents/settings.
+    """
+    is_inherit = enabled is None or (isinstance(enabled, str) and enabled.strip().lower() == "inherit")
+    if global_scope:
+        if is_inherit:
+            raise TicketError("--global auto-approve requires 'on' or 'off' (not 'inherit')")
+        want = bool(enabled)
+        try:
+            import state as afc_state  # noqa: PLC0415
+            afc_state.save_setting("ticket-auto-approve", "on" if want else "off")
+        except (ImportError, OSError) as e:
+            raise TicketError(f"failed to save global ticket-auto-approve setting: {e}") from e
+        return {"scope": "global", "auto_approve": want, "auto_approve_source": "global"}
+
     proj = project_root(cwd)
     now = time.time()
-    val = 1 if enabled else 0
+    val = -1 if is_inherit else (1 if enabled else 0)
+    to_lbl = "inherit" if val == -1 else ("on" if val == 1 else "off")
     with _connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             cfg = _ensure_project_row(conn, proj, now)
-            prev = bool(cfg["auto_approve"])
+            prev_raw = int(cfg["auto_approve"])
+            prev_lbl = "inherit" if prev_raw not in (0, 1) else ("on" if prev_raw == 1 else "off")
             conn.execute(
                 "UPDATE project_config SET auto_approve = ?, updated_at = ? WHERE project = ?",
                 (val, now, proj),
             )
             _log_event(
                 conn, proj, None, "set_auto_approve",
-                from_status="on" if prev else "off",
-                to_status="on" if val else "off",
+                from_status=prev_lbl,
+                to_status=to_lbl,
                 actor=actor, role="user", now=now,
             )
             row = conn.execute("SELECT * FROM project_config WHERE project = ?", (proj,)).fetchone()
@@ -1121,6 +1234,7 @@ def status_summary(cwd, db=None):
         "gate_cmd": cfg["gate_cmd"],
         "sec_targets": cfg.get("sec_targets") or [],
         "auto_approve": bool(cfg.get("auto_approve")),
+        "auto_approve_source": cfg.get("auto_approve_source") or "project",
         "devs": cfg.get("devs") or [],
         "counts": counts,
     }
@@ -1396,7 +1510,7 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
                 raise TicketError(f"gate failed (rc={rc}, attempt {new_runs}/{MAX_GATE_RUNS}): {tail}")
 
             cfg_now = _ensure_project_row(conn, proj, now2)
-            auto_app = bool(cfg_now["auto_approve"])
+            auto_app = _effective_auto_approve(cfg_now)
             target_status = _next_status_after_gate(size, lane, auto_approve=auto_app)
             conn.execute(
                 """
@@ -1460,7 +1574,7 @@ def inline_fix(cwd, ticket_id, actor="", role="lead", workdir=None, gate_runner=
         if row["size"] != "trivial":
             raise TicketError("Lead inline-fix refused: only 'trivial' tickets allowed; route to SWE")
         lane = row["lane"]
-        auto_app = bool(cfg["auto_approve"])
+        auto_app = _effective_auto_approve(cfg)
 
     files, total_lines = _working_tree_diff_stats(wdir)
     if not files:
@@ -1678,7 +1792,7 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
                 raise TicketError(
                     f"risky ticket #{ticket_id} requires White-Hat security check first (run 'afc-ticket sec-check {ticket_id} --target <host> --note \"...\"')"
                 )
-            auto_app = bool(cfg["auto_approve"])
+            auto_app = _effective_auto_approve(cfg)
             target = _next_status_after_qa_pass(row["size"], row["lane"], auto_approve=auto_app)
             conn.execute(
                 "UPDATE tickets SET status = ?, sec_checked = ?, sec_notes = ?, updated_at = ? WHERE id = ? AND project = ?",

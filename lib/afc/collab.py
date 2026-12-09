@@ -1225,6 +1225,23 @@ def _credits_hint(name, reason):
 
 MAX_FLUSH_ATTEMPTS = 3
 FLUSH_COOLDOWN = 8.0
+HOOKLESS_INLINE_MAX = 1800
+
+
+def _has_prompt_hook(pane):
+    """True for CLIs with an ACF prompt hook that drains collab.db pointers (all except OpenCode)."""
+    return agent_tool(pane.get("pid", "")) != "OpenCode"
+
+
+def _format_hookless_inline(msgs):
+    """Format full bounded inline text for hookless CLIs (OpenCode) that cannot drain #id pointers."""
+    parts = []
+    for m in msgs:
+        parts.append(f"[collab from @{m['from_agent']}] {_flat(m['body'])}")
+    combined = " | ".join(parts)
+    if len(combined) > HOOKLESS_INLINE_MAX:
+        combined = combined[:HOOKLESS_INLINE_MAX].rstrip() + "… (run `afc-collab log` for full text)"
+    return combined
 
 
 def _flush_state_path():
@@ -1358,15 +1375,18 @@ def flush_unread(min_age=3.0, target_pane="", project=""):
                 continue
             screen = _pane_tail(p["pane"])
             flat_first = _flat(lead_msg["body"])
-            inline = len(msgs) == 1 and len(flat_first) <= WAKE_INLINE_MAX
-            if inline:
+            hookless = not _has_prompt_hook(p)
+            inline = hookless or (len(msgs) == 1 and len(flat_first) <= WAKE_INLINE_MAX)
+            if hookless:
+                wake = _format_hookless_inline(msgs)
+            elif inline:
                 wake = f"[collab from @{lead_msg['from_agent']}] {flat_first}"
             else:
                 extra = f" (+{len(msgs) - 1} more)" if len(msgs) > 1 else ""
                 wake = f"[collab #{lead_msg['id']} from @{lead_msg['from_agent']}]{extra} {flat_first[:110].rstrip()}…"
             if _deliver(p, wake, screen, pointer=not inline):
                 if inline:
-                    mark_delivered([lead_msg["id"]])
+                    mark_delivered([m["id"] for m in msgs] if hookless else [lead_msg["id"]])
                     fst.pop(key, None)
                 else:
                     fst[key] = {"n": attempts + 1, "ts": now}
@@ -1411,14 +1431,17 @@ def send(from_pane, target, text, auto_on=False, one_shot=False, skipped=None):
             set_collab(me, panes, True)
             me["collab"], me["count"] = "on", "0"
         proj = group_key(me)
-        inline = len(flat_text) <= WAKE_INLINE_MAX
+        short_inline = len(flat_text) <= WAKE_INLINE_MAX
         for p in targets:
             msg_id = enqueue(proj, me["agent"], me["pane"], p["agent"], p["pane"], raw_body, status="unread")
-            wake = (
-                f"[collab from @{me['agent']}] {flat_text}"
-                if inline else
-                f"[collab #{msg_id} from @{me['agent']}] {flat_text[:120].rstrip()}…"
-            )
+            hookless = not _has_prompt_hook(p)
+            inline = short_inline or hookless
+            if hookless and not short_inline:
+                wake = _format_hookless_inline([{"from_agent": me["agent"], "body": raw_body}])
+            elif inline:
+                wake = f"[collab from @{me['agent']}] {flat_text}"
+            else:
+                wake = f"[collab #{msg_id} from @{me['agent']}] {flat_text[:120].rstrip()}…"
             if _deliver(p, wake, screens[p["pane"]], pointer=not inline) and inline:
                 mark_delivered([msg_id])
         _count_messages(me, panes, used + len(targets))

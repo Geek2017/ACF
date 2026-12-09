@@ -135,6 +135,7 @@ CONFIG_SCHEMA = [
     ("hot-reload", "Fallback localhost dev hot-reload when project inherits", ["on", "off"], "on"),
     ("local-first", "Fallback: show changes on localhost, commit/push after your OK", ["on", "off"], "on"),
     ("plan-execute", "Fallback: plan/analyze then auto-execute without approval stalls", ["on", "off"], "on"),
+    ("ticket-auto-approve", "Fallback: auto-approve tickets after QA (+ risky sec-check) when project inherits", ["off", "on"], "off"),
     ("security-fence", "Fallback: no guessing — ask first and hard-stop if unclear", ["on", "off"], "on"),
     ("lead-model", "Fallback default LEAD provider:model (agy/claude/codex/gemini/copilot)", ROLE_MODEL_CHOICES, "agy:neon"),
     ("lead-effort", "Fallback default LEAD reasoning effort (default/low/medium/high/xhigh/max)", ROLE_EFFORT_CHOICES, "xhigh"),

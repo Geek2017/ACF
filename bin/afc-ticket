@@ -3,7 +3,7 @@
 
 Usage:
   afc-ticket on | off                                              enable/disable workflow for project
-  afc-ticket auto-approve on | off                                 auto-approve tickets after QA pass (no wait_user stall)
+  afc-ticket auto-approve on | off | inherit [--global]            auto-approve tickets after QA pass (project or global default)
   afc-ticket set-gate "<cmd>"                                      configure fail-closed gate command
   afc-ticket set-targets <host...> | --clear                       allowlist owned hosts for QA White-Hat probes
   afc-ticket devs [set <dev...> | clear | show]                    set/show project dev roster (1 dev = solo auto-assign)
@@ -118,11 +118,12 @@ def _print_status(s):
     c = s["counts"]
     state = "ON" if s["enabled"] else "OFF"
     auto_app = "ON" if s.get("auto_approve") else "OFF"
+    auto_src = s.get("auto_approve_source") or "project"
     lead = s["lead_agent"] or "(unassigned)"
     gate = s["gate_cmd"] or "(not set — fail-closed)"
     targets = ", ".join(s.get("sec_targets") or []) or "(local only)"
     print(f"Project:  {s['project']}")
-    print(f"Workflow: {state}  |  AutoApprove: {auto_app}  |  Lead: {lead}  |  Gate: {gate}")
+    print(f"Workflow: {state}  |  AutoApprove: {auto_app} ({auto_src})  |  Lead: {lead}  |  Gate: {gate}")
     print(f"Devs:     {_fmt_devs(s.get('devs'))}")
     print(f"SecTgts:  {targets}")
     print(
@@ -160,7 +161,8 @@ def _build_parser():
         sp.add_argument("--actor", default="user")
 
     sp_aa = sub.add_parser("auto-approve", parents=[common])
-    sp_aa.add_argument("state", choices=("on", "off"))
+    sp_aa.add_argument("state", choices=("on", "off", "inherit"))
+    sp_aa.add_argument("--global", action="store_true", dest="global_scope")
     sp_aa.add_argument("--actor", default="user")
 
     sp_gate = sub.add_parser("set-gate", parents=[common])
@@ -415,12 +417,20 @@ def main(argv):
             if notify:
                 _notify_tmux(f"Ticket workflow OFF ({os.path.basename(res['project'])})", 2500)
         elif cmd == "auto-approve":
-            want = ns.state == "on"
-            res = tickets.set_auto_approve(cwd, want, actor=ns.actor, db=db)
+            want = None if ns.state == "inherit" else (ns.state == "on")
+            res = tickets.set_auto_approve(
+                cwd, want, actor=ns.actor, db=db, global_scope=bool(getattr(ns, "global_scope", False)),
+            )
             lbl = "ON" if res["auto_approve"] else "OFF"
-            _out(res, as_json, lambda d: print(f"auto-approve {lbl} ({d['project']})"))
-            if notify:
-                _notify_tmux(f"Ticket auto-approve {lbl} ({os.path.basename(res['project'])})", 2500)
+            if res.get("scope") == "global":
+                _out(res, as_json, lambda d: print(f"global ticket-auto-approve {lbl}"))
+                if notify:
+                    _notify_tmux(f"Global ticket auto-approve {lbl}", 2500)
+            else:
+                src = res.get("auto_approve_source") or "project"
+                _out(res, as_json, lambda d: print(f"auto-approve {lbl} ({src}: {d['project']})"))
+                if notify:
+                    _notify_tmux(f"Ticket auto-approve {lbl} ({os.path.basename(res['project'])})", 2500)
         elif cmd == "set-gate":
             res = tickets.set_gate(cwd, ns.gate_cmd, actor=ns.actor, db=db)
             _out(res, as_json, lambda d: print(f"gate_cmd = {d['gate_cmd'] or '(cleared)'}"))

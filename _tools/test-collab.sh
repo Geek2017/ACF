@@ -1165,6 +1165,38 @@ assert res == [], res
 assert collab.peek_inbox("%99999", project="dead-proj") == [], "dead pane unread row was not expired"
 PY
 
+# Hookless CLI (OpenCode) receives full bounded inline body on long (>160 char) messages and marks delivered immediately
+TMUX="$SP,1,0" python3 -I -B - "$HERE/lib/afc" "$B" "$nb" "$T/projA" <<'PY' && ok "hookless CLI (OpenCode) delivers long stranded message inline and marks delivered (no pointer loop)" || bad "hookless long flush"
+import sys
+sys.path.insert(0, sys.argv[1])
+import collab
+pane_b, name_b, proj_a = sys.argv[2], sys.argv[3], sys.argv[4]
+long_body = "OPENCODE_FULL_START_" + ("Q" * 240) + "_OPENCODE_FULL_END"
+typed = []
+orig_tool = collab.agent_tool
+orig_deliver = collab._deliver
+try:
+    collab.agent_tool = lambda pid: "OpenCode"
+    def fake_deliver(pane, wake, screen, pointer):
+        typed.append((wake, pointer))
+        return True
+    collab._deliver = fake_deliver
+    # Expire any leftover rows for pane_b first
+    collab._expire_pane_unread(pane_b)
+    p_obj = collab.find_pane(collab.list_panes(), pane_b)
+    assert p_obj, f"pane {pane_b} not found in test tmux"
+    proj_key = collab.group_key(p_obj)
+    collab.enqueue(proj_key, "lead", "%0", name_b, pane_b, long_body, status="unread")
+    res = collab.flush_unread(min_age=0.0, target_pane=pane_b, project=proj_key)
+    assert len(res) == 1, res
+    assert len(typed) == 1 and typed[0][1] is False, typed
+    assert "OPENCODE_FULL_START_" in typed[0][0] and "_OPENCODE_FULL_END" in typed[0][0], typed[0][0]
+    assert collab.peek_inbox(pane_b, project=proj_key) == [], "OpenCode long msg was not marked delivered"
+finally:
+    collab.agent_tool = orig_tool
+    collab._deliver = orig_deliver
+PY
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))
