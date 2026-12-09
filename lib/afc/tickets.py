@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import time
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
@@ -184,11 +184,14 @@ RISKY_PATH_RE = re.compile(
 
 TEST_FILE_RE = re.compile(
     r"(^|/)("
-    r"tests?/|__tests__/|spec/|specs/|"
-    r"test[-_].+|.+[-_]test\.[^/]+|.+[._]spec\.[^/]+|.+Tests?\.[^/]+"
+    r"(?:tests?|__tests__|specs?)/.+|"
+    r"test[-_][^/]+|"
+    r"[^/]+[._-](?:tests?|specs?)\.[^/]+"
     r")$",
     re.I,
 )
+TEST_FILE_CAMEL_RE = re.compile(r"(^|/)[^/]+(?:Tests?|Specs?)\.[^/]+$")
+MAX_BASELINE_TEST_FILES = 500
 
 
 class TicketError(ValueError):
@@ -381,6 +384,7 @@ _SCHEMA_STMTS = (
         sec_checked INTEGER NOT NULL DEFAULT 0,
         sec_notes TEXT NOT NULL DEFAULT '',
         assignee TEXT NOT NULL DEFAULT '',
+        test_baseline TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
@@ -428,6 +432,8 @@ def _init_schema(conn):
             if ver < 4:
                 conn.execute("ALTER TABLE project_config ADD COLUMN devs TEXT NOT NULL DEFAULT '[]'")
                 conn.execute("ALTER TABLE tickets ADD COLUMN assignee TEXT NOT NULL DEFAULT ''")
+            if ver < 5:
+                conn.execute("ALTER TABLE tickets ADD COLUMN test_baseline TEXT NOT NULL DEFAULT ''")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -693,8 +699,156 @@ def _git_head_changed_files(cwd):
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
+def _is_test_file(path):
+    norm = (path or "").replace("\\", "/")
+    return bool(TEST_FILE_RE.search(norm) or TEST_FILE_CAMEL_RE.search(norm))
+
+
 def _has_test_file(files):
-    return any(TEST_FILE_RE.search(f) for f in files)
+    return any(_is_test_file(f) for f in files)
+
+
+def _working_tree_changed_files(cwd):
+    """Return sorted tracked-vs-HEAD + untracked paths scoped to cwd, excluding volatile/fpignore artifacts."""
+    extra = _load_fpignore_patterns(cwd)
+    files = set()
+    raw_tracked = _git(cwd, ["diff", "HEAD", "--name-only", "--no-renames", "--relative", "-z", "--", "."], text=False)
+    for p in raw_tracked.split(b"\0"):
+        if p:
+            rel = p.decode("utf-8", errors="surrogateescape")
+            if not _is_volatile_artifact(rel, extra):
+                files.add(rel)
+    raw_untracked = _git(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], text=False)
+    for p in raw_untracked.split(b"\0"):
+        if p:
+            rel = p.decode("utf-8", errors="surrogateescape")
+            if not _is_volatile_artifact(rel, extra):
+                files.add(rel)
+    return sorted(files)
+
+
+def _hash_file_entry(cwd, rel):
+    """Deterministic sha256 tag for a single path relative to cwd (handles file, symlink, deleted)."""
+    full = os.path.join(cwd, rel)
+    if os.path.islink(full):
+        return "lnk:" + hashlib.sha256(os.readlink(full).encode("utf-8", errors="surrogateescape")).hexdigest()
+    if not os.path.isfile(full):
+        return "deleted"
+    fh = hashlib.sha256()
+    with open(full, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            fh.update(chunk)
+    return fh.hexdigest()
+
+
+def _capture_ui_test_baseline(cwd):
+    """Snapshot pre-existing HEAD and dirty test-file hashes at first UI claim (bounded, fail-safe)."""
+    scope = os.path.realpath(os.path.expanduser(cwd))
+    try:
+        top = _git(scope, ["rev-parse", "--show-toplevel"]).strip()
+        if not top:
+            return ""
+        head = _git_head_sha(scope)
+        changed = _working_tree_changed_files(scope)
+    except TicketError:
+        return ""
+    tests = {}
+    for rel in changed:
+        if not _is_test_file(rel):
+            continue
+        if len(tests) >= MAX_BASELINE_TEST_FILES:
+            break
+        try:
+            tests[rel] = _hash_file_entry(scope, rel)
+        except OSError:
+            continue
+    return json.dumps({"scope": scope, "head": head, "tests": tests}, separators=(",", ":"))
+
+
+def _git_commit_changed_files(cwd, base_head=""):
+    """Return files changed in commits since base_head (if ancestor of HEAD), else in HEAD commit."""
+    cur_head = _git_head_sha(cwd)
+    if base_head:
+        if cur_head == base_head:
+            return []
+        try:
+            _git(cwd, ["merge-base", "--is-ancestor", base_head, "HEAD"])
+            out = _git(cwd, ["diff", "--name-only", "--diff-filter=ACMR", "--no-renames", "--relative", f"{base_head}..HEAD", "--", "."])
+            return [line.strip() for line in out.splitlines() if line.strip()]
+        except TicketError:
+            pass
+    return _git_head_changed_files(cwd)
+
+
+def _parse_ui_baseline(wdir, baseline_raw):
+    """Parse stored UI baseline JSON; return (same_scope, base_head, base_tests)."""
+    if not baseline_raw:
+        return False, "", {}
+    try:
+        parsed = json.loads(baseline_raw)
+    except (ValueError, TypeError):
+        return False, "", {}
+    if not isinstance(parsed, dict):
+        return False, "", {}
+    same = bool(parsed.get("scope")) and os.path.realpath(wdir) == parsed.get("scope")
+    if not same:
+        return False, "", {}
+    tests = parsed.get("tests") if isinstance(parsed.get("tests"), dict) else {}
+    return True, str(parsed.get("head") or ""), tests
+
+
+def _fresh_working_test_files(wdir, test_files, base_tests):
+    """Return test files that are new or whose content hash changed since baseline."""
+    fresh = []
+    for tf in test_files:
+        try:
+            cur_h = _hash_file_entry(wdir, tf)
+        except OSError:
+            cur_h = ""
+        if cur_h != "deleted" and (tf not in base_tests or cur_h != base_tests[tf]):
+            fresh.append(tf)
+    return fresh
+
+
+def _verify_ui_unit_test(wdir, size, baseline_raw=""):
+    """Verify UI-lane normal/risky ticket added or updated a unit test file (working tree or commit)."""
+    same_scope, base_head, base_tests = _parse_ui_baseline(wdir, baseline_raw)
+    changed = _working_tree_changed_files(wdir)
+    if changed:
+        test_files = [f for f in changed if _is_test_file(f) and os.path.lexists(os.path.join(wdir, f))]
+        if same_scope and base_tests:
+            if _fresh_working_test_files(wdir, test_files, base_tests):
+                return
+            if base_head and _has_test_file(_git_commit_changed_files(wdir, base_head=base_head)):
+                return
+            raise TicketError(
+                f"ui lane {size} ticket requires a new or changed unit test file before QA "
+                f"(only pre-existing dirty test files unchanged since claim: {', '.join(test_files[:8]) or 'none'})"
+            )
+        if test_files:
+            return
+        if base_head and _has_test_file(_git_commit_changed_files(wdir, base_head=base_head)):
+            return
+        raise TicketError(
+            f"ui lane {size} ticket requires a new or changed unit test file before QA "
+            f"(changed: {', '.join(changed[:8]) or 'none'})"
+        )
+
+    committed = _git_commit_changed_files(wdir, base_head=base_head)
+    if _has_test_file(committed):
+        return
+    if same_scope and base_head and _git_head_sha(wdir) == base_head:
+        raise TicketError(
+            f"ui lane {size} ticket requires a new or changed unit test file before QA "
+            f"(working tree clean and HEAD unchanged since claim)"
+        )
+    raise TicketError(
+        f"ui lane {size} ticket requires a new or changed unit test file before QA "
+        f"(changed: {', '.join(committed[:8]) or 'none'})"
+    )
 
 
 def _working_tree_diff_stats(cwd):
@@ -1248,6 +1402,21 @@ def claim_ticket(cwd, ticket_id, owner, pane="", role="swe", db=None):
         raise TicketError("claim requires --owner (agent name)")
     r = _require_role(role, ("swe", "lead"))
     now = time.time()
+    need_ui_baseline = False
+    with _connect(db) as conn:
+        pre = conn.execute(
+            "SELECT lane, size, status, test_baseline FROM tickets WHERE id = ? AND project = ?",
+            (int(ticket_id), proj),
+        ).fetchone()
+        if (
+            pre is not None
+            and pre["status"] == "ready"
+            and pre["lane"] == "ui"
+            and pre["size"] in ("normal", "risky")
+            and not pre["test_baseline"]
+        ):
+            need_ui_baseline = True
+    ui_baseline = _capture_ui_test_baseline(cwd) if need_ui_baseline else ""
     with _connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -1289,10 +1458,12 @@ def claim_ticket(cwd, ticket_id, owner, pane="", role="swe", db=None):
             cur = conn.execute(
                 """
                 UPDATE tickets
-                SET status = 'doing', owner = ?, owner_pane = ?, claimed_at = ?, updated_at = ?
+                SET status = 'doing', owner = ?, owner_pane = ?, claimed_at = ?,
+                    test_baseline = CASE WHEN test_baseline = '' THEN ? ELSE test_baseline END,
+                    updated_at = ?
                 WHERE id = ? AND project = ? AND status = 'ready'
                 """,
-                (own, pane or "", now, now, int(ticket_id), proj),
+                (own, pane or "", now, ui_baseline, now, int(ticket_id), proj),
             )
             if cur.rowcount != 1:
                 raise TicketError(f"ticket #{ticket_id} was claimed concurrently")
@@ -1448,19 +1619,15 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
             raise TicketError(f"ticket #{ticket_id} already exhausted {MAX_GATE_RUNS} gate runs")
         lane = row["lane"]
         size = row["size"]
+        test_baseline = row["test_baseline"] or ""
 
     # Lane invariants checked before committing state change
     commit_sha = ""
     tree_fp = ""
     if lane == "ui":
         tree_fp = compute_tree_fingerprint(wdir)
-        if size in ("normal", "risky"):   # unit tests before the QA handoff, as on the auto lane
-            changed = sorted(_working_tree_diff_stats(wdir)[0])
-            if not _has_test_file(changed):
-                raise TicketError(
-                    f"ui lane {size} ticket requires a new or changed unit test file before QA "
-                    f"(changed: {', '.join(changed[:8]) or 'none'})"
-                )
+        if size in ("normal", "risky"):
+            _verify_ui_unit_test(wdir, size, baseline_raw=test_baseline)
     else:
         dirty = _git_status_entries(wdir)
         if dirty:
@@ -2849,7 +3016,7 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
             lines.append(f"Lead note: {note[:300]}")
         pane_flag = f" --pane {pane_id}" if pane_id else ""
         lines.append(
-            f"Run: `afc-ticket claim {tid} --owner {who}{pane_flag}` -> implement strictly to Accept + tests -> `afc-ticket ready-qa {tid}`."
+            f"Run: `afc-ticket claim {tid} --owner {who}{pane_flag}` -> implement strictly to Accept, add/update unit tests and run them green -> `afc-ticket ready-qa {tid}`."
         )
         return "\n".join(lines)
     if target_role == "qa":

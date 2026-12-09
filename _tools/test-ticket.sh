@@ -73,8 +73,8 @@ ver = c.execute('PRAGMA user_version').fetchone()[0]
 jm = c.execute('PRAGMA journal_mode').fetchone()[0]
 print(f'ok ver={ver} jm={jm}')
 ")
-[[ "$out" == *"ok ver=4 jm=wal"* ]] \
-  && ok "schema user_version=4, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+[[ "$out" == *"ok ver=5 jm=wal"* ]] \
+  && ok "schema user_version=5, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
 
 echo "2. Project ON/OFF toggle"
 tk off >/dev/null
@@ -776,11 +776,11 @@ c.close()
 cfg = tickets.get_project_config('$REPO', db=p)
 assert cfg['sec_targets'] == [] and cfg['auto_approve'] is False
 c2 = sqlite3.connect(p)
-assert c2.execute('PRAGMA user_version').fetchone()[0] == 4
+assert c2.execute('PRAGMA user_version').fetchone()[0] == 5
 print('OK')
 " 2>&1)
 [[ "$mig_ok" == "OK" ]] \
-  && ok "schema migrates cleanly in place from v1 to v4" || bad "v1->v4 migration" "$mig_ok"
+  && ok "schema migrates cleanly in place from v1 to v5" || bad "v1->v5 migration" "$mig_ok"
 
 # CLI smoke check for afc-ticket auto-approve on/off & status output
 aa_on_out=$(tk auto-approve on 2>&1)
@@ -1006,6 +1006,7 @@ try:
     assert "auto_approve" in ev_u1, f"missing auto_approve audit event: {ev_u1}"
     # UI lock immediately released -> u2 can be claimed without manual approval!
     tickets.claim_ticket(sf, u2["id"], owner="@mole", pane="%7", role="swe", db=aa_db)
+    open(sf_unit, "a", encoding="utf-8").write("def test_ui_auth(): assert True\n")
     tickets.ready_qa(sf, u2["id"], actor="@mole", role="swe", db=aa_db)
     # Risky ticket STILL requires sec-check even with auto-approve ON!
     try:
@@ -1318,7 +1319,7 @@ bm_joined = " ".join(str(x) for x in bm)
 assert "Devs: 3 (JMG, CN, CJ)" in bm_joined, bm[:12]
 assert "[CN]" in bm_joined and "[JMG]" in bm_joined, bm
 brief = tickets._build_ticket_brief(tickets.get_ticket(proj, t_cn, db=ddb), "swe", pane_id="%7", agent="mole")
-assert "Assigned to: CN" in brief, brief
+assert "Assigned to: CN" in brief and "add/update unit tests and run them green" in brief, brief
 
 # 7. Devs clear + failure paths (SWE/QA/wrong Lead/bad args/workflow OFF)
 r = run_tk("devs", "clear", "--json", env_extra={"TMUX_PANE": "%5"})
@@ -1345,6 +1346,137 @@ PY
 )
 [[ "$dev_ok" == "OK" ]] \
   && ok "card assignee + dev roster (solo auto-assign, multi-dev tagging, batch assign, list filter, Alt+B/brief display, role gates) work" || bad "card assignee / devs" "$dev_ok"
+
+# Regression: TEST_FILE_RE accuracy, UI baseline dirty-tree bypass refusal, committed UI test fallback, qa-fail retention, fpignore scope, v4->v5 migration
+ui_test_ok=$(T_DIR="$T" LIB_DIR="$LIB" python3 -I - <<'PY' 2>&1
+import os, sqlite3, subprocess, sys
+sys.path.insert(0, os.environ["LIB_DIR"])
+import tickets
+
+# 1. _is_test_file positives & negatives
+positives = (
+    "tests/widget.py",
+    "test/landing.ts",
+    "spec/models/user.rb",
+    "specs/auth.ts",
+    "worker/__tests__/helpers.ts",
+    "src/test/landingPage.test.ts",
+    "src/components/Button.test.tsx",
+    "src/components/Button.spec.tsx",
+    "pkg/foo_test.go",
+    "bin/test-rules.sh",
+    "src/UserTest.java",
+    "src/OrderTests.cs",
+    "src/AuthSpec.scala",
+)
+negatives = (
+    "src/latest.ts",
+    "src/contest.ts",
+    "src/attest.ts",
+    "src/protest.ts",
+    "src/manifest.ts",
+    "src/components/TestModal.tsx",
+    "app.py",
+    "widget.css",
+)
+for p in positives:
+    assert tickets._is_test_file(p), f"expected test file match: {p}"
+for p in negatives:
+    assert not tickets._is_test_file(p), f"false positive test match: {p}"
+
+def git(cwd, *args):
+    subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True, text=True)
+
+tdir = os.environ["T_DIR"]
+urepo = os.path.join(tdir, "ui-unit-repo")
+os.makedirs(urepo, exist_ok=True)
+git(urepo, "init", "-q")
+git(urepo, "config", "user.email", "t@t")
+git(urepo, "config", "user.name", "t")
+open(os.path.join(urepo, "app.ts"), "w", encoding="utf-8").write("export const v = 1;\n")
+open(os.path.join(urepo, ".afc-fpignore"), "w", encoding="utf-8").write("tests/ignored.test.ts\n")
+git(urepo, "add", ".")
+git(urepo, "commit", "-q", "-m", "init")
+
+udb = os.path.join(tdir, "ui-unit.db")
+# Verify v4 -> v5 in-place migration
+c4 = sqlite3.connect(udb)
+c4.execute("CREATE TABLE project_config (project TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, lead_agent TEXT NOT NULL DEFAULT '', lead_pane TEXT NOT NULL DEFAULT '', lead_assigned_at REAL NOT NULL DEFAULT 0, lead_handoff_note TEXT NOT NULL DEFAULT '', gate_cmd TEXT NOT NULL DEFAULT '', sec_targets TEXT NOT NULL DEFAULT '[]', auto_approve INTEGER NOT NULL DEFAULT 0, devs TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL)")
+c4.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL, size TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL, accept TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL DEFAULT '', owner_pane TEXT NOT NULL DEFAULT '', claimed_at REAL NOT NULL DEFAULT 0, bounces INTEGER NOT NULL DEFAULT 0, gate_runs INTEGER NOT NULL DEFAULT 0, commit_sha TEXT NOT NULL DEFAULT '', tree_fp TEXT NOT NULL DEFAULT '', repro TEXT NOT NULL DEFAULT '', sec_checked INTEGER NOT NULL DEFAULT 0, sec_notes TEXT NOT NULL DEFAULT '', assignee TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+c4.execute("CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket_id INTEGER, event TEXT NOT NULL, from_status TEXT NOT NULL DEFAULT '', to_status TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL)")
+c4.execute("PRAGMA user_version = 4")
+c4.commit(); c4.close()
+
+tickets.set_enabled(urepo, True, db=udb)
+tickets.set_devs(urepo, ["solo"], actor="user", role="user", db=udb)
+tickets.set_gate(urepo, "true", db=udb)
+
+# 2. UI SWE commits code + tests/widget.py (clean tree -> must pass!)
+t1 = tickets.add_ticket(urepo, "UI committed test", size="normal", lane="ui", accept="ok", actor="@lead", role="lead", db=udb)
+tickets.claim_ticket(urepo, t1["id"], owner="@swe", pane="%1", role="swe", db=udb)
+os.makedirs(os.path.join(urepo, "tests"), exist_ok=True)
+open(os.path.join(urepo, "app.ts"), "w", encoding="utf-8").write("export const v = 2;\n")
+open(os.path.join(urepo, "tests", "widget.py"), "w", encoding="utf-8").write("def test_w(): assert True\n")
+git(urepo, "add", ".")
+git(urepo, "commit", "-q", "-m", "ui feat + test")
+r1 = tickets.ready_qa(urepo, t1["id"], actor="@swe", role="swe", db=udb)
+assert r1["status"] == "qa", r1
+tickets.move_ticket(urepo, t1["id"], "done", actor="@lead", role="lead", db=udb)
+
+# 3. Clean tree with ZERO commits since claim (even though HEAD commit had tests/widget.py) -> must refuse!
+t2 = tickets.add_ticket(urepo, "UI no-op clean tree", size="normal", lane="ui", accept="ok", actor="@lead", role="lead", db=udb)
+tickets.claim_ticket(urepo, t2["id"], owner="@swe", pane="%1", role="swe", db=udb)
+try:
+    tickets.ready_qa(urepo, t2["id"], actor="@swe", role="swe", db=udb)
+    raise AssertionError("clean unchanged tree should fail")
+except tickets.TicketError as e:
+    assert "HEAD unchanged since claim" in str(e), str(e)
+# Editing only false-positive filename src/latest.ts and fpignored test file must also fail
+os.makedirs(os.path.join(urepo, "src"), exist_ok=True)
+open(os.path.join(urepo, "src", "latest.ts"), "w", encoding="utf-8").write("export const l = 1;\n")
+open(os.path.join(urepo, "tests", "ignored.test.ts"), "w", encoding="utf-8").write("test('ig', ()=>{})\n")
+try:
+    tickets.ready_qa(urepo, t2["id"], actor="@swe", role="swe", db=udb)
+    raise AssertionError("latest.ts + fpignored test should fail")
+except tickets.TicketError as e:
+    assert "requires a new or changed unit test file before QA" in str(e), str(e)
+os.remove(os.path.join(urepo, "src", "latest.ts"))
+os.remove(os.path.join(urepo, "tests", "ignored.test.ts"))
+tickets.move_ticket(urepo, t2["id"], "done", actor="@lead", role="lead", db=udb)
+
+# 4. Leftover dirty test file bypass refused; deleting it refused; updating it passes!
+open(os.path.join(urepo, "tests", "widget.py"), "a", encoding="utf-8").write("# dirty before claim\n")
+t3 = tickets.add_ticket(urepo, "UI dirty bypass check", size="normal", lane="ui", accept="ok", actor="@lead", role="lead", db=udb)
+tickets.claim_ticket(urepo, t3["id"], owner="@swe", pane="%1", role="swe", db=udb)
+open(os.path.join(urepo, "app.ts"), "w", encoding="utf-8").write("export const v = 3;\n")
+try:
+    tickets.ready_qa(urepo, t3["id"], actor="@swe", role="swe", db=udb)
+    raise AssertionError("unchanged pre-existing dirty test must not satisfy new ticket")
+except tickets.TicketError as e:
+    assert "unchanged since claim" in str(e), str(e)
+# Deleting the pre-existing test file must NOT pass either
+os.remove(os.path.join(urepo, "tests", "widget.py"))
+try:
+    tickets.ready_qa(urepo, t3["id"], actor="@swe", role="swe", db=udb)
+    raise AssertionError("deleting test file must not satisfy unit test gate")
+except tickets.TicketError as e:
+    assert "requires a new or changed unit test file before QA" in str(e), str(e)
+# Restoring & adding a real new test passes
+open(os.path.join(urepo, "tests", "widget.py"), "w", encoding="utf-8").write("def test_w(): assert True\ndef test_v3(): assert True\n")
+r3 = tickets.ready_qa(urepo, t3["id"], actor="@swe", role="swe", db=udb)
+assert r3["status"] == "qa", r3
+
+# 5. qa-fail bounce retains original pre-ticket baseline so attempt 2 fixing only app.ts still passes!
+tickets.qa_fail(urepo, t3["id"], repro="fix padding in app.ts", actor="@qa", role="qa", db=udb)
+tickets.claim_ticket(urepo, t3["id"], owner="@swe", pane="%1", role="swe", db=udb)
+open(os.path.join(urepo, "app.ts"), "w", encoding="utf-8").write("export const v = 4;\n")
+r3b = tickets.ready_qa(urepo, t3["id"], actor="@swe", role="swe", db=udb)
+assert r3b["status"] == "qa", r3b
+print("OK")
+PY
+)
+[[ "$ui_test_ok" == "OK" ]] \
+  && ok "TEST_FILE_RE accuracy, UI baseline dirty-bypass guard, committed fallback, qa-fail retention, fpignore scope, and v4->v5 migration work" || bad "ui unit-test hardening" "$ui_test_ok"
 
 echo
 echo "$pass passed, $fail failed"
