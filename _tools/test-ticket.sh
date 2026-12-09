@@ -94,6 +94,12 @@ out=$(tk lead assign @toad --pane %10 --note "Initial lead")
 [[ "$out" == *"Lead assigned: (none) -> @toad"* ]] \
   && ok "assign Lead to any agent (@toad) works" || bad "lead assign" "$out"
 
+# Lead cannot add tickets before asking user & setting project dev roster; once solo dev is set, add succeeds cleanly
+out=$(tk add "Premature before devs set" --size trivial --actor @toad --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"dev roster is unset"* && "$out" == *"ask the user"* ]] \
+  && ok "Lead add fails closed when dev roster is unset (forces Lead to ask user)" || bad "unset devs gate" "rc=$rc $out"
+tk devs set solo --actor @toad --role lead >/dev/null
+
 # Add a ticket and have @toad claim it, then hand off Lead from @toad -> @zebu
 t1=$(tk add "First task" --size normal --lane auto --accept "Unit tests pass" --actor @toad --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 tk claim "$t1" --owner @toad --pane %10 --role lead >/dev/null
@@ -732,6 +738,7 @@ assert not os.path.exists(pwn_file), "unescaped #(...) in ticket title executed!
 # 5. Lead pane auto-actor inference: Lead's own TMUX_PANE succeeds without --actor; other pane fails closed
 tickets.set_enabled(drepo, True, actor="user", db=ddb)
 tickets.assign_lead(drepo, "@goat", pane="%77", actor="user", db=ddb)
+tickets.set_devs(drepo, ["solo"], actor="user", role="user", db=ddb)
 env_ok = dict(os.environ, TMUX_PANE="%77", AFC_TICKETS_DB=ddb)
 r_ok = subprocess.run([tbin, "--cwd", drepo, "add", "Lead auto-actor test", "--accept", "ok"], env=env_ok, capture_output=True, text=True)
 assert r_ok.returncode == 0, f"Lead own-pane add failed: {r_ok.stderr}"
@@ -819,6 +826,8 @@ try:
     # 2. Separate Leads and boards with zero cross-leak
     tickets.assign_lead(oms, "@goat", pane="%7", actor="user", db=idb)
     tickets.assign_lead(sf, "@lion", pane="%19", actor="user", db=idb)
+    tickets.set_devs(oms, ["solo"], actor="user", role="user", db=idb)
+    tickets.set_devs(sf, ["solo"], actor="user", role="user", db=idb)
     assert tickets.get_project_config(oms, db=idb)["lead_agent"] == "@goat"
     assert tickets.get_project_config(sf, db=idb)["lead_agent"] == "@lion"
 
@@ -937,6 +946,7 @@ try:
     assert cfg_migr["auto_approve"] is False
     tickets.set_gate(sf, "true", actor="user", db=aa_db)
     tickets.assign_lead(sf, "@frog", pane="%5", actor="user", db=aa_db)
+    tickets.set_devs(sf, ["solo"], actor="user", role="user", db=aa_db)
     tickets.set_auto_approve(sf, True, actor="user", db=aa_db)
     assert tickets.status_summary(sf, db=aa_db)["auto_approve"] is True
     bm_aa = tickets.build_board_menu_args("c1", "%5", sf, db=aa_db, live_panes={"%5"})
@@ -1068,6 +1078,7 @@ def run_tk(*args, env_extra=None):
     )
 
 tickets.assign_lead(proj, "@frog", pane="%5", actor="user", db=mdb)
+tickets.set_devs(proj, ["JMG"], actor="user", role="user", db=mdb)
 a = tickets.add_ticket(proj, "[CN] External builder API", size="risky", lane="auto", accept="cn owns", actor="@frog", role="lead", db=mdb)["id"]
 b = tickets.add_ticket(proj, "[CJ] Role menu guard", size="normal", lane="ui", accept="cj owns", actor="@frog", role="lead", db=mdb)["id"]
 c = tickets.add_ticket(proj, "[SF] Active UI task", size="normal", lane="ui", accept="sf owns", actor="@frog", role="lead", db=mdb)["id"]
@@ -1182,11 +1193,17 @@ legacy = tickets.list_tickets(proj, db=ddb)[0]
 assert legacy["assignee"] == "" and tickets.get_project_config(proj, db=ddb)["devs"] == []
 
 tickets.assign_lead(proj, "@frog", pane="%5", actor="user", db=ddb)
-# 1. Unset devs shows unset prompt in status
+# 1. Unset devs shows unset prompt in status AND blocks Lead from adding tickets (even if Lead guesses --assignee!)
 r = run_tk("status")
 assert r.returncode == 0 and "Devs:     (unset" in r.stdout, r.stdout
+for prem_args in (
+    ["add", "Premature card", "--size", "trivial"],
+    ["add", "Premature guessed", "--size", "trivial", "--assignee", "JMG"],
+):
+    rp = run_tk(*prem_args, env_extra={"TMUX_PANE": "%5"})
+    assert rp.returncode == 1 and "dev roster is unset" in rp.stderr and "ask the user" in rp.stderr, f"unset devs must fail closed: {rp.returncode} {rp.stderr}"
 
-# 2. Solo dev (1 dev): set via Lead pane -> add auto-assigns to solo dev!
+# 2. Solo dev (1 dev): set via Lead pane -> add proceeds and auto-assigns to solo dev!
 r = run_tk("devs", "set", "JMG", "--json", env_extra={"TMUX_PANE": "%5"})
 assert r.returncode == 0 and json.loads(r.stdout)["devs"] == ["JMG"], r.stderr
 r = run_tk("status")
@@ -1196,13 +1213,15 @@ assert r.returncode == 0, r.stderr
 t_solo = json.loads(r.stdout)
 assert t_solo["assignee"] == "JMG", f"solo dev did not auto-assign: {t_solo}"
 
-# 3. Multi-dev roster (3 devs, deduped case-insensitively): explicit --assignee works; omitted stays unassigned
+# 3. Multi-dev roster (3 devs, deduped case-insensitively): explicit --assignee required for Lead; user role still permitted as override
 r = run_tk("devs", "set", "JMG", "CN", "CJ", "cn", "--json", env_extra={"TMUX_PANE": "%5"})
 assert r.returncode == 0 and json.loads(r.stdout)["devs"] == ["JMG", "CN", "CJ"], r.stderr
+r_miss = run_tk("add", "Missing assignee on multi-dev", "--size", "trivial", env_extra={"TMUX_PANE": "%5"})
+assert r_miss.returncode == 1 and "multi-dev project" in r_miss.stderr and "--assignee" in r_miss.stderr, f"multi-dev missing assignee must fail closed: {r_miss.returncode} {r_miss.stderr}"
 r_cn = run_tk("add", "Builder API", "--size", "normal", "--accept", "ok", "--assignee", "CN", "--json", env_extra={"TMUX_PANE": "%5"})
 assert r_cn.returncode == 0 and json.loads(r_cn.stdout)["assignee"] == "CN", r_cn.stderr
 t_cn = json.loads(r_cn.stdout)["id"]
-r_un = run_tk("add", "Unassigned multi task", "--size", "trivial", "--json", env_extra={"TMUX_PANE": "%5"})
+r_un = run_tk("add", "Unassigned user override", "--size", "trivial", "--role", "user", "--actor", "user", "--json")
 assert r_un.returncode == 0 and json.loads(r_un.stdout)["assignee"] == "", r_un.stderr
 t_un = json.loads(r_un.stdout)["id"]
 

@@ -972,10 +972,22 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
             cfg = _ensure_project_row(conn, proj, now)
             _require_enabled(cfg)
             _require_lead_authority(cfg, r, actor)
-            if not clean_assignee:
-                cfg_devs = _row_dict(cfg).get("devs") or []
+            cfg_devs = _row_dict(cfg).get("devs") or []
+            if r == "lead":
+                if not cfg_devs:
+                    raise TicketError(
+                        "dev roster is unset — STOP and ask the user how many devs are working on this "
+                        "task/project and who is who, then run 'afc-ticket devs set <names...>' first"
+                    )
                 if len(cfg_devs) == 1:
-                    clean_assignee = cfg_devs[0]
+                    if not clean_assignee:
+                        clean_assignee = cfg_devs[0]
+                elif not clean_assignee:
+                    raise TicketError(
+                        f"multi-dev project ({', '.join(cfg_devs)}) requires --assignee <dev> on every ticket card"
+                    )
+            elif not clean_assignee and len(cfg_devs) == 1:
+                clean_assignee = cfg_devs[0]
             for did in deps:
                 exists = conn.execute(
                     "SELECT id FROM tickets WHERE id = ? AND project = ?", (did, proj)

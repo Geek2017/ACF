@@ -346,6 +346,27 @@ def _ticket_workflow_enabled(cwd):
         return True
 
 
+def _ticket_project_devs(cwd):
+    """Read-only check of project_config.devs in tickets.db; returns [] when DB/project/column absent."""
+    try:
+        import tickets as afc_tickets  # noqa: PLC0415
+        p = afc_tickets.db_path()
+        if not os.path.isfile(p):
+            return []
+        proj = afc_tickets.project_root(cwd)
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute("SELECT devs FROM project_config WHERE project = ?", (proj,)).fetchone()
+            if row is None or not row[0]:
+                return []
+            val = json.loads(row[0])
+            return [str(x).strip() for x in val if str(x).strip()] if isinstance(val, list) else []
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+
 def resolve_modes(cwd, pane_doc=None, pane_mod=None, pane_id="", pane_role=None):
     """Resolve effective modes including Doctrine, Mental Model, CLS, SAS, Hygiene, Memory, SITREP & Git Ops."""
     g_doc = setting("doctrine", "off")
@@ -507,6 +528,25 @@ def guidance_nudge(cwd, eff=None):
         parts.append(SECURITY_FENCE_PROMPT)
     if eff.get("role") in ROLE_PROMPTS:
         parts.append(ROLE_PROMPTS[eff["role"]])
+        if eff["role"] == "lead":
+            p_devs = _ticket_project_devs(cwd)
+            if not p_devs:
+                parts.append(
+                    "Dev Roster [UNSET — ASK USER]: Before breaking down or creating tickets, YOU (Lead) must "
+                    "ask the user how many devs are working on this task/project and who is who (names + scopes). "
+                    "Never ask the user to run afc-ticket CLI commands — after they answer, YOU run "
+                    "`afc-ticket devs set <names...>`. If 1 dev, proceed solo; if >1, tag every card with "
+                    "`--assignee <who>` (`afc-ticket add` enforces this fail-closed)."
+                )
+            elif len(p_devs) == 1:
+                parts.append(
+                    f"Dev Roster [1 — solo: {p_devs[0]}]: Proceed directly; new ticket cards auto-assign to {p_devs[0]}."
+                )
+            else:
+                parts.append(
+                    f"Dev Roster [{len(p_devs)}: {', '.join(p_devs)}]: Tag every new card with `--assignee <who>` "
+                    "(via `afc-ticket add` or `afc-ticket assign`)."
+                )
     if eff["sitrep"]:
         parts.append(sitrep_prompt(eff))
     if not parts:
@@ -517,18 +557,23 @@ def guidance_nudge(cwd, eff=None):
 GUIDANCE_REFRESH_TURNS = 12
 
 
-def guidance_anchor(eff):
+def guidance_anchor(eff, cwd=""):
     """Compact 1-line mode reminder (~45 tokens) for turns 2..N when full [ACF mode] was already sent."""
     tags = mode_tags(eff)
     if not tags:
         return ""
     tail = ""
+    if eff.get("role") == "lead" and cwd and not _ticket_project_devs(cwd):
+        tail += (
+            " | [DEV ROSTER UNSET — ASK USER]: Ask how many devs & who is who before breaking down/adding "
+            "tickets; YOU run `afc-ticket devs set <names...>`."
+        )
     if eff.get("sitrep"):
         doc = eff.get("doctrine", "")
         mod = eff.get("mental-model", "")
         d_lbl = doc.upper() if doc in DOCTRINE_PROMPTS else "off"
         m_lbl = mod.upper() if mod in MENTAL_MODEL_PROMPTS else "off"
-        tail = f" | End reply with ```diff You:/SITREP D:{d_lbl} M:{m_lbl} footer."
+        tail += f" | End reply with ```diff You:/SITREP D:{d_lbl} M:{m_lbl} footer."
     return "[ACF mode active] " + " · ".join(tags) + " (Turn-1 rules remain in force)." + tail
 
 
@@ -541,7 +586,7 @@ def guidance_for_turn(cwd, eff, st):
     turns = int(st.get("guidance_turns") or 0)
     if st.get("guidance_sig") == sig and turns < GUIDANCE_REFRESH_TURNS:
         st["guidance_turns"] = turns + 1
-        return guidance_anchor(eff), True
+        return guidance_anchor(eff, cwd=cwd), True
     st["guidance_sig"] = sig
     st["guidance_turns"] = 0
     return full, True

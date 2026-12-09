@@ -930,8 +930,26 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"afc-ticket devs"* && "$ctx" == *"--assignee"* && "$ctx" == *"only 1 dev"* && "$ctx" == *"Plan-Execute [on]"* ]] \
-  && ok "role=lead injects LEAD thinking/scoping/dev-roster/spawn directive" || bad "role lead" "$ctx"
+[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Dev Roster [UNSET — ASK USER]"* && "$ctx" == *"Plan-Execute [on]"* ]] \
+  && ok "role=lead injects LEAD thinking/scoping/dev-roster-unset/spawn directive" || bad "role lead" "$ctx"
+
+# Turn 2 anchor on Lead keeps reminding while dev roster is unset; flips cleanly once Lead sets solo or multi-dev roster
+out_rl2=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"break it down\"}")
+ctx_rl2=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_rl2")
+[[ "$ctx_rl2" == *"[ACF mode active]"* && "$ctx_rl2" == *"[DEV ROSTER UNSET — ASK USER]"* ]] \
+  && ok "role=lead Turn-2 anchor keeps reminding to ask user while dev roster is unset" || bad "role lead anchor unset" "$ctx_rl2"
+
+AFC_TICKETS_DB="$TKDB" python3 -I "$HERE/bin/afc-ticket" --cwd "$OG" devs set JMG --role user >/dev/null
+out_rl3=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"proceed\"}")
+ctx_rl3=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_rl3")
+[[ "$ctx_rl3" == *"Dev Roster [1 — solo: JMG]"* && "$ctx_rl3" != *"UNSET — ASK USER"* ]] \
+  && ok "role=lead refreshes cleanly to solo dev roster once set" || bad "role lead solo roster" "$ctx_rl3"
+
+AFC_TICKETS_DB="$TKDB" python3 -I "$HERE/bin/afc-ticket" --cwd "$OG" devs set JMG CN CJ --role user >/dev/null
+out_rl4=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"split work\"}")
+ctx_rl4=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_rl4")
+[[ "$ctx_rl4" == *"Dev Roster [3: JMG, CN, CJ]"* ]] \
+  && ok "role=lead refreshes cleanly to multi-dev roster once set" || bad "role lead multi roster" "$ctx_rl4"
 
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl2\",\"cwd\":\"$OG\",\"prompt\":\"implement ticket\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
