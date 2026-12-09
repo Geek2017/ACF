@@ -106,98 +106,76 @@ MENTAL_MODEL_PROMPTS = {
 }
 
 STYLE_STE_PROMPT = (
-    "Response Style [~80% ASD-STE100 + Visual]: Write short, direct sentences (aim <=20 words), active voice, "
-    "one idea per sentence, consistent terms, exact code identifiers, zero filler. "
-    "For flows, architecture, or multi-step explanations, lead with a compact ASCII diagram (<=70 chars wide) "
-    "instead of walls of text; skip diagrams for trivial 1-2 line answers."
+    "Style [~80% ASD-STE100 + Visual]: Short direct sentences (<=20w), active voice, 1 idea/sentence, "
+    "exact identifiers, no filler. Lead multi-step/flow replies with ASCII diagram (<=70 cols); skip for 1-2 line replies."
 )
 
 CODE_DO178C_PROMPT = (
-    "Code Standard [DO-178C-Lite]: Trace every edit to the stated requirement (zero dead or unrequested code); "
-    "keep logic deterministic and bounded (validate inputs, cap loops/timeouts, explicit error handling); "
-    "keep functions small with clear branches; verify normal and boundary/failure paths with tests before finishing."
+    "Code [DO-178C-Lite]: Trace every edit to request (no dead code); deterministic & bounded "
+    "(validate inputs, cap loops/timeouts, explicit errors); small functions; test normal + failure paths."
 )
 
 SEARCH_HYGIENE_PROMPT = (
-    "Search Hygiene: Use built-in Grep/glob tools first; in shell use capped ripgrep "
-    "(`rg -l` or `--max-columns=160 | head`) rather than unbounded scans or ad-hoc search scripts; "
-    "promote to a reusable helper only after 3+ repeated lookups (Rule of 3)."
+    "Search Hygiene: Built-in grep/glob first; in shell cap rg (`rg -l` or `--max-columns=160 | head`); "
+    "helper only after 3+ repeats."
 )
 
 OPS_COMMIT_ONLY_PROMPT = (
-    "Git Ops [Mandatory Local Commit]: After finishing and verifying edits in a git repo, commit only your own "
-    "modified files locally before reporting done; do not git push (auto-push=off for this project). "
-    "Never stage secrets, logs, or unrelated edits; skip commit if tests fail or work is blocked."
+    "Git Ops [Mandatory Local Commit]: Verify edits, then commit only your modified files locally; "
+    "do not git push (auto-push=off). Never stage secrets/unrelated edits; skip if tests fail/blocked."
 )
 
 OPS_COMMIT_PUSH_PROMPT = (
-    "Git Ops [Mandatory Commit + Auto-Push]: After finishing and verifying edits in a git repo, commit only your own "
-    "modified files locally and run git push (auto-push=on for this project). "
-    "Never stage secrets, logs, or unrelated edits; skip commit and push if tests fail or work is blocked."
+    "Git Ops [Mandatory Commit + Auto-Push]: Verify edits, commit only your modified files locally, "
+    "and git push (auto-push=on). Never stage secrets/unrelated edits; skip if tests fail/blocked."
 )
 
 OPS_PUSH_ONLY_PROMPT = (
-    "Git Ops [Auto-Push]: Auto-push is enabled for this project; run git push after creating a verified local commit."
+    "Git Ops [Auto-Push]: Run git push after each verified local commit."
 )
 
 LOCALHOST_HOT_RELOAD_PROMPT = (
-    "Localhost Hot-Reload [on]: When operating a dev service on localhost/127.0.0.1, keep watch/HMR/--reload enabled; "
-    "when edits change config, env, schema, or non-HMR backend code, reload/restart the localhost service and verify "
-    "its localhost endpoint responds before reporting done. Strictly localhost only (never enable dev hot-reload on staging/prod)."
+    "Localhost Hot-Reload [on]: Keep watch/HMR/--reload active on localhost/127.0.0.1; reload/restart "
+    "and verify endpoint on non-HMR/config edits. Localhost only (never staging/prod)."
 )
 
 LOCAL_FIRST_PROMPT = (
-    "Localhost-First [on]: For a change the user can see in a running app (page, style, UI, API reply), apply it "
-    "on the localhost dev server first (start it if it is not running), verify it there, give the user the localhost "
-    "URL, and stop: no commit, no push, no wait for a staging/beta build. Keep further tweaks on localhost. Commit "
-    "(and push when auto-push is on) only after the user confirms the localhost result; this sets the Git Ops timing. "
-    "A change with no localhost preview (docs, scripts, CLI tools) follows Git Ops as usual."
+    "Localhost-First [on]: For user-visible app edits (UI/API), apply & verify on localhost dev server first, "
+    "return URL, and stop (no commit/push yet). Commit (and push if on) only after the user confirms localhost. "
+    "Docs/CLI follow Git Ops directly."
 )
 
 PLAN_EXECUTE_PROMPT = (
-    "Plan-Execute [on]: For every non-trivial task, follow Prompt -> Analyze -> Lock Concise Plan -> Auto-Execute -> "
-    "Verify internally. Do not stop for mid-way plan approval prompts; execute immediately once the plan is clear. "
-    "Pause and stop work immediately whenever Security Fence triggers (unclear/ambiguous requirements or Outer Release Gates: "
-    "staging/prod deploy, credentials, destructive DB ops)."
+    "Plan-Execute [on]: Prompt -> Analyze -> Lock Plan -> Auto-Execute -> Verify internally; skip mid-way "
+    "plan approval prompts. Hard-stop only on Security Fence or Outer Release Gates (deploy/creds/destructive DB)."
 )
 
 SECURITY_FENCE_PROMPT = (
-    "Security Fence [on — No Guessing, Ask First, Hard Stop]: Never guess missing requirements, target "
-    "files/envs/accounts, schemas, credentials, or security/destructive intent. When anything critical is "
-    "unclear, ambiguous, or risky: STOP work immediately (no file edits, mutating commands, or silent "
-    "defaults), state the gap or risk plainly, ask concise clarifying question(s), and wait for the user's "
-    "answer before resuming. Overrides auto-execution."
+    "Security Fence [on — No Guessing, Hard Stop]: Never guess requirements, targets, creds, schemas, or "
+    "destructive intent. If unclear/risky, STOP work immediately (no edits/mutating cmds), state gap, ask user, "
+    "and wait. Overrides auto-execute."
 )
 
 ROLE_PROMPTS = {
     "lead": (
-        "Role [LEAD]: You own thinking, scoping, and ticket locking. Clarify ambiguities with the user under "
-        "Security Fence. Before breaking down tasks into tickets, check `afc-ticket devs`: if unset, ask the user "
-        "how many devs are working on it and who is who (names and owned scopes), then save via "
-        "`afc-ticket devs set <names...>`. If only 1 dev (solo), proceed accordingly (tickets auto-assign to that "
-        "dev); if multiple devs, tag every card with `--assignee <who>` via `afc-ticket add` or "
-        "`afc-ticket assign <id...> <who>`. Size tickets (trivial|normal|risky, ui|auto), write --accept criteria "
-        "via `afc-ticket add`, ensure a fail-closed gate is set (`afc-ticket set-gate`), and when ordered to "
-        "execute, run `afc-ticket spawn --ticket <id>` (auto-spawns the project's default SWE + QA/Sec models, "
-        "enables collab, and dispatches #<id> to SWE) or `afc-ticket dispatch <id>` if splits are open. "
-        "Write NO product code for normal/risky tasks (only bounded `afc-ticket inline-fix` for trivial <=1-file "
-        "<=10-line non-risky fixes). On the user's command, move, block, or unblock any ticket immediately via "
-        "`afc-ticket move <id...> <status> [--reason \"...\"]`, `afc-ticket block <id...> [--reason \"...\"]`, or "
-        "`afc-ticket unblock <id...>`. If a peer sits idle with unread collab messages, run `afc-collab flush @peer` "
-        "yourself (never ask the user to nudge or press Enter). When a ticket reaches done/passed and more planned "
-        "tickets remain ready, dispatch the next ticket immediately; approve or reject wait_user tickets on the user's word."
+        "Role [LEAD]: Own scoping, Security Fence, and tickets. Before breaking down tasks, confirm dev count "
+        "& names with user and save via `afc-ticket devs set <names...>` (1 dev = solo auto-assign; >1 = tag "
+        "every card `--assignee <who>` via `add`/`assign`). Lock size/lane/--accept (`afc-ticket add`), set "
+        "fail-closed gate (`set-gate`), and run `afc-ticket spawn --ticket <id>` or `dispatch <id>`. No product "
+        "code for normal/risky (only `inline-fix` for trivial <=1-file <=10L). On user command, "
+        "`move`/`block`/`unblock` any ticket immediately. Flush idle peers via `afc-collab flush @peer` "
+        "(never ask user to press Enter). Auto-dispatch next ready ticket after done/passed; approve/reject "
+        "`wait_user` on user's word."
     ),
     "swe": (
-        "Role [SWE — Execution Only]: Do NOT re-plan Lead's locked ticket. Claim via `afc-ticket claim`, "
-        "implement strictly to --accept, write and pass unit tests, run `afc-ticket ready-qa`, and hand off "
-        "to QA/Sec. Hard-stop and escalate to Lead only if the codebase contradicts the spec or triggers Security Fence."
+        "Role [SWE — Execution Only]: Do NOT re-plan Lead's ticket. Run `afc-ticket claim`, build strictly "
+        "to --accept + tests, run `ready-qa`. Escalate to Lead only on spec conflict or Security Fence."
     ),
     "qa": (
-        "Role [QA + White-Hat SecOps]: Verify acceptance criteria, regressions, and edge/failure paths independently. "
-        "On risky tickets or live deploys, perform White-Hat security checks (OWASP Top 10, IDOR, auth, secrets, CVEs; "
-        "post-deploy UFW, open ports, Docker 127.0.0.1 binds, SSH key-only, /.env & /.git failure) ONLY against "
-        "allowlisted sec_targets (`afc-ticket sec-check`). Pass via `afc-ticket qa-pass` or bounce with proof via "
-        "`afc-ticket qa-fail --repro` (add --sec for security findings; max 2 bounces)."
+        "Role [QA + White-Hat SecOps]: Independently verify --accept, regressions, and failure paths. On risky "
+        "tickets/deploys, run White-Hat audit (OWASP/IDOR/auth/secrets/UFW/127.0.0.1/SSH/.env) ONLY on "
+        "allowlisted sec_targets (`afc-ticket sec-check`). Pass via `qa-pass` or bounce with proof via "
+        "`qa-fail --repro` (--sec; max 2)."
     ),
 }
 # A reply that hands the user a localhost address: the local-first turn waits for their word, not for a commit
@@ -266,13 +244,12 @@ def sitrep_prompt(eff):
         )
         phase_note = ""
     return (
-        "SITREP Footer: End every reply with a fenced ```diff block (so You: renders red and SITREP renders green) "
-        "with a blank line between them:\n"
+        "SITREP Footer: End reply with fenced ```diff block (blank line between lines):\n"
         "```diff\n"
-        "- You: <user's latest message verbatim; if >20 words, first 20 words then …>\n"
+        "- You: <latest user msg verbatim; <=20w + …>\n"
         "\n"
         f"{sitrep_line}\n"
-        f"``` (SITREP line <=35 words.{phase_note})"
+        f"``` (SITREP <=35w.{phase_note})"
     )
 
 
@@ -532,20 +509,17 @@ def guidance_nudge(cwd, eff=None):
             p_devs = _ticket_project_devs(cwd)
             if not p_devs:
                 parts.append(
-                    "Dev Roster [UNSET — ASK USER]: Before breaking down or creating tickets, YOU (Lead) must "
-                    "ask the user how many devs are working on this task/project and who is who (names + scopes). "
-                    "Never ask the user to run afc-ticket CLI commands — after they answer, YOU run "
-                    "`afc-ticket devs set <names...>`. If 1 dev, proceed solo; if >1, tag every card with "
-                    "`--assignee <who>` (`afc-ticket add` enforces this fail-closed)."
+                    "Dev Roster [UNSET — ASK USER]: Before adding/breaking down tickets, YOU (Lead) must ask user "
+                    "how many devs & who is who, then run `afc-ticket devs set <names...>` (never ask user to run "
+                    "CLI; `afc-ticket add` enforces fail-closed)."
                 )
             elif len(p_devs) == 1:
                 parts.append(
-                    f"Dev Roster [1 — solo: {p_devs[0]}]: Proceed directly; new ticket cards auto-assign to {p_devs[0]}."
+                    f"Dev Roster [1 — solo: {p_devs[0]}]: Proceed directly; cards auto-assign."
                 )
             else:
                 parts.append(
-                    f"Dev Roster [{len(p_devs)}: {', '.join(p_devs)}]: Tag every new card with `--assignee <who>` "
-                    "(via `afc-ticket add` or `afc-ticket assign`)."
+                    f"Dev Roster [{len(p_devs)}: {', '.join(p_devs)}]: Tag every card `--assignee <who>`."
                 )
     if eff["sitrep"]:
         parts.append(sitrep_prompt(eff))
@@ -565,8 +539,7 @@ def guidance_anchor(eff, cwd=""):
     tail = ""
     if eff.get("role") == "lead" and cwd and not _ticket_project_devs(cwd):
         tail += (
-            " | [DEV ROSTER UNSET — ASK USER]: Ask how many devs & who is who before breaking down/adding "
-            "tickets; YOU run `afc-ticket devs set <names...>`."
+            " | [DEV ROSTER UNSET — ASK USER]: Ask user how many devs & who is who first; YOU run `afc-ticket devs set`."
         )
     if eff.get("sitrep"):
         doc = eff.get("doctrine", "")

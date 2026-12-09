@@ -974,8 +974,8 @@ out1=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\
 ctx1=$(j '["hookSpecificOutput"]["additionalContext"]' "$out1")
 out2=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"second\"}")
 ctx2=$(j '["hookSpecificOutput"]["additionalContext"]' "$out2")
-(( ${#ctx1} > 1500 && ${#ctx2} > 40 && ${#ctx2} < 350 )) && [[ "$ctx1" == *"[ACF mode] "* && "$ctx2" == *"[ACF mode active]"* && "$ctx2" == *"SITREP"* ]] \
-  && ok "guidance sends full block on turn 1 (${#ctx1}c) and compact 1-line anchor on turn 2 (${#ctx2}c)" || bad "guidance anchor" "len1=${#ctx1} len2=${#ctx2} ctx2=$ctx2"
+(( ${#ctx1} > 900 && ${#ctx1} < 2500 && ${#ctx2} > 40 && ${#ctx2} < 350 )) && [[ "$ctx1" == *"[ACF mode] "* && "$ctx2" == *"[ACF mode active]"* && "$ctx2" == *"SITREP"* ]] \
+  && ok "guidance sends lean full block on turn 1 (${#ctx1}c) and compact 1-line anchor on turn 2 (${#ctx2}c)" || bad "guidance anchor" "len1=${#ctx1} len2=${#ctx2} ctx2=$ctx2"
 
 # Mode change mid-session invalidates signature and re-sends full block once, then returns to anchor
 rules mode --cwd "$OG" --project hot-reload off >/dev/null
@@ -992,8 +992,8 @@ for _i in 2 3 4 5 6 7 8 9 10 11 12; do
 done
 out_ref=$(hook claude prompt "{\"session_id\":\"anc1\",\"cwd\":\"$OG\",\"prompt\":\"turn 13\"}")
 ctx_ref=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_ref")
-[[ "$ctx_ref" == *"[ACF mode] "* && ${#ctx_ref} -gt 1500 ]] \
-  && ok "guidance refreshes full block every 12 anchor turns to prevent long-session drift" || bad "guidance periodic refresh" "len=${#ctx_ref} $ctx_ref"
+[[ "$ctx_ref" == *"[ACF mode] "* && ${#ctx_ref} -gt 900 && ${#ctx_ref} -lt 2500 ]] \
+  && ok "guidance refreshes lean full block every 12 anchor turns to prevent long-session drift" || bad "guidance periodic refresh" "len=${#ctx_ref} $ctx_ref"
 rules mode --cwd "$OG" --project delete hot-reload >/dev/null
 
 # Antigravity PreInvocation: growing initialNumSteps across tool calls of SAME user prompt injects 0 bytes
