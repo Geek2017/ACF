@@ -749,6 +749,98 @@ print('OK')
 [[ "$mig_ok" == "OK" ]] \
   && ok "schema migrates cleanly in place from v1 to v2" || bad "v1->v2 migration" "$mig_ok"
 
+# Regression: sibling fleet projects inside one shared .git repo must have isolated boards & Leads; Alt+B/Alt+R pass -M and fall back from dead owner_pane to live lead_pane
+iso_ok=$(T_DIR="$T" LIB_DIR="$LIB" python3 -I - <<'PY' 2>&1
+import json, os, subprocess, sys
+sys.path.insert(0, os.environ["LIB_DIR"])
+import tickets
+
+tdir = os.environ["T_DIR"]
+mono = os.path.join(tdir, "mono")
+oms = os.path.join(mono, "OMS-MODERN")
+sf = os.path.join(mono, "1Storefront")
+sf_deep = os.path.join(sf, "1builder", "lib")
+unreg = os.path.join(mono, "other-sub")
+os.makedirs(oms, exist_ok=True)
+os.makedirs(sf_deep, exist_ok=True)
+os.makedirs(unreg, exist_ok=True)
+subprocess.run(["git", "init", "-q", mono], check=True)
+subprocess.run(["git", "-C", mono, "config", "user.name", "Test"], check=True)
+subprocess.run(["git", "-C", mono, "config", "user.email", "t@example.invalid"], check=True)
+open(os.path.join(mono, "README.md"), "w").write("mono\n")
+open(os.path.join(sf_deep, "a.ts"), "w").write("export const x = 1;\n")
+subprocess.run(["git", "-C", mono, "add", "."], check=True)
+subprocess.run(["git", "-C", mono, "commit", "-q", "-m", "init"], check=True)
+mono_wt = os.path.join(tdir, "mono-wt")
+subprocess.run(["git", "-C", mono, "worktree", "add", "-q", "-b", "wt-sf", mono_wt], check=True)
+
+plist = os.path.join(tdir, "projects-list")
+with open(plist, "w", encoding="utf-8") as f:
+    f.write(f"# closed: unreg {unreg}\n")
+    f.write(f"OMS-MODERN {oms}\n")
+    f.write(f"1Storefront {sf}\n")
+
+os.environ["AGENTS_LIST"] = plist
+idb = os.path.join(tdir, "iso.db")
+try:
+    # 1. project_root isolates sibling registered folders and maps worktree subfolders back cleanly
+    assert tickets.project_root(oms) == os.path.realpath(oms)
+    assert tickets.project_root(sf) == os.path.realpath(sf)
+    assert tickets.project_root(sf_deep) == os.path.realpath(sf)
+    assert tickets.project_root(os.path.join(mono_wt, "1Storefront", "1builder")) == os.path.realpath(sf)
+    assert tickets.project_root(unreg) == os.path.realpath(mono), "commented project must not match; falls back to .git root"
+
+    # 2. Separate Leads and boards with zero cross-leak
+    tickets.assign_lead(oms, "@goat", pane="%7", actor="user", db=idb)
+    tickets.assign_lead(sf, "@lion", pane="%19", actor="user", db=idb)
+    assert tickets.get_project_config(oms, db=idb)["lead_agent"] == "@goat"
+    assert tickets.get_project_config(sf, db=idb)["lead_agent"] == "@lion"
+
+    t_oms = tickets.add_ticket(oms, "Walmart OMS secret ticket", size="normal", lane="auto", accept="ok", actor="@goat", role="lead", db=idb)
+    for i in range(13):
+        tickets.add_ticket(sf, f"[SF] ready item {i}", size="normal", lane="ui", accept="ok", actor="@lion", role="lead", db=idb)
+    t_wait = tickets.add_ticket(sf, "[SF] waiting review item", size="normal", lane="ui", accept="ok", actor="@lion", role="lead", db=idb)
+    # Mark t_wait as wait_user with dead owner_pane %999 to verify live lead_pane (%19) fallback & priority sort
+    with tickets._connect(idb) as conn:
+        conn.execute("UPDATE tickets SET status='wait_user', owner='@crow', owner_pane='%999' WHERE id=?", (t_wait["id"],))
+
+    sf_titles = [t["title"] for t in tickets.list_tickets(sf, db=idb)]
+    oms_titles = [t["title"] for t in tickets.list_tickets(oms, db=idb)]
+    assert "Walmart OMS secret ticket" not in sf_titles
+    assert all("Walmart" not in x for x in sf_titles)
+    assert oms_titles == ["Walmart OMS secret ticket"]
+
+    # 3. Alt+R and Alt+B include -M (mouse enabled), never leak OMS tickets into SF, prioritize wait_user, and fall back from dead %999 -> live %19
+    rm = tickets.build_role_menu_args("c1", "%19", sf, current_role="lead", agent="@lion", db=idb)
+    bm = tickets.build_board_menu_args("c1", "%19", sf, db=idb, live_panes={"%19"})
+    assert rm[:2] == ["display-menu", "-M"], f"Alt+R missing -M: {rm[:4]}"
+    assert bm[:2] == ["display-menu", "-M"], f"Alt+B missing -M: {bm[:4]}"
+    assert all("Walmart" not in str(x) for x in bm), f"OMS ticket leaked into SF board-menu: {bm}"
+    j_idx = bm.index("j")
+    assert bm[j_idx + 1] == "select-pane -t '%19'", f"dead owner_pane did not fall back to live lead_pane: {bm[j_idx:j_idx+2]}"
+    k1_idx = bm.index("1")
+    assert "[wait_user]" in bm[k1_idx - 1], f"wait_user ticket not prioritized to top of list: {bm[k1_idx-1]}"
+    assert bm[k1_idx + 1] == "select-pane -t '%19'", f"wait_user row did not fall back to live lead_pane: {bm[k1_idx:k1_idx+2]}"
+
+    # 4. resolve_role_models inherits parent git-root project-modes.json fallback, prefers exact subproject key
+    pm_file = os.path.join(tdir, "pm-iso.json")
+    with open(pm_file, "w", encoding="utf-8") as f:
+        json.dump({
+            os.path.realpath(mono): {"swe-model": "claude:opus", "swe-effort": "high"},
+            os.path.realpath(oms): {"swe-model": "codex:astra", "swe-effort": "medium"},
+        }, f)
+    os.environ["AGENTS_PROJECT_MODES"] = pm_file
+    assert tickets.resolve_role_models(sf)["swe"]["spec"] == "claude:opus"
+    assert tickets.resolve_role_models(oms)["swe"]["spec"] == "codex:astra"
+    print("OK")
+finally:
+    os.environ.pop("AGENTS_LIST", None)
+    os.environ.pop("AGENTS_PROJECT_MODES", None)
+PY
+)
+[[ "$iso_ok" == "OK" ]] \
+  && ok "sibling fleet projects isolate boards/Leads under shared .git; Alt+B/Alt+R enable mouse (-M), prioritize wait_user, and fall back to live Lead" || bad "project isolation / menu mouse" "$iso_ok"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

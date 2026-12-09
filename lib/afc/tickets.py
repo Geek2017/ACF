@@ -210,21 +210,88 @@ def _worktree_main(git_file):
     return ""
 
 
+def _projects_list_path():
+    """Path to the fleet projects list (AGENTS_LIST override or ~/.config/agents/projects)."""
+    env_p = (os.environ.get("AGENTS_LIST") or "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    return os.path.join(real_home(), ".config", "agents", "projects")
+
+
+def _fleet_project_dirs(projects_file=None):
+    """Canonical realpath set of active fleet project folders from ~/.config/agents/projects."""
+    path = projects_file or _projects_list_path()
+    home = os.path.realpath(real_home())
+    dirs = set()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) < 2:
+                    continue
+                folder = parts[1].strip().replace("\\$", "$")
+                if folder == "~":
+                    folder = home
+                elif folder.startswith("~/"):
+                    folder = os.path.join(home, folder[2:])
+                try:
+                    rp = os.path.realpath(folder)
+                except (OSError, ValueError):
+                    continue
+                if rp and rp not in (os.sep, home):
+                    dirs.add(rp)
+    except OSError:
+        return set()
+    return dirs
+
+
+def _match_fleet_ancestor(path, fleet_dirs, stop_at=""):
+    """Walk up from path (max 64 levels, optionally stopping at stop_at) to find a fleet project dir."""
+    if not fleet_dirs:
+        return ""
+    cur = path
+    for _ in range(64):
+        if cur in fleet_dirs:
+            return cur
+        if stop_at and cur == stop_at:
+            break
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+    return ""
+
+
 def project_root(cwd):
-    """Canonical project root: main git repo (worktrees map to main repo), else realpath(cwd)."""
+    """Canonical project root: registered fleet project folder, else main git repo (worktrees mapped), else realpath(cwd)."""
     if not cwd:
         raise TicketError("cwd is required")
     try:
         d = os.path.realpath(os.path.expanduser(cwd))
     except (OSError, ValueError) as e:
         raise TicketError(f"invalid cwd {cwd}: {e}") from e
+    fleet_dirs = _fleet_project_dirs()
     cur = d
     for _ in range(64):
+        if cur in fleet_dirs:
+            return cur
         g = os.path.join(cur, ".git")
         if os.path.isdir(g):
             return cur
         if os.path.isfile(g):
-            return _worktree_main(g) or cur
+            main = _worktree_main(g)
+            if main:
+                if d != cur:
+                    rel = os.path.relpath(d, cur)
+                    mapped = os.path.realpath(os.path.join(main, rel))
+                    hit = _match_fleet_ancestor(mapped, fleet_dirs, stop_at=main)
+                    if hit:
+                        return hit
+                return main
+            return cur
         up = os.path.dirname(cur)
         if up == cur:
             break
@@ -520,23 +587,28 @@ def run_gate(gate_cmd, cwd, timeout=DEFAULT_GATE_TIMEOUT):
         return 127, f"gate execution error: {e}"
 
 
-def default_is_pane_alive(pane_id):
-    """Check whether tmux pane_id currently exists. Supports AFC_LIVE_PANES override for tests."""
-    if not pane_id:
-        return False
+def _list_live_panes():
+    """Return set of live tmux pane IDs, or None if tmux cannot be queried. Honors AFC_LIVE_PANES."""
     override = os.environ.get("AFC_LIVE_PANES")
     if override is not None:
-        live = {p.strip() for p in override.split(",") if p.strip()}
-        return pane_id in live
+        return {p.strip() for p in override.split(",") if p.strip()}
     sock_env = (os.environ.get("TMUX") or "").split(",")[0]
     cmd = ["tmux", "-S", sock_env] if sock_env else ["tmux", "-L", os.environ.get("AGENTS_SOCK") or "agents"]
     try:
         r = subprocess.run(cmd + ["list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True, timeout=3)
         if r.returncode != 0:
-            return False
-        return pane_id in {line.strip() for line in r.stdout.splitlines() if line.strip()}
+            return None
+        return {line.strip() for line in r.stdout.splitlines() if line.strip()}
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def default_is_pane_alive(pane_id):
+    """Check whether tmux pane_id currently exists. Supports AFC_LIVE_PANES override for tests."""
+    if not pane_id:
         return False
+    live = _list_live_panes()
+    return pane_id in live if live is not None else False
 
 
 # ---- Project Controls (on/off, gate, Lead assign & handoff) -------------------------------------
@@ -2190,7 +2262,9 @@ def resolve_role_models(cwd, refresh=False):
     try:
         import state as afc_state  # noqa: PLC0415
         pm_all = afc_state.load_project_modes()
-        pm = pm_all.get(proj) if isinstance(pm_all, dict) else None
+        pm = None
+        if isinstance(pm_all, dict):
+            pm = pm_all.get(proj) or pm_all.get(afc_state.project_key_for(cwd))
         g_settings = afc_state.load_settings()
     except Exception:
         pm, g_settings = None, {}
@@ -2630,7 +2704,7 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     qa_lbl = _tmux_fmt_escape(f"{rmodels['qa']['spec']}/{rmodels['qa']['effort']}")
 
     return [
-        "display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title,
+        "display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-T", title,
         "Assign Lead (auto-handoff from prev Lead)", "l",
         _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} lead{ag_flag}"),
         "Assign SWE (execution only — no re-plan)", "s",
@@ -2647,7 +2721,17 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
     ]
 
 
-def build_board_menu_args(client, pane_id, cwd, db=None):
+_BOARD_STATUS_RANK = {
+    "wait_user": 0,
+    "blocked": 1,
+    "doing": 2,
+    "qa": 3,
+    "passed": 4,
+    "ready": 5,
+}
+
+
+def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
     """Build tmux display-menu argv for Alt+B ticket board + jump to oldest waiting item."""
     st = status_summary(cwd, db=db)
     c = st["counts"]
@@ -2655,21 +2739,30 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
     db_flag = f" --db {_sh_quote(db)}" if db else ""
     base = f"{_sh_quote(tk_bin)} --notify --cwd {_sh_quote(cwd)}{db_flag}"
     wf_on = bool(st["enabled"])
+    live = live_panes if live_panes is not None else _list_live_panes()
+
+    def _pick_pane(owner_pane, lead_pane, allow_lead=True):
+        if owner_pane and (live is None or owner_pane in live):
+            return owner_pane
+        if allow_lead and lead_pane and (live is None or lead_pane in live):
+            return lead_pane
+        return owner_pane or (lead_pane if allow_lead else "")
 
     title = (
         f"#[align=centre] Board ({'ON' if wf_on else 'OFF'}) "
         f"▶{c['doing']} ?{c['wait_user']} !{c['blocked']} ☐{c['ready']} "
     )
-    args = ["display-menu", "-c", client, "-x", "C", "-y", "C", "-T", title]
+    args = ["display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-T", title]
 
     open_rows = [
         t for t in list_tickets(cwd, db=db)
         if t["status"] not in TERMINAL_STATUSES
     ]
+    open_rows.sort(key=lambda t: (_BOARD_STATUS_RANK.get(t["status"], 9), t["id"]))
     waiting = [t for t in open_rows if t["status"] in ("wait_user", "blocked")]
     if waiting:
         w0 = waiting[0]
-        jump_pane = w0.get("owner_pane") or st.get("lead_pane") or ""
+        jump_pane = _pick_pane(w0.get("owner_pane") or "", st.get("lead_pane") or "", allow_lead=True)
         if jump_pane:
             wtitle = _tmux_fmt_escape(w0["title"][:34])
             args += [
@@ -2681,11 +2774,13 @@ def build_board_menu_args(client, pane_id, cwd, db=None):
     if not open_rows:
         args += ["(no open tickets)", "", ""]
     else:
+        lead_pane = st.get("lead_pane") or ""
         for idx, t in enumerate(open_rows[:12]):
             key = str(idx + 1) if idx < 9 else ""
             ttitle = _tmux_fmt_escape(t["title"][:36])
             lbl = f"##{t['id']} [{t['status']}] {t['lane']}/{t['size']} {ttitle}"
-            tpane = t.get("owner_pane") or (st.get("lead_pane") if t["status"] == "wait_user" else "")
+            allow_lead = t["status"] in ("wait_user", "blocked")
+            tpane = _pick_pane(t.get("owner_pane") or "", lead_pane, allow_lead=allow_lead)
             cmd = f"select-pane -t {_sh_quote(tpane)}" if tpane else ""
             args += [lbl, key, cmd]
 
