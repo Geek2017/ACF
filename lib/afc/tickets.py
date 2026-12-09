@@ -2869,9 +2869,9 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     if ticket["status"] == "wait_user":
         lines.append(f"Ready for user preview/approval. After user confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")
     elif ticket["status"] == "done":
-        lines.append("Auto-approved (done); lane lock released. Dispatch the next planned ticket immediately via `afc-ticket dispatch <next_id>`, or report final summary if all planned tickets are done.")
+        lines.append("Auto-approved (done); lane lock released. Ask the user for final GO on the next planned ticket, then run `afc-ticket dispatch <next_id>`; or report final summary if all planned tickets are done.")
     elif ticket["status"] == "passed":
-        lines.append(f"QA passed. Run `afc-ticket approve {tid}` and dispatch the next planned ticket immediately.")
+        lines.append(f"QA passed. Run `afc-ticket approve {tid}`, then ask the user for final GO before you dispatch the next planned ticket.")
     elif ticket["status"] == "blocked":
         lines.append(f"Ticket blocked (cap reached). Escalate to user for `afc-ticket unblock {tid}`.")
     return "\n".join(lines)

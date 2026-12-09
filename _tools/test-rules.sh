@@ -863,11 +863,11 @@ rules mode --cwd "$OG" --project local-first maybe >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "local-first rejects a value other than on/off/inherit/delete" || bad "local-first bad value" "rc=$rc"
 git -C "$OG" checkout -q -- work.py
 
-# 10n. Plan-Execute: default ON (analyze -> concise plan -> auto-execute without approval stalls), per-project toggle & isolation
+# 10n. Plan-Execute: default ON (analyze -> concise plan -> one final GO -> execute), per-project toggle & isolation
 out=$(hook claude prompt "{\"session_id\":\"pe1\",\"cwd\":\"$OG\",\"prompt\":\"refactor module\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Plan-Execute [on]"* && "$ctx" == *"Auto-Execute"* && "$ctx" == *"mid-way plan approval"* ]] \
-  && ok "plan-execute defaults ON and injects internal plan->auto-execute directive" || bad "plan-execute default" "$ctx"
+[[ "$ctx" == *"Plan-Execute [on]"* && "$ctx" == *"Final GO"* && "$ctx" == *"wait for it"* && "$ctx" != *"Auto-Execute"* ]] \
+  && ok "plan-execute defaults ON and injects plan->final GO->execute directive" || bad "plan-execute default" "$ctx"
 
 rules mode --cwd "$OG" --project plan-execute off >/dev/null
 out=$(hook claude prompt "{\"session_id\":\"pe2\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
@@ -930,7 +930,8 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Dev Roster [UNSET — ASK USER]"* && "$ctx" == *"Plan-Execute [on]"* ]] \
+[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Dev Roster [UNSET — ASK USER]"* && "$ctx" == *"Plan-Execute [on]"* \
+   && "$ctx" == *"get the user's final GO; never auto-dispatch"* && "$ctx" != *"Auto-dispatch"* ]] \
   && ok "role=lead injects LEAD thinking/scoping/dev-roster-unset/spawn directive" || bad "role lead" "$ctx"
 
 # Turn 2 anchor on Lead keeps reminding while dev roster is unset; flips cleanly once Lead sets solo or multi-dev roster
@@ -958,8 +959,8 @@ ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
 
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=qa hook claude prompt "{\"session_id\":\"rl3\",\"cwd\":\"$OG\",\"prompt\":\"verify ticket\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [QA + White-Hat SecOps]"* && "$ctx" == *"allowlisted sec_targets"* ]] \
-  && ok "role=qa injects QA + White-Hat SecOps directive" || bad "role qa" "$ctx"
+[[ "$ctx" == *"Role [QA + White-Hat SecOps]"* && "$ctx" == *"allowlisted sec_targets"* && "$ctx" != *"Plan-Execute [on]"* ]] \
+  && ok "role=qa injects QA + White-Hat SecOps directive, no final-GO stall" || bad "role qa" "$ctx"
 
 AFC_TICKETS_DB="$TKDB" python3 -I "$HERE/bin/afc-ticket" --cwd "$OG" off >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl4\",\"cwd\":\"$OG\",\"prompt\":\"solo work\"}")
