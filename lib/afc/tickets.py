@@ -974,10 +974,17 @@ def claim_ticket(cwd, ticket_id, owner, pane="", role="swe", db=None):
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")
-            return _row_dict(updated)
+            res = _row_dict(updated)
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    if pane or os.environ.get("TMUX_PANE"):
+        _set_qa_wait_status(
+            pane or os.environ.get("TMUX_PANE"),
+            f"waiting for SWE #{int(ticket_id)}",
+            proj=proj,
+        )
+    return res
 
 
 def release_ticket(cwd, ticket_id, actor="", role="swe", reason="", db=None):
@@ -1458,6 +1465,7 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", "", proj=proj)
     _auto_handoff_notify(cwd, res, "lead", note=note or (sec_notes if sec_done else "QA passed"), db=db)
     return res
 
@@ -1510,6 +1518,7 @@ def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
         except Exception:
             conn.execute("ROLLBACK")
             raise
+    _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", "", proj=proj)
     if res["status"] == "blocked":
         _auto_handoff_notify(cwd, res, "lead", note=f"QA bounce cap reached: {stored_rep}", db=db)
     else:
@@ -1804,6 +1813,7 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
         rc, _, err = run(["set", "-pu", "-t", pid_str, "@role"])
         if rc != 0:
             raise TicketError(f"failed to clear @role on {pid_str}: {err}")
+        run(["set", "-pu", "-t", pid_str, "@qa_status"])
         cleared_lead = clear_lead(cwd, pane_id=pid_str, actor=actor or "user", db=db)
         return {"pane_id": pid_str, "role": "", "cleared_panes": [], "cleared_lead": cleared_lead, "handoff": None}
 
@@ -1820,6 +1830,8 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
     rc, _, err = run(["set", "-p", "-t", pid_str, "@role", rv])
     if rc != 0:
         raise TicketError(f"failed to set @role={rv} on {pid_str}: {err}")
+    if rv != "qa":
+        run(["set", "-pu", "-t", pid_str, "@qa_status"])
 
     if rv == "lead":
         handoff = assign_lead(
@@ -2416,6 +2428,35 @@ def _default_collab_send(from_pane, target_agent, text):
     return afc_collab.send(from_pane, f"@{target_agent.lstrip('@')}", text, auto_on=True)
 
 
+def _set_qa_wait_status(pane_ref, status_text, notify_msg="", proj="", tmux_runner=None):
+    """Best-effort update of @qa_status banner on the window's QA pane (plus optional tmux toast)."""
+    ref = (pane_ref or os.environ.get("TMUX_PANE") or "").strip()
+    if not ref:
+        return ""
+    run = tmux_runner or _default_tmux_run
+    try:
+        panes = _list_window_panes(ref, tmux_runner=run)
+    except TicketError:
+        return ""
+    qa_p = next((p for p in panes if p["role"] == "qa"), None)
+    if not qa_p:
+        return ""
+    if proj and tmux_runner is None and qa_p.get("path") and os.path.isdir(qa_p["path"]):
+        try:
+            if project_root(qa_p["path"]) != proj:
+                return ""
+        except TicketError:
+            return ""
+    if status_text:
+        run(["set", "-p", "-t", qa_p["pane_id"], "@qa_status", status_text])
+        if notify_msg:
+            qa_lbl = f"@{qa_p['agent']}" if qa_p.get("agent") else qa_p["pane_id"]
+            run(["display-message", "-d", "5000", notify_msg.format(qa=qa_lbl)])
+    else:
+        run(["set", "-pu", "-t", qa_p["pane_id"], "@qa_status"])
+    return qa_p["pane_id"]
+
+
 def dispatch_ticket(
     cwd, ticket_id, target_role="swe", from_pane="", note="",
     auto_spawn=True, swe_tool="", qa_tool="", actor="", role="lead",
@@ -2478,6 +2519,18 @@ def dispatch_ticket(
         delivery = sender(fp, target_agent, brief)
     except Exception as e:
         raise TicketError(f"failed to deliver ticket #{ticket_id} to {tr} ({target_agent}): {e}") from e
+
+    # Show "waiting for SWE" badge + toast on the QA split while SWE works; clear once QA receives work.
+    if tr == "swe":
+        _set_qa_wait_status(
+            fp,
+            f"waiting for SWE #{int(ticket_id)}",
+            notify_msg=f"QA/Sec ({{qa}}): waiting for SWE to finish #{int(ticket_id)}",
+            proj=proj,
+            tmux_runner=run,
+        )
+    elif tr == "qa":
+        run(["set", "-pu", "-t", target["pane_id"], "@qa_status"])
 
     now = time.time()
     with _connect(db) as conn:
@@ -2601,6 +2654,11 @@ def spawn_workers(
         if rc != 0 or not new_id:
             raise TicketError(f"failed to spawn {rl} split: {err or f'exit {rc}'}")
         run(["set", "-p", "-t", new_id, "@role", rl])
+        if rl == "qa":
+            wait_lbl = f"waiting for SWE #{int(ticket_id)}" if ticket_id is not None else "waiting for SWE"
+            run(["set", "-p", "-t", new_id, "@qa_status", wait_lbl])
+            if ticket_id is None:
+                run(["display-message", "-d", "5000", f"QA/Sec ({new_id}): {wait_lbl}"])
         spawned[rl] = new_id
         last_target = new_id
 
@@ -2731,8 +2789,27 @@ _BOARD_STATUS_RANK = {
 }
 
 
+_BOARD_SECTIONS = (
+    (("wait_user", "blocked"), "WAITING / BLOCKED", "#bb9af7"),
+    (("doing",), "IN PROGRESS", "#7aa2f7"),
+    (("qa",), "FOR QA", "#e0af68"),
+    (("passed",), "PASSED (APPROVE)", "#9ece6a"),
+    (("ready",), "OPEN", "#a9b1d6"),
+)
+
+_BOARD_BADGE = {
+    "wait_user": "#[fg=#bb9af7,bold]? WAIT YOU#[nobold,default]",
+    "blocked":   "#[fg=#f7768e,bold]! BLOCKED #[nobold,default]",
+    "doing":     "#[fg=#7aa2f7,bold]▶ IN PROG #[nobold,default]",
+    "qa":        "#[fg=#e0af68,bold]◎ FOR QA  #[nobold,default]",
+    "passed":    "#[fg=#9ece6a,bold]✓ PASSED  #[nobold,default]",
+    "ready":     "#[fg=#a9b1d6]☐ OPEN    #[default]",
+    "done":      "#[fg=#9ece6a]✓ DONE    #[default]",
+}
+
+
 def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
-    """Build tmux display-menu argv for Alt+B ticket board + jump to oldest waiting item."""
+    """Build tmux display-menu argv for Alt+B ticket board grouped by status (In Progress, For QA, Open, Done)."""
     st = status_summary(cwd, db=db)
     c = st["counts"]
     tk_bin = os.path.join(real_home(), ".local", "bin", "afc-ticket")
@@ -2748,17 +2825,32 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
             return lead_pane
         return owner_pane or (lead_pane if allow_lead else "")
 
+    proj_name = _tmux_fmt_escape(os.path.basename(st["project"]) or st["project"])
     title = (
-        f"#[align=centre] Board ({'ON' if wf_on else 'OFF'}) "
-        f"▶{c['doing']} ?{c['wait_user']} !{c['blocked']} ☐{c['ready']} "
+        f"#[align=centre] Board ({'ON' if wf_on else 'OFF'}) · {proj_name} · "
+        f"▶{c['doing']} QA:{c['qa']} ?{c['wait_user']} !{c['blocked']} ☐{c['ready']} ✓{c['done']} "
     )
-    args = ["display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-T", title]
+    args = ["display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-T", title, "--"]
 
-    open_rows = [
-        t for t in list_tickets(cwd, db=db)
-        if t["status"] not in TERMINAL_STATUSES
-    ]
+    summary_lbl = (
+        f"-#[nodim,fg=#7aa2f7,bold]InProg:{c['doing']}#[nobold,fg=#565f89] · "
+        f"#[fg=#e0af68,bold]ForQA:{c['qa']}#[nobold,fg=#565f89] · "
+        f"#[fg=#bb9af7,bold]WaitYou:{c['wait_user']}#[nobold,fg=#565f89] · "
+        f"#[fg=#f7768e,bold]Blocked:{c['blocked']}#[nobold,fg=#565f89] · "
+        f"#[fg=#a9b1d6]Open:{c['ready']}#[fg=#565f89] · "
+        f"#[fg=#9ece6a,bold]Done:{c['done']}#[default]"
+    )
+    args += [summary_lbl, "", "", ""]
+
+    all_rows = list_tickets(cwd, db=db)
+    open_rows = [t for t in all_rows if t["status"] not in TERMINAL_STATUSES]
     open_rows.sort(key=lambda t: (_BOARD_STATUS_RANK.get(t["status"], 9), t["id"]))
+    done_rows = sorted(
+        [t for t in all_rows if t["status"] == "done"],
+        key=lambda t: (float(t.get("updated_at") or 0), t["id"]),
+        reverse=True,
+    )
+
     waiting = [t for t in open_rows if t["status"] in ("wait_user", "blocked")]
     if waiting:
         w0 = waiting[0]
@@ -2771,18 +2863,46 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
                 "",
             ]
 
-    if not open_rows:
-        args += ["(no open tickets)", "", ""]
+    if not open_rows and not done_rows:
+        args += ["-(no tickets yet)", "", ""]
     else:
         lead_pane = st.get("lead_pane") or ""
-        for idx, t in enumerate(open_rows[:12]):
-            key = str(idx + 1) if idx < 9 else ""
-            ttitle = _tmux_fmt_escape(t["title"][:36])
-            lbl = f"##{t['id']} [{t['status']}] {t['lane']}/{t['size']} {ttitle}"
-            allow_lead = t["status"] in ("wait_user", "blocked")
-            tpane = _pick_pane(t.get("owner_pane") or "", lead_pane, allow_lead=allow_lead)
-            cmd = f"select-pane -t {_sh_quote(tpane)}" if tpane else ""
-            args += [lbl, key, cmd]
+        qa_pane = ""
+        if any(t["status"] == "qa" for t in open_rows) and pane_id:
+            try:
+                qa_hit = next((p for p in _list_window_panes(pane_id) if p["role"] == "qa"), None)
+                if qa_hit:
+                    qa_pane = qa_hit["pane_id"]
+            except TicketError:
+                pass
+
+        open_cap = 10 if done_rows else 12
+        shown_open = open_rows[:open_cap]
+        key_num = 1
+        for statuses, heading, color in _BOARD_SECTIONS:
+            group = [t for t in shown_open if t["status"] in statuses]
+            if not group:
+                continue
+            total_g = sum(1 for t in open_rows if t["status"] in statuses)
+            args += [f"-#[nodim,fg={color},bold]── {heading} ({total_g}) ──#[default]", "", ""]
+            for t in group:
+                key = str(key_num) if key_num <= 9 else ""
+                key_num += 1
+                ttitle = _tmux_fmt_escape(t["title"][:34])
+                badge = _BOARD_BADGE.get(t["status"], f"[{t['status']}]")
+                lbl = f"{badge} ##{t['id']} [{t['status']}] {t['lane']}/{t['size']} {ttitle}"
+                allow_lead = t["status"] in ("wait_user", "blocked")
+                pref_owner = qa_pane if (t["status"] == "qa" and qa_pane) else (t.get("owner_pane") or "")
+                tpane = _pick_pane(pref_owner, lead_pane, allow_lead=allow_lead)
+                cmd = f"select-pane -t {_sh_quote(tpane)}" if tpane else _menu_run_shell(f"{base} show {int(t['id'])}")
+                args += [lbl, key, cmd]
+
+        if done_rows:
+            args += [f"-#[nodim,fg=#9ece6a,bold]── DONE ({len(done_rows)}) ──#[default]", "", ""]
+            for t in done_rows[:3]:
+                ttitle = _tmux_fmt_escape(t["title"][:34])
+                lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done] {t['lane']}/{t['size']} {ttitle}"
+                args += [lbl, "", _menu_run_shell(f"{base} show {int(t['id'])}")]
 
     toggle_cmd = "off" if wf_on else "on"
     toggle_lbl = "Turn ticket workflow OFF" if wf_on else "Turn ticket workflow ON"

@@ -471,6 +471,13 @@ def main(argv):
         elif cmd == "show":
             res = tickets.get_ticket(cwd, ns.id, db=db)
             _out(res, as_json, lambda d: print(json.dumps(d, indent=2, ensure_ascii=False)))
+            if notify:
+                own = f" owner={res['owner']}" if res.get("owner") else ""
+                deps = f" deps={','.join('#' + str(x) for x in res['depends_on'])}" if res.get("depends_on") else ""
+                _notify_tmux(
+                    f"#{res['id']} [{res['status']}] {res['lane']}/{res['size']}{own}{deps}: {res['title'][:72]}",
+                    5000,
+                )
         elif cmd == "status":
             res = tickets.status_summary(cwd, db=db)
             _out(res, as_json, _print_status)

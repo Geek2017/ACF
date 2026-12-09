@@ -432,17 +432,13 @@ def fake_tmux(args, timeout=5):
         panes.append({'pane_id': nid, 'window_id': '@1', 'pid': '222', 'role': '', 'agent': '', 'path': '$REPO'})
         return 0, nid, ''
     if args[0] == 'set':
-        if '-pu' in args:
+        if '@role' in args:
             pid = args[args.index('-t') + 1]
-            for p in panes:
-                if p['pane_id'] == pid: p['role'] = ''
-        else:
-            pid = args[args.index('-t') + 1]
-            val = args[-1]
+            val = '' if '-pu' in args else args[-1]
             for p in panes:
                 if p['pane_id'] == pid: p['role'] = val
         return 0, '', ''
-    if args[0] in ('run-shell', 'set-option'):
+    if args[0] in ('run-shell', 'set-option', 'display-message'):
         return 0, '', ''
     return 1, '', 'unexpected'
 
@@ -565,7 +561,7 @@ def fake_tmux2(args, timeout=5):
         nid = f'%{next_id2[0]}'; next_id2[0] += 1
         panes2.append({'pane_id': nid, 'window_id': '@9', 'pid': '666', 'role': '', 'agent': f'w{next_id2[0]}', 'path': '$REPO'})
         return 0, nid, ''
-    if args[0] in ('set', 'set-option', 'run-shell'):
+    if args[0] in ('set', 'set-option', 'run-shell', 'display-message'):
         if args[0] == 'set' and '-p' in args and '@role' in args:
             pid = args[args.index('-t') + 1]
             for p in panes2:
@@ -634,9 +630,9 @@ here = os.environ["HERE_DIR"]
 tdir = os.environ["T_DIR"]
 tbin = os.environ["TICKET_BIN"]
 
-# 1. tmux.conf must bind M-r & M-b in root + copy-mode and never pass pane_current_path
+# 1. tmux.conf must bind M-r/M-R & M-b/M-B (Caps Lock safe) in root + copy-mode, show @qa_status, and never pass pane_current_path
 tconf = open(os.path.join(here, "tmux", "tmux.conf"), encoding="utf-8").read()
-cm_r = cm_b = False
+cm_r = cm_b = caps_b = caps_r = False
 for line in tconf.splitlines():
     if "afc-ticket role-menu" in line or "afc-ticket board-menu" in line:
         assert "pane_current_path" not in line, f"unsafe pane_current_path in tmux.conf: {line}"
@@ -644,7 +640,12 @@ for line in tconf.splitlines():
         cm_r = True
     if "bind -T copy-mode" in line and "M-b" in line and "afc-ticket board-menu" in line:
         cm_b = True
-assert cm_r and cm_b, "M-r / M-b missing copy-mode bindings in tmux.conf"
+    if "bind -n M-B" in line and "afc-ticket board-menu" in line:
+        caps_b = True
+    if "bind -n M-R" in line and "afc-ticket role-menu" in line:
+        caps_r = True
+assert cm_r and cm_b and caps_b and caps_r, f"missing bindings in tmux.conf: cm_r={cm_r} cm_b={cm_b} caps_b={caps_b} caps_r={caps_r}"
+assert "@qa_status" in tconf, "pane-border-format missing @qa_status display"
 
 # 2. Real dir containing literal $$AFocus and #hash
 drepo = os.path.join(tdir, "$$AFocus", "sub#1")
@@ -821,17 +822,54 @@ try:
     assert all("Walmart" not in x for x in sf_titles)
     assert oms_titles == ["Walmart OMS secret ticket"]
 
-    # 3. Alt+R and Alt+B include -M (mouse enabled), never leak OMS tickets into SF, prioritize wait_user, and fall back from dead %999 -> live %19
+    # 3. Alt+R and Alt+B include -M (mouse enabled), show full status summary (InProg/ForQA/Open/Done) + section headers + Done tickets, give ready rows a clickable show action, prioritize wait_user, and fall back from dead %999 -> live %19
+    t_done = tickets.add_ticket(sf, "[SF] already shipped item", size="trivial", lane="auto", accept="ok", actor="@lion", role="lead", db=idb)
+    with tickets._connect(idb) as conn:
+        conn.execute("UPDATE tickets SET status='done' WHERE id=?", (t_done["id"],))
     rm = tickets.build_role_menu_args("c1", "%19", sf, current_role="lead", agent="@lion", db=idb)
     bm = tickets.build_board_menu_args("c1", "%19", sf, db=idb, live_panes={"%19"})
     assert rm[:2] == ["display-menu", "-M"], f"Alt+R missing -M: {rm[:4]}"
     assert bm[:2] == ["display-menu", "-M"], f"Alt+B missing -M: {bm[:4]}"
+    bm_title = bm[bm.index("-T") + 1]
+    assert "QA:0 " in bm_title and "✓1 " in bm_title, f"Alt+B title missing QA/Done counts: {bm_title}"
+    bm_joined = " ".join(str(x) for x in bm)
+    assert "InProg:0" in bm_joined and "ForQA:0" in bm_joined and "Done:1" in bm_joined, f"missing status summary row: {bm[:15]}"
+    assert "── DONE (1) ──" in bm_joined and "already shipped item" in bm_joined, f"missing DONE section in board: {bm}"
     assert all("Walmart" not in str(x) for x in bm), f"OMS ticket leaked into SF board-menu: {bm}"
     j_idx = bm.index("j")
     assert bm[j_idx + 1] == "select-pane -t '%19'", f"dead owner_pane did not fall back to live lead_pane: {bm[j_idx:j_idx+2]}"
     k1_idx = bm.index("1")
     assert "[wait_user]" in bm[k1_idx - 1], f"wait_user ticket not prioritized to top of list: {bm[k1_idx-1]}"
     assert bm[k1_idx + 1] == "select-pane -t '%19'", f"wait_user row did not fall back to live lead_pane: {bm[k1_idx:k1_idx+2]}"
+    k2_idx = bm.index("2")
+    assert "show " in bm[k2_idx + 1] and "--notify" in bm[k2_idx + 1], f"ready row missing clickable show action: {bm[k2_idx:k2_idx+2]}"
+
+    # 3b. QA wait status: dispatch to SWE sets @qa_status='waiting for SWE #id' + toast; dispatch to QA clears @qa_status
+    qa_calls = []
+    qa_panes = [
+        {"pane_id": "%19", "window_id": "@3", "pid": "100", "role": "lead", "agent": "lion", "path": sf},
+        {"pane_id": "%21", "window_id": "@3", "pid": "101", "role": "swe", "agent": "mole", "path": sf},
+        {"pane_id": "%22", "window_id": "@3", "pid": "102", "role": "qa", "agent": "lark", "path": sf},
+    ]
+    def qa_fake_tmux(args, timeout=5):
+        qa_calls.append(list(args))
+        if args[0] == "list-panes":
+            lines = [f"{p['pane_id']}\t{p['window_id']}\t{p['pid']}\t{p['role']}\t{p['agent']}\t{p['path']}" for p in qa_panes]
+            return 0, "\n".join(lines), ""
+        return 0, "", ""
+    t_ready = tickets.list_tickets(sf, status="ready", db=idb)[0]
+    tickets.dispatch_ticket(
+        sf, t_ready["id"], target_role="swe", from_pane="%19", actor="@lion", role="lead",
+        tmux_runner=qa_fake_tmux, collab_sender=lambda fp, tgt, body: "sent", db=idb,
+    )
+    assert ["set", "-p", "-t", "%22", "@qa_status", f"waiting for SWE #{t_ready['id']}"] in qa_calls, f"missing @qa_status set: {qa_calls}"
+    assert any(c[0] == "display-message" and "waiting for SWE" in c[-1] for c in qa_calls), f"missing QA wait toast: {qa_calls}"
+    qa_calls.clear()
+    tickets.dispatch_ticket(
+        sf, t_ready["id"], target_role="qa", from_pane="%19", actor="@lion", role="lead",
+        tmux_runner=qa_fake_tmux, collab_sender=lambda fp, tgt, body: "sent", db=idb,
+    )
+    assert ["set", "-pu", "-t", "%22", "@qa_status"] in qa_calls, f"QA dispatch did not clear @qa_status: {qa_calls}"
 
     # 4. resolve_role_models inherits parent git-root project-modes.json fallback, prefers exact subproject key
     pm_file = os.path.join(tdir, "pm-iso.json")
