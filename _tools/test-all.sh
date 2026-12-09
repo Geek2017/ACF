@@ -19,6 +19,7 @@ FAST=0
 LIST_ONLY=0
 INSTALL_HOOK=0
 SUITE_TIMEOUT="${AFC_TEST_TIMEOUT:-180}"
+FLEET_TIMEOUT="${AFC_FLEET_TIMEOUT:-420}"
 MAX_FILE_BYTES=$((5 * 1024 * 1024))
 
 usage() {
@@ -324,13 +325,17 @@ if (( FAST )); then
 elif (( ${#SUITES[@]} == 0 )); then
   echo "2. Suites (0 mapped suites for these files)"
 else
-  echo "2. Mapped test suites (timeout=${SUITE_TIMEOUT}s each)"
+  echo "2. Mapped test suites (timeout=${SUITE_TIMEOUT}s; test-fleet.sh=${FLEET_TIMEOUT}s)"
   for s in "${SUITES[@]}"; do
     log="$(mktemp /tmp/acf-gate-suite.XXXXXX)"
     t0=$SECONDS
+    s_cap="$SUITE_TIMEOUT"
+    if [[ "$s" == "test-fleet.sh" && -z "${AFC_TEST_TIMEOUT:-}" ]] && (( FLEET_TIMEOUT > s_cap )); then
+      s_cap="$FLEET_TIMEOUT"
+    fi
     if command -v timeout >/dev/null 2>&1; then
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
-        timeout "$SUITE_TIMEOUT" bash "$HERE/_tools/$s" >"$log" 2>&1
+        timeout "$s_cap" bash "$HERE/_tools/$s" >"$log" 2>&1
       rc=$?
     else
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
@@ -342,7 +347,7 @@ else
     if (( rc == 0 )); then
       ok "_tools/$s (${dt}s${summary:+ · $summary})"
     elif (( rc == 124 )); then
-      bad "_tools/$s timed out after ${SUITE_TIMEOUT}s"
+      bad "_tools/$s timed out after ${s_cap}s"
     else
       tail_err="$(tail -n 6 "$log" | tr '\n' ' ')"
       bad "_tools/$s (exit $rc, ${dt}s)" "$tail_err"

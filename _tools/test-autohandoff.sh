@@ -306,6 +306,31 @@ act, why = ah.evaluate(G, [G, Q_SAME, Q_MAIN], time.time(), THR)
 t("Antigravity cut off with bg task: skips same-acct peer @orca, hands to spare @deer",
   act == "peer" and not calls["hswitch"] and calls["handoff"] == [("%15", "@wren", "@deer", True)], (act, why, calls))
 
+# ---- Antigravity: cold-cache "checking" waits cleanly up to WARM_WAIT_SEC, switches once warm, else falls through to ask
+reset(); SCREENS["%15"] = IDLE
+AGY_API.update({"others": 96, "company": None, "kcai": None, "main": 90})
+ah._memo[("agy_raw", "company")] = "checking"
+ah._memo[("agy_raw", "kcai")] = "checking"
+t_warm = time.time()
+act, why = ah.evaluate(G, [G, N], t_warm, THR)
+t("cold agy cache ('checking'): waits instead of false ask",
+  act == "wait" and "warming" in why and not calls["menu"] and not calls["hswitch"], (act, why))
+# Still warming at +30s -> waits again
+act, why = ah.evaluate(G, [G, N], t_warm + 30, THR)
+t("still warming at +30s: keeps waiting", act == "wait" and not calls["menu"], (act, why))
+# Once company warms up (0% used) -> immediately passes to company!
+AGY_API["company"] = 0; ah._memo.pop(("agy_raw", "company"), None)
+act, why = ah.evaluate(G, [G, N], t_warm + 35, THR)
+t("after warming completes: passes to agy:company",
+  act == "switch" and calls["hswitch"] == [("agy:company", "%15", "1005", "handoff")], (act, why, calls["hswitch"]))
+# If warming hangs past WARM_WAIT_SEC (90s), bounded fallback to ask_where
+reset(); AGY_API.update({"others": 96, "company": None, "kcai": None, "main": 90})
+ah._memo[("agy_raw", "company")] = "checking"
+act, _ = ah.evaluate(G, [G, N], t_warm, THR)
+act, why = ah.evaluate(G, [G, N], t_warm + ah.WARM_WAIT_SEC + 5, THR)
+t("warming past WARM_WAIT_SEC: bounded fallback to ask", act == "ask" and len(calls["menu"]) == 1, (act, why))
+ah._memo.clear()
+
 # ---- Antigravity: NO other agy account has room -> ask user where to pass it
 reset(); SCREENS["%15"] = IDLE
 AGY_API.update({"others": 96, "company": 92, "kcai": 88, "main": 85})
@@ -415,6 +440,89 @@ if tmux -L "${AGENTS_SOCK:-agents}" has-session 2>/dev/null; then
   check "dry run moves nothing" '[[ -z "$moved" ]]' "$out"
 else
   echo "  skip  no fleet running"
+fi
+
+echo "5. End-to-end sandboxed tmux test (real afc-handoff -> agents --switch agy:company)"
+if command -v tmux >/dev/null 2>&1; then
+  E2E="$T/e2e"; EH="$E2E/home"; ESOCK="acftest-ah-$$"
+  mkdir -p "$EH/.local/bin" "$EH/.local/lib/afc" "$EH/.config/agents" "$E2E/run" "$E2E/proj" "$EH/.agy-homes/others/.gemini" "$EH/.agy-homes/company/.gemini"
+  chmod 700 "$E2E/run"
+  ln -s "$(command -v tmux)" "$EH/.local/bin/tmux"
+  ln -s "$HERE/bin/agents" "$EH/.local/bin/agents"
+  ln -s "$HERE/bin/afc-handoff" "$EH/.local/bin/afc-handoff"
+  for f in "$HERE"/lib/afc/*.py; do ln -s "$f" "$EH/.local/lib/afc/$(basename "$f")"; done
+  printf 'main ~\nothers ~/.agy-homes/others\ncompany ~/.agy-homes/company\n' > "$EH/.config/agents/accounts-agy"
+  printf 'start-gap 0\nnotify-wait off\n' > "$EH/.config/agents/settings"
+  printf 'P1 %s\n' "$E2E/proj" > "$EH/.config/agents/projects"
+  cat > "$EH/.local/bin/agy" <<'EOF'
+#!/bin/bash
+echo "HOME=$HOME | ARGS=$*" >> "$REAL_LOG"
+printf '● Ready.\n──────────────────────────────\n> \n──────────────────────────────\n? for shortcuts   Gemini 4 Neon · high\n'
+while :; do sleep 3600; done
+EOF
+  cat > "$EH/.local/bin/llm-usage" <<'EOF'
+#!/bin/bash
+case "$1" in
+  "agy others")  echo "left G:S4.00% W50.00%" ;;
+  "agy company") echo "left G:S100.00% W100.00%" ;;
+  "agy main")    echo "left G:S20.00% W50.00%" ;;
+esac
+EOF
+  cat > "$EH/.local/bin/afc-agent-info" <<'EOF'
+#!/bin/bash
+if [[ "$1" == --chat && "$2" == agy ]]; then printf 'chat-e2e-1\t/tmp/fake.db\n'; else echo 'Gemini 4 Neon|high||10k 5%'; fi
+EOF
+  cat > "$EH/.local/bin/afc-logs" <<'EOF'
+#!/bin/bash
+if [[ "$1" == file ]]; then
+  f="$HOME/handover-$2.md"
+  echo "# Handover $2" > "$f"
+  echo "$f"
+fi
+exit 0
+EOF
+  cat > "$EH/.local/bin/notify-send" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+  chmod +x "$EH/.local/bin/agy" "$EH/.local/bin/llm-usage" "$EH/.local/bin/afc-agent-info" "$EH/.local/bin/afc-logs" "$EH/.local/bin/notify-send"
+  e2e_env() {
+    env -u TMUX -u TMUX_PANE -u AGENTS_ACCOUNTS -u AGENTS_ACCOUNTS_AGY -u AGENTS_SETTINGS -u AGENTS_LIST -u AFC_AUTO_HANDOFF \
+      HOME="$EH" REAL_LOG="$E2E/started.log" XDG_RUNTIME_DIR="$E2E/run" AGENTS_SOCK="$ESOCK" \
+      AGENTS_LOAD="$E2E/load" PATH="$EH/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+  }
+  echo "0 10 30" > "$E2E/load"
+  e2e_env tmux -L "$ESOCK" new-session -d -s agents -n P1 -c "$E2E/proj" "$EH/.local/bin/agents --pane agy-bypass 0 others"
+  epane=$(e2e_env tmux -L "$ESOCK" display-message -p -t agents:1.1 '#{pane_id}')
+  e2e_env tmux -L "$ESOCK" set-option -p -t "$epane" @agent wren
+  e2e_env tmux -L "$ESOCK" set-option -p -t "$epane" @role lead
+  e2e_env tmux -L "$ESOCK" set-option -p -t "$epane" @busy 0
+  # Wait for stub agy to render its prompt
+  for _ in $(seq 30); do
+    grep -q 'others' "$E2E/started.log" 2>/dev/null && e2e_env tmux -L "$ESOCK" capture-pane -p -t "$epane" | grep -q 'for shortcuts' && break
+    sleep 0.2
+  done
+  pid_before=$(e2e_env tmux -L "$ESOCK" display-message -p -t "$epane" '#{pane_pid}')
+  out=$(e2e_env "$EH/.local/bin/afc-handoff" tick 2>&1); rc=$?
+  for _ in $(seq 30); do
+    grep -q 'company' "$E2E/started.log" 2>/dev/null && break
+    sleep 0.2
+  done
+  pid_after=$(e2e_env tmux -L "$ESOCK" display-message -p -t "$epane" '#{pane_pid}')
+  role_after=$(e2e_env tmux -L "$ESOCK" display-message -p -t "$epane" '#{@role}')
+  agent_after=$(e2e_env tmux -L "$ESOCK" display-message -p -t "$epane" '#{@agent}')
+  last_line=$(tail -n 1 "$E2E/started.log" 2>/dev/null || true)
+  e2e_env tmux -L "$ESOCK" kill-server 2>/dev/null || true
+  check "E2E: afc-handoff tick switches agy:others (96%) -> agy:company (0%)" \
+    '[[ $rc -eq 0 && "$out" == *"switch"* && "$out" == *"agy:others -> agy:company"* ]]' "rc=$rc out=$out"
+  check "E2E: pane respawned with new PID on company HOME" \
+    '[[ -n "$pid_after" && "$pid_after" != "$pid_before" && "$last_line" == *"HOME=$EH/.agy-homes/company"* ]]' "before=$pid_before after=$pid_after line=$last_line"
+  check "E2E: preserved --dangerously-skip-permissions (bypass) and passed handover brief" \
+    '[[ "$last_line" == *"--dangerously-skip-permissions"* && "$last_line" == *"--prompt-interactive"* && "$last_line" == *"handover-chat-e2e-1.md"* ]]' "$last_line"
+  check "E2E: preserved @role=lead and @agent=wren across respawn" \
+    '[[ "$role_after" == "lead" && "$agent_after" == "wren" ]]' "role=$role_after agent=$agent_after"
+else
+  echo "  skip  tmux not installed"
 fi
 
 echo

@@ -841,6 +841,64 @@ PY
 [[ "$iso_ok" == "OK" ]] \
   && ok "sibling fleet projects isolate boards/Leads under shared .git; Alt+B/Alt+R enable mouse (-M), prioritize wait_user, and fall back to live Lead" || bad "project isolation / menu mouse" "$iso_ok"
 
+# Regression: bin/agents persists @role (lead/swe/qa) across layout_save -> kill -> layout_restore and re-syncs tickets.db Lead automatically
+if command -v tmux >/dev/null 2>&1; then
+  role_persist_ok=$(HERE_DIR="$HERE" T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" bash -c '
+    set -euo pipefail
+    R="$T_DIR/role-e2e"; H="$R/home"; SOCK="acftest-role-$$"; DB="$R/tickets.db"; P1="$R/proj"
+    mkdir -p "$H/.local/bin" "$H/.local/lib/afc" "$H/.config/agents" "$H/.claude/projects" "$R/run" "$P1"
+    chmod 700 "$R/run"
+    cleanup() { env -u TMUX HOME="$H" AGENTS_SOCK="$SOCK" tmux -L "$SOCK" kill-server 2>/dev/null || true; }
+    trap cleanup EXIT
+    ln -s "$(command -v tmux)" "$H/.local/bin/tmux"
+    ln -s "$HERE_DIR/bin/agents" "$H/.local/bin/agents"
+    ln -s "$HERE_DIR/bin/afc-ticket" "$H/.local/bin/afc-ticket"
+    ln -s "$HERE_DIR/bin/afc-collab" "$H/.local/bin/afc-collab"
+    ln -s "$HERE_DIR/tmux/tmux.conf" "$H/.tmux.conf"
+    for f in "$HERE_DIR"/lib/afc/*.py; do ln -s "$f" "$H/.local/lib/afc/$(basename "$f")"; done
+    printf "P1 %s\n" "$P1" > "$H/.config/agents/projects"
+    printf "main ~/.claude\n" > "$H/.config/agents/accounts"
+    printf "start-gap 0\nnotify-wait off\n" > "$H/.config/agents/settings"
+    echo "0 10 30" > "$R/load"
+    cat > "$H/.local/bin/claude" <<'\''EOF'\''
+#!/bin/bash
+cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; mkdir -p "$cfg/sessions" "$HOME/.claude/projects/stub"
+id=""; prev=""; for a in "$@"; do [[ "$prev" == --resume ]] && id=$a; prev=$a; done
+[[ -n "$id" ]] || id=$(cat /proc/sys/kernel/random/uuid)
+echo "{\"pid\":$$,\"sessionId\":\"$id\"}" > "$cfg/sessions/$$.json"
+: >> "$HOME/.claude/projects/stub/$id.jsonl"
+while :; do sleep 3600; done
+EOF
+    chmod +x "$H/.local/bin/claude"
+    sb() {
+      env -u TMUX -u TMUX_PANE -u AGENTS_LIST -u AGENTS_ACCOUNTS -u AGENTS_SETTINGS -u AGENTS_LAYOUT \
+        HOME="$H" AGENTS_SOCK="$SOCK" XDG_RUNTIME_DIR="$R/run" AGENTS_LOAD="$R/load" \
+        AFC_TICKETS_DB="$DB" PATH="$H/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+    }
+    sb "$H/.local/bin/agents" </dev/null >/dev/null 2>&1
+    sleep 1
+    p0=$(sb tmux -L "$SOCK" display-message -p -t agents:1.1 "#{pane_id}")
+    sb "$H/.local/bin/afc-collab" name "$p0" >/dev/null 2>&1
+    sb "$H/.local/bin/afc-ticket" --cwd "$P1" role-set "$p0" lead --actor user >/dev/null 2>&1
+    # Save layout via --kill, then restart and verify @role=lead & tickets.db lead_pane survive
+    echo y | sb "$H/.local/bin/agents" --kill >/dev/null 2>&1
+    grep -qE $'\''^P\tclaude\tmain\t[0-9a-f-]{36}\t[am-]*L\t'\'' "$H/.local/state/afc/layout" || { echo "missing L flag in layout"; cat "$H/.local/state/afc/layout"; exit 1; }
+    sleep 1
+    sb "$H/.local/bin/agents" </dev/null >/dev/null 2>&1
+    sleep 1.5
+    p_new=$(sb tmux -L "$SOCK" display-message -p -t agents:1.1 "#{pane_id}")
+    r_new=$(sb tmux -L "$SOCK" display-message -p -t "$p_new" "#{@role}")
+    a_new=$(sb tmux -L "$SOCK" display-message -p -t "$p_new" "#{@agent}")
+    [[ "$r_new" == "lead" ]] || { echo "role not restored: [$r_new]"; exit 1; }
+    [[ -n "$a_new" ]] || { echo "agent name not restored"; exit 1; }
+    db_info=$(python3 -I -c "import sys; sys.path.insert(0, \"$LIB_DIR\"); import tickets; c=tickets.get_project_config(\"$P1\", db=\"$DB\"); print(c[\"lead_pane\"], c[\"lead_agent\"])")
+    [[ "$db_info" == "$p_new @$a_new" ]] || { echo "tickets.db Lead mismatch: got [$db_info] want [$p_new @$a_new]"; exit 1; }
+    echo "OK"
+  ' 2>&1)
+  [[ "$role_persist_ok" == "OK" ]] \
+    && ok "bin/agents persists @role=lead across restart and auto-syncs tickets.db lead_pane & lead_agent" || bad "role persistence on restart" "$role_persist_ok"
+fi
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

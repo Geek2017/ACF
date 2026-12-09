@@ -51,6 +51,7 @@ FRESH_SEC = 1800        # a status-line figure older than this is not trusted
 COOLDOWN_SEC = 1800     # one move per pane, and one alert per account or cut-off pane, in this time
 RECHECK_SEC = 300       # a pane nothing could be done for is looked at again after this time
 CONTINUE_SEC = 180      # after a cut-off move, "continue" is typed within this time or not at all
+WARM_WAIT_SEC = 90      # max seconds to wait for a cold llm-usage agy cache ("checking") before asking
 MAX_ACTIONS = 3         # actions per run
 MAX_PANES = 200
 SCREEN_LINES = 40
@@ -210,15 +211,22 @@ def agy_model_group(pane_pid, raw="", now=None):
     return "G"
 
 
+def agy_raw_usage(acct):
+    """Raw llm-usage line for an Antigravity account (memoized per run), or ''."""
+    if not acct:
+        return ""
+    key = ("agy_raw", acct)
+    if key not in _memo:
+        rc, out = _run([_bin("llm-usage"), f"agy {acct}"], CALL_TIMEOUT)
+        _memo[key] = (out or "").strip() if rc == 0 else ""
+    return _memo[key]
+
+
 def agy_api_top(acct, group="G"):
     """An Antigravity account's plan use (0-100) for `group` from llm-usage, else None."""
     if not acct:
         return None
-    key = ("agy_raw", acct)
-    if key not in _memo:
-        rc, out = _run([_bin("llm-usage"), f"agy {acct}"], CALL_TIMEOUT)
-        _memo[key] = out if rc == 0 else ""
-    return parse_agy_used(_memo[key], group=group)
+    return parse_agy_used(agy_raw_usage(acct), group=group)
 
 
 def _read_accounts(env_var, filename):
@@ -275,16 +283,23 @@ def claude_rooms(panes, now, skip):
     return use
 
 
-def agy_rooms(skip, group="G"):
-    """{account: plan use %} for each Antigravity account but `skip` whose group quota is known."""
-    use = {}
+def agy_rooms_status(skip, group="G"):
+    """Return ({account: plan use %}, [warming accounts]) across Antigravity accounts other than `skip`."""
+    use, warming = {}, []
     for n in agy_accounts():
         if n == skip:
             continue
         u = agy_api_top(n, group=group)
         if u is not None:
             use[n] = u
-    return use
+        elif _memo.get(("agy_raw", n), "").strip().lower() == "checking":
+            warming.append(n)
+    return use, warming
+
+
+def agy_rooms(skip, group="G"):
+    """{account: plan use %} for each Antigravity account but `skip` whose group quota is known."""
+    return agy_rooms_status(skip, group=group)[0]
 
 
 def best_room(rooms, thr):
@@ -750,8 +765,14 @@ def evaluate(p, panes, now, thr, dry_run=False, deep=False):
         what = f"Claude {acct} has used {use}% of a plan limit"
 
     if label == "Antigravity":
-        rooms = agy_rooms(skip=acct, group=grp)
+        rooms, warming = agy_rooms_status(skip=acct, group=grp)
         to = next_agy_account(acct, rooms, thr)
+        if not to and warming:
+            ws = float(st.get("warm_since") or 0) if st.get("fp") == fp and st.get("pid") == p["pid"] else 0.0
+            if not ws or (now - ws) < WARM_WAIT_SEC:
+                if not dry_run and not ws:
+                    _save(p["pane"], {"at": 0, "action": "warm", "pid": p["pid"], "fp": fp, "warm_since": now})
+                return "wait", f"agy quota warming ({','.join(warming)})"
         if to:
             if agy_bg_task(raw):
                 if not hit:

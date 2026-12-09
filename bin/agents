@@ -1178,7 +1178,9 @@ pane_line() {  # pane pid, flag, pane id -> that split's P line; fails while its
   fi
   [[ "$acct" =~ ^[A-Za-z0-9_.-]+$ ]] || acct=-
   [[ "$chat" =~ ^[A-Za-z0-9_.-]+$ && "$chat" != -* ]] || chat=-
-  f="${2#-}$mode"; [[ -n "$f" ]] || f=-      # a = the focused split, m = minimised, p = started in plan mode
+  local rflag=""
+  case "${4:-}" in lead) rflag=L ;; swe) rflag=S ;; qa) rflag=Q ;; esac
+  f="${2#-}$mode$rflag"; [[ -n "$f" ]] || f=-   # a=focused, m=minimised, p=plan, L/S/Q=role
   printf -v PLINE 'P\t%s\t%s\t%s\t%s\t%s' "$kind" "$acct" "$chat" "$f" "${cwd:-$HOME}"
 }
 
@@ -1258,25 +1260,25 @@ grid_below() {  # pane id -> the same, for "split below this one" (Alt+-): below
 }
 
 layout_scan() {  # prints the running fleet as W and P lines; fails when it cannot be read whole
-  local wins panes hidden win name project layout council w pid flag id PLINE
+  local wins panes hidden win name project layout council w pid flag id prole PLINE
   local -a plines
   wins=$(t list-windows -t "$SESSION" -F "#{window_id}$TAB#{?window_name,#{window_name},-}$TAB#{?#{@project},#{@project},-}$TAB#{window_layout}$TAB#{?#{@council},c,-}") || return 1
   # A council open as a split (or grid) in a project tab (Alt+K) is a meeting, not kept over a restart:
   # its panes (@council_chat, @council_member) get no window, so the loop below leaves them out while
   # keeping the project's own coding panes.
-  panes=$(t list-panes -s -t "$SESSION" -F "#{?#{||:#{@council_chat},#{@council_member}},-,#{window_id}}$TAB#{pane_pid}$TAB#{?pane_active,a,-}$TAB#{pane_id}") || return 1
+  panes=$(t list-panes -s -t "$SESSION" -F "#{?#{||:#{@council_chat},#{@council_member}},-,#{window_id}}$TAB#{pane_pid}$TAB#{?pane_active,a,-}$TAB#{pane_id}$TAB#{?#{@role},#{@role},-}") || return 1
   # Minimised splits wait in the holding session afcmin (afc-min); @min_from is the tab each came from
-  hidden=$(t list-panes -s -t "=afcmin" -F "#{?#{@min_from},#{@min_from},-}$TAB#{pane_pid}${TAB}m$TAB#{pane_id}" 2>/dev/null || true)
+  hidden=$(t list-panes -s -t "=afcmin" -F "#{?#{@min_from},#{@min_from},-}$TAB#{pane_pid}${TAB}m$TAB#{pane_id}$TAB#{?#{@role},#{@role},-}" 2>/dev/null || true)
   scan_procs
   while IFS=$TAB read -r win name project layout council; do
     [[ -n "$win" ]] || continue
     # Dedicated council tab (@council with no project): skip. Shared project tab: keep its non-council panes.
     [[ "$council" == c && "$project" == - ]] && continue
     plines=()
-    while IFS=$TAB read -r w pid flag id; do
+    while IFS=$TAB read -r w pid flag id prole; do
       [[ "$w" == "$win" && -n "$pid" ]] || continue
       # Call pane_line directly (no subshell!) so TRK[$id] updates survive for activity().
-      pane_line "$pid" "$flag" "$id" || return 1
+      pane_line "$pid" "$flag" "$id" "$prole" || return 1
       plines+=("$PLINE")
     done <<< "$panes"$'\n'"$hidden"
     [[ "$council" == c && ${#plines[@]} -eq 0 ]] && continue
@@ -1286,7 +1288,7 @@ layout_scan() {  # prints the running fleet as W and P lines; fails when it cann
 }
 
 # What tells one arrangement of the fleet from another: one cheap question to tmux, which the watcher asks first
-layout_sig() { t list-panes -a -F '#{window_id} #{window_name} #{@project} #{window_layout} #{pane_pid} #{@min_from}' 2>/dev/null; }
+layout_sig() { t list-panes -a -F '#{window_id} #{window_name} #{@project} #{window_layout} #{pane_pid} #{@min_from} #{@role}' 2>/dev/null; }
 
 # Nothing is written unless the whole fleet was read and did not change meanwhile. A fleet that is
 # going down (panes closing one after another, the server gone) therefore never replaces the last
@@ -1468,7 +1470,7 @@ layout_show() {  # the saved layout, readable (accounts by their label, as the f
       P) case "$a" in term) a=terminal; b=""; c="" ;; *) b=$(label_of "$b")
             if [[ "$c" != - ]]; then c="chat ${c:0:8}"; elif [[ "$a" == gemini || "$a" == opencode || "$a" == devin ]]; then c="latest chat"; else c="new chat"; fi ;;
          esac
-         printf '      %-9s %-10s %-14s %s%s%s\n' "$a" "$b" "$c" "$e" "$([[ "$d" == *m* ]] && echo '   (minimised)' || true)" "$([[ "$d" == *p* ]] && echo '   (plan mode)' || true)" ;;
+         printf '      %-9s %-10s %-14s %s%s%s%s\n' "$a" "$b" "$c" "$e" "$([[ "$d" == *m* ]] && echo '   (minimised)' || true)" "$([[ "$d" == *p* ]] && echo '   (plan mode)' || true)" "$(case "$d" in *L*) echo '   (lead)' ;; *S*) echo '   (swe)' ;; *Q*) echo '   (qa)' ;; esac)" ;;
     esac
   done < "$LAYOUT"
 }
@@ -1543,6 +1545,15 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
         t select-layout -t "$win" tiled >/dev/null 2>&1 || true   # keeps room for the next split
       fi
       [[ "$flag" == *a* ]] && focus=$id
+      prole=""
+      case "$flag" in *L*) prole=lead ;; *S*) prole=swe ;; *Q*) prole=qa ;; esac
+      if [[ -n "$prole" ]]; then
+        t set -p -t "$id" @role "$prole" 2>/dev/null || true
+        if [[ "$prole" == lead && -x "$HOME/.local/bin/afc-ticket" ]]; then
+          [[ -x "$HOME/.local/bin/afc-collab" ]] && AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-collab" name "$id" >/dev/null 2>&1 || true
+          AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-ticket" --cwd "$cwd" role-set "$id" lead --actor user >/dev/null 2>&1 || true
+        fi
+      fi
       if [[ "$flag" == *m* ]]; then t run-shell "$HOME/.local/bin/afc-min hide $id" >/dev/null 2>&1 || true
       else last=$id; fi   # a minimised split leaves the tab at once, so the next one is not split off it
     done
