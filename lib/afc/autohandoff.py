@@ -2,29 +2,41 @@
 
 Trigger, on a fleet pane whose turn has ended:
   - its Claude account has used `auto-handoff` percent (default 95) of the 5-hour session limit or
-    the weekly limit (the pane's own status line, else claude-usage), or
+    the weekly limit (the pane's own status line, else claude-usage),
+  - its Antigravity account has used `auto-handoff` percent (default 95) of its active model group's
+    session or weekly quota (llm-usage "agy <acct>"), or
   - the tool's own out-of-credits notice is the latest news above its open prompt (any tool).
 Action, the first that fits:
   1. switch  Claude: the pane restarts on the Claude account with the most room, in the same chat
              (`agents --switch`, as Alt+G does). After a real cut-off it then types "continue" once
              the chat is back, so the cut turn goes on.
-  2. peer    cut off, and no account has room (or not Claude): the work goes to an idle agent of the
-             same project with room, as `/collab takeover` does (collab.handoff).
-  3. alert   neither: the user is told (tmux message and desktop notification).
-Close to a limit but not cut off, it never wakes a peer: the turn may be finished, and a peer would
-redo it. Codex, Gemini and Antigravity chats do not move between accounts, so those act on a cut-off only.
+             Antigravity: the pane passes to the next Antigravity account with room
+             (`agents --switch agy:<next> ... handoff[-continue]`, preserving bypass mode). If a
+             background task is running and it was cut off, falls back to an idle spare-account Agy
+             peer without killing the pane.
+  2. ask     Antigravity with no other Agy account that has room: opens a mouse-clickable tmux menu
+             (empty hotkeys, so typing elsewhere never triggers it) asking where to pass the work
+             (idle peers with room, or switch with handoff to Claude/Codex/Gemini).
+  3. peer    cut off (non-Agy tools, or Claude with no spare Claude account): the work goes to an
+             idle agent of the same project with room (collab.handoff), never picking a peer on the
+             same spent account or an exhausted Claude/Agy account.
+  4. alert   no option left (or no attached tmux client for ask): the user is told via tmux message
+             and desktop notification.
 Antigravity can put its feedback question where its input box was. A pane that is cut off is only read,
 so the question does not hold its work back; nothing is typed into a pane that shows it.
 
-Safe and bounded: a restart happens only when nothing would be lost (turn ended, no background shell
-or workflow, no question or dialog open, no unsent draft, not in copy mode, not asleep, not a council
-pane). A target account must be ROOM_MARGIN points below the limit, so two accounts never swap back
-and forth. One action per pane per COOLDOWN_SEC, MAX_ACTIONS per run, every outside call under a timeout.
+Safe and bounded: a restart happens only when nothing would be lost (turn ended, no background shell,
+background task, or workflow, no question or dialog open, no unsent draft, not in copy mode, not asleep,
+not a council pane). A target account must be ROOM_MARGIN points below the limit, so two accounts never
+swap back and forth. Handled cut-offs and asks are fingerprinted so the same dead error never repeats
+every COOLDOWN_SEC. MAX_ACTIONS per run, every outside call under a timeout.
 """
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 
@@ -46,7 +58,7 @@ CALL_TIMEOUT = 8
 SWITCH_TIMEOUT = 25
 NUDGE = "continue"
 AGENT_TOOLS = ("Claude", "Codex", "Gemini", "Antigravity", "Copilot", "OpenCode")
-ACTED = ("switch", "continue", "peer", "alert", "failed")
+ACTED = ("switch", "continue", "peer", "ask", "alert", "failed")
 NOTE = "auto-handoff: a plan limit cut the source agent off; go on with its unfinished work"
 
 _FIELDS = ("pane", "agent", "window", "project", "pid", "path", "busy", "bgshell",
@@ -55,6 +67,8 @@ _FMT = "\t".join(("#{pane_id}", "#{@agent}", "#{window_id}", "#{@project}", "#{p
                   "#{pane_current_path}", "#{@busy}", "#{@bgshell}", "#{pane_in_mode}",
                   "#{alternate_on}", "#{@state}", "#{@council_chat}", "#{@council_member}"))
 _USE_TOK_RE = re.compile(r"^[SW](\d{1,3})%!?$")
+_AGY_TOK_RE = re.compile(r"^[SW](\d{1,3}(?:\.\d+)?)%!?$")
+_AGY_TASK_RE = re.compile(r"\b[1-9]\d*\s+task\(s\)")
 PANE_RE = re.compile(r"^%\d{1,6}$")
 # Antigravity's feedback question, the last rows above its footer (a narrow pane wraps it)
 FEEDBACK_RE = re.compile(r"How's\s+the\s+CLI\s+experience\s+so\s+far\?[^\[]{0,60}"
@@ -151,9 +165,65 @@ def api_top(acct):
     return _memo[("api", acct)]
 
 
-def claude_accounts():
-    """The fleet's Claude account names, in the order of ~/.config/agents/accounts."""
-    path = os.environ.get("AGENTS_ACCOUNTS") or os.path.join(os.path.expanduser("~"), ".config", "agents", "accounts")
+def parse_agy_used(text, group="G"):
+    """'left G:S86.02% W96.43% C:S100.00%' -> max percent USED (0-100) for group ('G'|'C'|'A'), else None."""
+    s = (text or "").strip()
+    if not s.startswith("left "):
+        return None
+    grp = (group or "G").upper()
+    cur, used = "", []
+    for tok in s.split()[1:]:
+        if len(tok) >= 2 and tok[0].isalpha() and tok[1] == ":":
+            cur = tok[0].upper()
+            tok = tok[2:]
+        if cur != grp:
+            continue
+        m = _AGY_TOK_RE.match(tok)
+        if not m:
+            continue
+        left = max(0.0, min(100.0, float(m.group(1))))
+        used.append(int(100.0 - left + 0.5))
+    return max(used) if used else None
+
+
+def agy_model_group(pane_pid, raw="", now=None):
+    """Quota group ('G' Gemini, 'C' Claude/GPT, 'A' Argon) for an Antigravity pane."""
+    model = ""
+    if pane_pid:
+        path = os.path.join(_runtime_dir(), "afc-panes", f"x{pane_pid}")
+        try:
+            t_now = time.time() if now is None else now
+            if t_now - os.path.getmtime(path) <= FRESH_SEC:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    model = f.readline(512).strip().split("|", 1)[0]
+        except OSError:
+            pass
+    if not model and raw:
+        plain, _ = collab.split_dim(raw)
+        rows = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+        model = " ".join(rows[-4:])
+    low = model.lower()
+    if "argon" in low:
+        return "A"
+    if "claude" in low or "gpt" in low:
+        return "C"
+    return "G"
+
+
+def agy_api_top(acct, group="G"):
+    """An Antigravity account's plan use (0-100) for `group` from llm-usage, else None."""
+    if not acct:
+        return None
+    key = ("agy_raw", acct)
+    if key not in _memo:
+        rc, out = _run([_bin("llm-usage"), f"agy {acct}"], CALL_TIMEOUT)
+        _memo[key] = out if rc == 0 else ""
+    return parse_agy_used(_memo[key], group=group)
+
+
+def _read_accounts(env_var, filename):
+    """Read active account names in file order from ~/.config/agents/<filename> (capped at 20)."""
+    path = os.environ.get(env_var) or os.path.join(os.path.expanduser("~"), ".config", "agents", filename)
     names = []
     try:
         with open(path, encoding="utf-8") as f:
@@ -164,6 +234,26 @@ def claude_accounts():
     except OSError:
         return []
     return names[:20]
+
+
+def claude_accounts():
+    """The fleet's Claude account names, in the order of ~/.config/agents/accounts."""
+    return _read_accounts("AGENTS_ACCOUNTS", "accounts")
+
+
+def agy_accounts():
+    """The fleet's Antigravity account names, in the order of ~/.config/agents/accounts-agy."""
+    return _read_accounts("AGENTS_ACCOUNTS_AGY", "accounts-agy")
+
+
+def codex_accounts():
+    """The fleet's Codex account names, in the order of ~/.config/agents/accounts-codex."""
+    return _read_accounts("AGENTS_ACCOUNTS_CODEX", "accounts-codex")
+
+
+def gemini_accounts():
+    """The fleet's Gemini account names, in the order of ~/.config/agents/accounts-gemini."""
+    return _read_accounts("AGENTS_ACCOUNTS_GEMINI", "accounts-gemini")
 
 
 def claude_rooms(panes, now, skip):
@@ -185,10 +275,56 @@ def claude_rooms(panes, now, skip):
     return use
 
 
+def agy_rooms(skip, group="G"):
+    """{account: plan use %} for each Antigravity account but `skip` whose group quota is known."""
+    use = {}
+    for n in agy_accounts():
+        if n == skip:
+            continue
+        u = agy_api_top(n, group=group)
+        if u is not None:
+            use[n] = u
+    return use
+
+
 def best_room(rooms, thr):
     """The account with the most room when it is ROOM_MARGIN points below the limit, else ''."""
     ok = sorted((v, n) for n, v in rooms.items() if v < thr - ROOM_MARGIN)
     return ok[0][1] if ok else ""
+
+
+def next_agy_account(cur_acct, rooms, thr):
+    """Next Antigravity account with room (< thr - ROOM_MARGIN): lowest use %, tie-broken by cyclic order."""
+    accts = agy_accounts()
+    if cur_acct in accts:
+        idx = accts.index(cur_acct)
+        order = accts[idx + 1:] + accts[:idx]
+    else:
+        order = list(accts)
+    pos = {name: i for i, name in enumerate(order)}
+    ok = [(v, pos.get(n, 999), n) for n, v in rooms.items() if n != cur_acct and v < thr - ROOM_MARGIN]
+    if not ok:
+        return ""
+    ok.sort()
+    return ok[0][2]
+
+
+def agy_bg_task(raw):
+    """True when Antigravity's footer reports active background tasks (e.g. '1 task(s) · /tasks')."""
+    if not raw:
+        return False
+    plain, _ = collab.split_dim(raw)
+    rows = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    return any(_AGY_TASK_RE.search(ln) for ln in rows[-4:])
+
+
+def _episode_fp(raw, hit, acct, grp=""):
+    """Short fingerprint of the current cut-off screen or proactive low-quota episode (dedups repeats)."""
+    if hit:
+        screen = collab.typed_screen(raw or "")
+        tail = "\n".join(ln.strip() for ln in screen.splitlines() if ln.strip())[-800:]
+        return "hit:" + hashlib.sha256(tail.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"low:{acct}:{grp}"
 
 
 # ---- the pane ------------------------------------------------------------------------------------
@@ -334,31 +470,180 @@ def run_switch(acct, p):
     return False, (out.strip() or f"agents --switch exit {rc}, pane not restarted")[:160]
 
 
-def pick_peer(me, panes, now, thr, src_acct):
-    """The idle agent of me's project with the most room; None when there is none.
+def run_handoff_switch(spec, p, how="handoff"):
+    """`agents --switch <spec> <pane> <pid> <how>` for non-Claude account/tool handoff switches."""
+    rc, out = _run([_bin("agents"), "--switch", spec, p["pane"], p["pid"], how], SWITCH_TIMEOUT)
+    after = pane_pid(p["pane"])
+    if rc == 0 and after and after != p["pid"]:
+        return True, ""
+    return False, (out.strip() or f"agents --switch {spec} exit {rc}, pane not restarted")[:160]
 
-    A Claude peer on the source's own account shares its limit, so it never counts.
+
+def _tmux_fmt_escape(s):
+    return str(s).replace("#", "##")
+
+
+def _menu_run_shell(cmd_parts):
+    sh = " ".join(shlex.quote(str(x)) for x in cmd_parts) + " >/dev/null 2>&1"
+    esc = sh.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("#", "##")
+    return f'run-shell -b "{esc}"'
+
+
+def _active_client():
+    """Most recently active attached tmux client name, or '' if headless."""
+    out = collab.tmx("list-clients", "-F", "#{client_activity}\t#{client_name}")
+    best_ts, best_name = -1, ""
+    for line in (out or "").splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) != 2 or not parts[1].strip():
+            continue
+        try:
+            ts = int(parts[0])
+        except ValueError:
+            ts = 0
+        if ts >= best_ts:
+            best_ts, best_name = ts, parts[1].strip()
+    return best_name
+
+
+def eligible_peers(me, panes, now, thr, src_acct, src_tool="", tool_filter=None):
+    """Idle peers of me's project with room, ranked by lowest known use %.
+
+    Never picks a peer on the same spent account (Claude or Antigravity) or a peer whose Claude
+    or Antigravity group quota is already >= thr - ROOM_MARGIN.
+    Returns [(rank, peer_dict, label, acct, use)].
     """
-    best, best_rank = None, None
+    out = []
     for q in collab.peers_of(me, panes):
         label = collab.agent_tool(q["pid"])
         if label not in AGENT_TOOLS:
             continue
+        if tool_filter and label != tool_filter:
+            continue
         raw = capture(q["pane"])
         if idle_reason(q, raw) or collab._rate_limit_reason(collab.typed_screen(raw)):
             continue
-        use = None
+        use, acct = None, ""
         if label == "Claude":
             tool, acct = who(q["pid"])
-            if src_acct and acct == src_acct:
+            if src_acct and acct == src_acct and (not src_tool or src_tool == "claude"):
                 continue
             use = _max_known(status_top(q["pane"], now), api_top(acct) if tool == "claude" and acct else None)
             if use is not None and use >= thr - ROOM_MARGIN:
                 continue
+        elif label == "Antigravity":
+            tool, acct = who(q["pid"])
+            if src_acct and acct == src_acct and (not src_tool or src_tool == "agy"):
+                continue
+            if tool == "agy" and acct:
+                grp = agy_model_group(q["pid"], raw, now=now)
+                use = agy_api_top(acct, group=grp)
+                if use is not None and use >= thr - ROOM_MARGIN:
+                    continue
         rank = (use is None, use or 0, q["pane"])
-        if best_rank is None or rank < best_rank:
-            best, best_rank = q, rank
-    return best
+        out.append((rank, q, label, acct, use))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def pick_peer(me, panes, now, thr, src_acct, src_tool="", tool_filter=None):
+    """The idle agent of me's project with the most room; None when there is none."""
+    peers = eligible_peers(me, panes, now, thr, src_acct, src_tool=src_tool, tool_filter=tool_filter)
+    return peers[0][1] if peers else None
+
+
+def build_ask_menu_args(client, p, panes, now, thr, what, acct, grp, hit=False):
+    """Build tmux display-menu -M argv asking the user where to pass an exhausted Antigravity pane.
+
+    Every entry uses an empty hotkey ('') so typing in another pane cannot trigger an unintended choice.
+    """
+    who_s = f"@{p['agent']}" if p.get("agent") else p["pane"]
+    status_s = "cut off" if hit else "low quota"
+    title = _tmux_fmt_escape(f"{who_s} (agy/{acct or '?'} {status_s}) — pass work where?")
+    args = ["display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-T", f"#[align=centre] {title} "]
+    how = "handoff-continue" if hit else "handoff"
+    added = 0
+
+    if p.get("agent"):
+        peers = eligible_peers(p, panes, now, thr, acct, src_tool="agy")
+        for _, q, label, qacct, quse in peers[:5]:
+            meta = f"{label}/{qacct}" if qacct else label
+            if quse is not None:
+                meta += f" {quse}% used"
+            lbl = _tmux_fmt_escape(f"Peer: @{q['agent']} ({meta})")
+            cmd = _menu_run_shell([_bin("afc-handoff"), "send", p["pane"], q["pane"]])
+            args += [lbl, "", cmd]
+            added += 1
+
+    c_rooms = claude_rooms(panes, now, skip="")
+    c_opts = sorted((u, n) for n, u in c_rooms.items() if u < thr - ROOM_MARGIN)
+    if added and (c_opts or codex_accounts() or gemini_accounts()):
+        args += [""]
+
+    for u, ca in c_opts[:4]:
+        lbl = _tmux_fmt_escape(f"Switch pane -> Claude {ca} ({u}% used, handoff)")
+        cmd = _menu_run_shell([_bin("agents"), "--switch", ca, p["pane"], p["pid"], how])
+        args += [lbl, "", cmd]
+        added += 1
+
+    for xa in codex_accounts()[:3]:
+        lbl = _tmux_fmt_escape(f"Switch pane -> Codex {xa} (handoff)")
+        cmd = _menu_run_shell([_bin("agents"), "--switch", f"codex:{xa}", p["pane"], p["pid"], how])
+        args += [lbl, "", cmd]
+        added += 1
+
+    for ga in gemini_accounts()[:3]:
+        lbl = _tmux_fmt_escape(f"Switch pane -> Gemini {ga} (handoff)")
+        cmd = _menu_run_shell([_bin("agents"), "--switch", f"gemini:{ga}", p["pane"], p["pid"], how])
+        args += [lbl, "", cmd]
+        added += 1
+
+    if added == 0:
+        args += ["(no peer or alternate account with room)", "", ""]
+    args += ["", "Leave it here (dismiss)", "", ""]
+    return args, added
+
+
+def ask_where(p, panes, now, thr, what, acct, grp, hit, fp, dry_run):
+    """Ask the user where to pass an Antigravity pane when no other Agy account has room."""
+    who_s = f"@{p['agent']}" if p.get("agent") else p["pane"]
+    client = _active_client()
+    menu_args, n_opts = build_ask_menu_args(client or "client", p, panes, now, thr, what, acct, grp, hit=hit)
+    msg = (f"{who_s}: {what}, and no other Antigravity account has room. "
+           f"Pick where to pass it ({n_opts} option(s)), or use Alt+G")
+    if dry_run:
+        return "would-ask", f"{what}; no spare agy account ({n_opts} option(s))"
+    _record(p, now, "ask", fp=fp, acct=acct)
+    if client:
+        collab.tmx(*menu_args)
+    notify(msg)
+    return "ask", f"no spare agy account ({n_opts} option(s))"
+
+
+def transfer_pane(src_pane, dst_pane):
+    """Hand off work from src_pane to dst_pane (invoked by `afc-handoff send` from the ask menu)."""
+    panes = list_panes()
+    src = next((x for x in panes if x["pane"] == src_pane), None)
+    dst = next((x for x in panes if x["pane"] == dst_pane), None)
+    if not src or not src.get("agent"):
+        msg = f"source pane {src_pane} is gone or unnamed"
+        notify(msg)
+        return False, msg
+    if not dst or not dst.get("agent"):
+        msg = f"target pane {dst_pane} is gone or unnamed"
+        notify(msg)
+        return False, msg
+    try:
+        res = collab.handoff(src["pane"], "@" + src["agent"], "@" + dst["agent"],
+                             note=NOTE, deliver=True, one_shot=True)
+    except collab.CollabError as e:
+        msg = f"handing @{src['agent']} to @{dst['agent']} failed ({e})"
+        notify(msg)
+        return False, str(e)
+    brief = f" Brief: {res.get('brief_path')}" if res.get("brief_path") else ""
+    msg = f"@{src['agent']} work passed to @{dst['agent']}.{brief}"
+    notify(msg)
+    return True, msg
 
 
 def _continue(p, st, now, dry_run):
@@ -423,27 +708,83 @@ def evaluate(p, panes, now, thr, dry_run=False, deep=False):
     raw = capture(p["pane"])
     hit = collab._rate_limit_reason(collab.typed_screen(raw))
     s = status_top(p["pane"], now) if label == "Claude" else None
-    if not hit:
+    tool, acct, use, grp = "", "", None, ""
+    if label == "Antigravity":
+        tool, acct = who(p["pid"])
+        grp = agy_model_group(p["pid"], raw, now=now)
+        if not hit and tool == "agy" and acct:
+            use = agy_api_top(acct, group=grp)
+            if use is None or use < thr:
+                return "none", f"agy {acct}: {use}% used, limit {thr}%" if use is not None else f"agy {acct}: no quota figure"
+        elif not hit:
+            return "none", "Antigravity: not cut off"
+    elif not hit:
         if label != "Claude":
             return "none", f"{label}: not cut off"
         if s is not None and s < thr:
             return "none", f"{s}% used, limit {thr}%"
         if s is None and not deep:
             return "none", "no fresh status-line figure"
+
+    fp = _episode_fp(raw, hit, acct, grp)
+    if st.get("action") in ("peer", "ask") and st.get("pid") == p["pid"] and st.get("fp") == fp:
+        return "cooldown", f"already handled ({st.get('action')})"
     wait = RECHECK_SEC if st.get("action") == "alert" else COOLDOWN_SEC
-    if now - float(st.get("at") or 0) < wait:
+    proactive_ask_only = bool(hit) and st.get("action") == "ask" and str(st.get("fp") or "").startswith("low:")
+    if not proactive_ask_only and now - float(st.get("at") or 0) < wait:
         return "cooldown", f"{st.get('action')} {int(now - float(st['at']))}s ago"
     why = idle_reason(p, raw, cut_off=bool(hit))
     if why:
         return "skip", why
-    tool, acct, use = "", "", None
     if label == "Claude":
         tool, acct = who(p["pid"])
         use = _max_known(s, api_top(acct) if tool == "claude" and acct else None)
-    if not hit and (use is None or use < thr):
-        return "none", f"{use}% used, limit {thr}%" if use is not None else "no plan figure"
+        if not hit and (use is None or use < thr):
+            return "none", f"{use}% used, limit {thr}%" if use is not None else "no plan figure"
     who_s = f"@{p['agent']}" if p.get("agent") else p["pane"]
-    what = f"cut off ({hit})" if hit else f"Claude {acct} has used {use}% of a plan limit"
+    if hit:
+        what = f"cut off ({hit})"
+    elif label == "Antigravity":
+        what = f"Antigravity {acct} ({grp}) has used {use}% of a plan limit"
+    else:
+        what = f"Claude {acct} has used {use}% of a plan limit"
+
+    if label == "Antigravity":
+        rooms = agy_rooms(skip=acct, group=grp)
+        to = next_agy_account(acct, rooms, thr)
+        if to:
+            if agy_bg_task(raw):
+                if not hit:
+                    return "skip", "background task running"
+                peer = pick_peer(p, panes, now, thr, acct, src_tool="agy", tool_filter="Antigravity") if p.get("agent") else None
+                if peer:
+                    if dry_run:
+                        return "would-peer", f"{what}; bg task active, to @{peer['agent']}"
+                    try:
+                        res = collab.handoff(p["pane"], "@" + p["agent"], "@" + peer["agent"], note=NOTE,
+                                             deliver=True, one_shot=True)
+                    except collab.CollabError as e:
+                        _record(p, now, "failed", to=peer["agent"], fp=fp)
+                        notify(f"{who_s}: {what}; handing its work to @{peer['agent']} failed ({e})")
+                        return "failed", str(e)
+                    _record(p, now, "peer", to=peer["agent"], fp=fp)
+                    brief = f" Brief: {res.get('brief_path')}" if res.get("brief_path") else ""
+                    notify(f"{who_s}: {what} (bg task kept live). Work went to @{peer['agent']}.{brief}")
+                    return "peer", f"to @{peer['agent']}"
+                return ask_where(p, panes, now, thr, what, acct, grp, bool(hit), fp, dry_run)
+            how = "handoff-continue" if hit else "handoff"
+            if dry_run:
+                return "would-switch", f"{what}; to agy {to} ({rooms[to]}% used, {how})"
+            ok, err = run_handoff_switch(f"agy:{to}", p, how=how)
+            if not ok:
+                _record(p, now, "failed", to=f"agy:{to}", fp=fp)
+                notify(f"{who_s}: {what}; passing to agy {to} failed ({err}). Alt+G moves it by hand")
+                return "failed", err
+            _record(p, now, "switch", **{"from": acct, "to": f"agy:{to}", "fp": fp})
+            tail = " Continuing its cut turn." if hit else " Ready on its handoff brief."
+            notify(f"{who_s}: {what}. Passed to Antigravity {to} ({rooms[to]}% used).{tail}")
+            return "switch", f"agy:{acct} -> agy:{to}"
+        return ask_where(p, panes, now, thr, what, acct, grp, bool(hit), fp, dry_run)
 
     if tool == "claude" and acct:
         rooms = claude_rooms(panes, now, skip=acct)
@@ -464,7 +805,7 @@ def evaluate(p, panes, now, thr, dry_run=False, deep=False):
             return "switch", f"{acct} -> {to}"
 
     if hit:
-        peer = pick_peer(p, panes, now, thr, acct) if p.get("agent") else None
+        peer = pick_peer(p, panes, now, thr, acct, src_tool=tool) if p.get("agent") else None
         if peer:
             if dry_run:
                 return "would-peer", f"{what}; to @{peer['agent']}"
@@ -472,10 +813,10 @@ def evaluate(p, panes, now, thr, dry_run=False, deep=False):
                 res = collab.handoff(p["pane"], "@" + p["agent"], "@" + peer["agent"], note=NOTE,
                                      deliver=True, one_shot=True)
             except collab.CollabError as e:
-                _record(p, now, "failed", to=peer["agent"])
+                _record(p, now, "failed", to=peer["agent"], fp=fp)
                 notify(f"{who_s}: {what}; handing its work to @{peer['agent']} failed ({e})")
                 return "failed", str(e)
-            _record(p, now, "peer", to=peer["agent"])
+            _record(p, now, "peer", to=peer["agent"], fp=fp)
             brief = f" Brief: {res.get('brief_path')}" if res.get("brief_path") else ""
             notify(f"{who_s}: {what}. Its work went to @{peer['agent']}.{brief}")
             return "peer", f"to @{peer['agent']}"

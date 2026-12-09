@@ -3,10 +3,14 @@
 
   afc-handoff tick [--dry-run]        look at every fleet pane once (the fleet's watcher, every 30 s)
   afc-handoff pane %ID [--dry-run]    look at one pane (agents --mark, a few seconds after a turn ends)
+  afc-handoff send %SRC %DST          hand off work from %SRC to %DST (called by the ask-where menu)
 
-Close to a limit (auto-handoff percent, default 95), an idle Claude pane restarts on the Claude account
-with the most room, in the same chat. Cut off by a limit: the same, then "continue"; with no account
-left, an idle agent of the same project takes the work over (/collab takeover). Else you are told.
+Close to a limit (auto-handoff percent, default 95):
+  - Claude restarts in-place on the Claude account with the most room, in the same chat.
+  - Antigravity passes to the next Antigravity account with room (handoff brief); if no other
+    Antigravity account has room, asks the user in a mouse-clickable tmux menu where to pass it.
+Cut off by a limit: Claude/Antigravity pass as above (continuing the cut turn); other tools pass to
+an idle project peer with room (/collab takeover), never picking a peer on the same spent account.
 --dry-run prints what it would do for each pane and changes nothing.
 Setting: auto-handoff <percent>|off in ~/.config/agents/settings. Details: lib/afc/autohandoff.py.
 """
@@ -29,6 +33,13 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         return usage(0 if argv else 2)
     cmd, args = argv[0], argv[1:]
+    if cmd == "send":
+        if len(args) != 2 or not autohandoff.PANE_RE.match(args[0]) or not autohandoff.PANE_RE.match(args[1]):
+            print("afc-handoff: send needs two tmux pane ids, e.g. %12 %15", file=sys.stderr)
+            return 2
+        ok, msg = autohandoff.transfer_pane(args[0], args[1])
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
     dry = "--dry-run" in args
     rest = [a for a in args if a != "--dry-run"]
     only = None

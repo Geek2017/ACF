@@ -1861,14 +1861,17 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
       devin)           tool_run devin "$acct" "${DEVIN_LOCAL[@]}" "${pm_args[@]}" || true ;;
       devin-bypass)    tool_run devin "$acct" "${DEVIN_LOCAL[@]}" --permission-mode dangerous "${pm_args[@]}" || true ;;
       handoff)
-        # Alt+G to another tool, "this chat", or History handoff:
-        #   agents --pane handoff 0 <tool> [account] [handoff-file]
-        tool="${4:?tool}"; acct="${5:-}"; file="${6:-}"; ask=()
+        # Alt+G to another tool/account, "this chat", auto-handoff, or History handoff:
+        #   agents --pane handoff 0 <tool> [account] [handoff-file|-] [wait|continue] [normal|bypass]
+        tool="${4:?tool}"; acct="${5:-}"; file="${6:-}"; hmode="${7:-wait}"; hperm="${8:-normal}"; ask=()
+        [[ "$file" == - ]] && file=""
         if [[ -z "$file" ]]; then
           note="${XDG_RUNTIME_DIR:-/tmp}/afc-handoff-${TMUX_PANE#%}"; file=$(cat "$note" 2>/dev/null || true); rm -f "$note"
         fi
         if [[ -r "$file" ]]; then
-          if [[ "$(basename "$file")" == handoff-* ]]; then
+          if [[ "$hmode" == continue ]]; then
+            ask=("A plan limit cut the previous session off mid-turn. Read the handoff log in $file (last part first) and immediately continue its unfinished work cleanly without duplicating completed edits.")
+          elif [[ "$(basename "$file")" == handoff-* ]]; then
             ask=("Pick up this cut-off session from another agent. Read the compact handoff brief in $file first (it contains the goal, files touched, git state, and exact cut-off point; full history stays in logs/acf/acf.db via afc-logs show). Summarize in a few short bullets where the work stopped and what comes next, then wait for my next message.")
           else
             ask=("The work in this folder was being done with another agent. The log of that conversation is the file $file . Read the last part of it first, and earlier parts only as far as you need them. Then tell me in a few lines where the work stands, and wait for my next message.")
@@ -1877,14 +1880,17 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         else echo "No log of the earlier chat was found: this is a new chat."; fi
         tool_dir "$tool" "$acct" >/dev/null 2>&1 || acct=$(tool_current "$tool" || true)
         if [[ "$uview" == unified ]] && [[ "$tool" =~ ^(claude|codex|gemini|agy|copilot|opencode)$ ]]; then
-          if (( ${#ask[@]} )); then chat_run "$tool" "$acct" auto --prompt "${ask[0]}" || true
-          else chat_run "$tool" "$acct" auto || true; fi
+          cmode=auto; [[ "$hperm" == bypass ]] && cmode=bypass
+          if (( ${#ask[@]} )); then chat_run "$tool" "$acct" "$cmode" --prompt "${ask[0]}" || true
+          else chat_run "$tool" "$acct" "$cmode" || true; fi
         else
         case "$tool" in
           claude) claude_as "$acct" $BYPASS "${ask[@]}" || true ;;
           codex)  tool_run codex "$acct" "${ask[@]}" || true ;;
           gemini) if (( ${#ask[@]} )); then tool_run gemini "$acct" -i "${ask[0]}" || true; else tool_run gemini "$acct" || true; fi ;;
-          agy)    if (( ${#ask[@]} )); then tool_run agy "$acct" --prompt-interactive "${ask[0]}" || true; else tool_run agy "$acct" || true; fi ;;
+          agy)    abyp=(); [[ "$hperm" == bypass ]] && abyp=(--dangerously-skip-permissions)
+                  if (( ${#ask[@]} )); then tool_run agy "$acct" "${abyp[@]}" --prompt-interactive "${ask[0]}" || true
+                  else tool_run agy "$acct" "${abyp[@]}" || true; fi ;;
           copilot)  if (( ${#ask[@]} )); then tool_run copilot "$acct" -i "${ask[0]}" || true; else tool_run copilot "$acct" || true; fi ;;
           opencode) if (( ${#ask[@]} )); then tool_run opencode "$acct" --standalone --prompt "${ask[0]}" || true; else tool_run opencode "$acct" --standalone || true; fi ;;
           devin)    if (( ${#ask[@]} )); then tool_run devin "$acct" "${DEVIN_LOCAL[@]}" -- "${ask[0]}" || true; else tool_run devin "$acct" "${DEVIN_LOCAL[@]}" || true; fi ;;
@@ -2440,24 +2446,32 @@ if (\$d.ShowDialog() -eq 'OK') { \$d.SelectedPath }" 600) || exit 0
         t display-message "This agent is already $who"; exit 0
       fi
       pf "$p"; cwd=$(readlink "$PROC/$p/cwd")
-      # Another tool takes over. Chats do not carry over between tools, so the agent can be handed
-      # this one instead: it is started with a single instruction, to read the log afc-logs keeps of
-      # this chat (secrets already taken out) and say where the work stands. That costs the new agent
-      # the tokens of what it reads, so it is asked first.
+      # Preserve bypass mode for Antigravity when switching between agy accounts.
+      hperm="normal"
+      if [[ "$to" == agy ]]; then
+        if [[ "$(t display -p -t "$pane" '#{?#{==:#{@bypass},#{pane_pid}},1,0}' 2>/dev/null || true)" == 1 ]] \
+           || [[ " $(tr '\0' ' ' < "$PROC/$p/cmdline" 2>/dev/null || true) " == *" --dangerously-skip-permissions "* ]]; then
+          hperm="bypass"
+          run="--pane agy-bypass 0 $name"
+        fi
+      fi
+      # Another tool (or another non-Claude account, since only Claude shares chats via share_with_main)
+      # takes over. Hand it this chat's log so work carries across cleanly.
       target=$to; if [[ -n "$dir" ]]; then target=claude; fi
-      if [[ "$kind" != "$target" ]]; then
+      if [[ "$kind" != "$target" || "$target" != claude ]]; then
         if [[ "$how" == ask && -n "$client" ]]; then
           other="A new chat"; if [[ -n "$dir" ]]; then other="This folder's last Claude chat"; fi
           t display-menu -M -c "$client" -t "$pane" -T "#[align=centre] $who: start from what? " -x C -y C \
             "This chat: it reads the chat's log first" c "run-shell -b '$HOME/.local/bin/agents --switch $orig $pane $pid handoff'" \
             "$other" n "run-shell -b '$HOME/.local/bin/agents --switch $orig $pane $pid fresh'"
           exit 0
-        elif [[ "$how" == handoff ]]; then
+        elif [[ "$how" == handoff || "$how" == handoff-continue ]]; then
+          hmode="wait"; [[ "$how" == handoff-continue ]] && hmode="continue"
           t display-message -d 4000 "Bringing this chat's log up to date..." 2>/dev/null || true
           file=$(chat_log "$kind" "$p" "$pid" "$cwd")
           if [[ -n "$file" && -r "$file" ]]; then
             printf '%s\n' "$file" > "${XDG_RUNTIME_DIR:-/tmp}/afc-handoff-${pane#%}"
-            if [[ -n "$dir" ]]; then run="--pane handoff 0 claude $to"; else run="--pane handoff 0 $to $name"; fi
+            if [[ -n "$dir" ]]; then run="--pane handoff 0 claude $to - $hmode $hperm"; else run="--pane handoff 0 $to $name - $hmode $hperm"; fi
           else
             t display-message -d 5000 "No log of this chat was found, so it cannot be handed on" 2>/dev/null || true
           fi

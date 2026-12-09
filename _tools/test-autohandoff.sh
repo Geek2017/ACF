@@ -23,7 +23,7 @@ out=$(python3 -I "$HERE/bin/afc-handoff" --help 2>&1); rc=$?
 check "--help exits 0 and names both commands" '[[ $rc -eq 0 && "$out" == *"afc-handoff tick"* && "$out" == *"afc-handoff pane"* ]]' "rc=$rc"
 python3 -I "$HERE/bin/afc-handoff" >/dev/null 2>&1; rc=$?
 check "no argument: exit 2" '[[ $rc -eq 2 ]]' "rc=$rc"
-for a in "tick --bogus" "bogus" "pane" "pane 12" "pane %x" "pane %1 %2"; do
+for a in "tick --bogus" "bogus" "pane" "pane 12" "pane %x" "pane %1 %2" "send" "send %1" "send %1 bad"; do
   # shellcheck disable=SC2086
   python3 -I "$HERE/bin/afc-handoff" $a >/dev/null 2>&1; rc=$?
   check "rejects '$a' with exit 2" '[[ $rc -eq 2 ]]' "rc=$rc"
@@ -34,8 +34,13 @@ check "setting off: tick does nothing, exit 0" '[[ $rc -eq 0 && "$out" == *"off"
 echo "2. Figures, setting, decisions and actions (stubbed fleet)"
 mkdir -p "$T/run" "$T/proj"
 printf 'nick ~/.claude\nothers ~/.claude-others\n# old ~/.x\ncompany ~/.claude-company\n' > "$T/accounts"
+printf 'main ~\nothers ~/.agy-homes/others\n# old ~/.agy-old\ncompany ~/.agy-homes/company\nkcai ~/.agy-homes/kcai\n' > "$T/accounts-agy"
+printf 'main ~/.codex\n' > "$T/accounts-codex"
+printf 'main ~/.gemini\n' > "$T/accounts-gemini"
 printf 'notify-wait on\n' > "$T/settings"
-py=$(XDG_RUNTIME_DIR="$T/run" AGENTS_SOCK=test-handoff AGENTS_SETTINGS="$T/settings" AGENTS_ACCOUNTS="$T/accounts" \
+py=$(XDG_RUNTIME_DIR="$T/run" AGENTS_SOCK=test-handoff AGENTS_SETTINGS="$T/settings" \
+     AGENTS_ACCOUNTS="$T/accounts" AGENTS_ACCOUNTS_AGY="$T/accounts-agy" \
+     AGENTS_ACCOUNTS_CODEX="$T/accounts-codex" AGENTS_ACCOUNTS_GEMINI="$T/accounts-gemini" \
      PROJ="$T/proj" python3 -I -B - "$HERE/lib/afc" 2>&1 <<'PY'
 import os, sys, time
 sys.path.insert(0, sys.argv[1])
@@ -90,20 +95,34 @@ t("room: 85 is not below 95 - 10 (boundary)", ah.best_room({"nick": 85}, 95) == 
 t("room: 84 is", ah.best_room({"nick": 84}, 95) == "nick")
 
 # ---- stubs
-TOOLS, SCREENS, WHO, API, BG = {}, {}, {}, {}, {}
-calls = {"switch": [], "notify": [], "handoff": [], "typed": []}
+TOOLS, SCREENS, WHO, API, AGY_API, BG = {}, {}, {}, {}, {}, {}
+calls = {"switch": [], "hswitch": [], "notify": [], "handoff": [], "typed": [], "menu": []}
 collab.agent_tool = lambda pid: TOOLS.get(pid, "agent")
 collab.asleep_spec = lambda pid: None
 ah.capture = lambda pane: SCREENS.get(pane, "")
 ah.who = lambda pid: WHO.get(pid, ("", ""))
 ah.api_top = lambda acct: API.get(acct)
+ah.agy_api_top = lambda acct, group="G": AGY_API.get((acct, group), AGY_API.get(acct))
 ah.bg_shell = lambda pid: BG.get(pid, False)
 ah.notify = lambda msg: calls["notify"].append(msg)
+CLIENT = ["/dev/pts/9"]
+ah._active_client = lambda: CLIENT[0]
+_orig_tmx = collab.tmx
+def fake_tmx(*args):
+    if args and args[0] == "display-menu":
+        calls["menu"].append(list(args))
+        return ""
+    return ""
+collab.tmx = fake_tmx
 SWITCH_OK = [True]
 def fake_switch(acct, p):
     calls["switch"].append((acct, p["pane"], p["pid"]))
     return (True, "") if SWITCH_OK[0] else (False, "pane not restarted")
 ah.run_switch = fake_switch
+def fake_hswitch(spec, p, how="handoff"):
+    calls["hswitch"].append((spec, p["pane"], p["pid"], how))
+    return (True, "") if SWITCH_OK[0] else (False, "pane not restarted")
+ah.run_handoff_switch = fake_hswitch
 def fake_handoff(caller, src, dst, note="", deliver=True, one_shot=False):
     calls["handoff"].append((caller, src, dst, one_shot))
     return {"brief_path": "/tmp/brief.md", "transferred": 0}
@@ -220,14 +239,107 @@ Qx = dict(Q, project="other")
 act, why = ah.evaluate(A, [A, Qx], time.time(), THR)
 t("a peer of another project is never picked", act == "alert" and not calls["handoff"], (act, why))
 
-# ---- other tools: act on a cut-off only
+# ---- other tools (Codex): act on a cut-off only, and never pick a spent Antigravity peer
 reset()
-G = pane(15, "wren", 1005); TOOLS["1005"] = "Antigravity"; SCREENS["%15"] = IDLE
-act, why = ah.evaluate(G, [G, Q], time.time(), THR)
-t("Antigravity not cut off: nothing", act == "none", (act, why))
+X = pane(15, "wren", 1015); TOOLS["1015"] = "Codex"; WHO["1015"] = ("codex", "main"); SCREENS["%15"] = IDLE
+act, why = ah.evaluate(X, [X, Q], time.time(), THR)
+t("Codex not cut off: nothing", act == "none", (act, why))
 SCREENS["%15"] = HIT
+act, why = ah.evaluate(X, [X, Q], time.time(), THR)
+t("Codex cut off: peer takes over", act == "peer" and calls["handoff"][0][2] == "@otter", (act, why))
+# Same cut-off fingerprint does NOT repeat even after COOLDOWN_SEC + 60
+act, why = ah.evaluate(X, [X, Q], time.time() + ah.COOLDOWN_SEC + 60, THR)
+t("same cut-off screen after 30m: deduped, no repeat spam", act == "cooldown" and len(calls["handoff"]) == 1, (act, why, len(calls["handoff"])))
+# Spent Antigravity peer is never picked by pick_peer
+reset(); WHO["1004"] = ("agy", "others"); AGY_API["others"] = 100
+act, why = ah.evaluate(X, [X, Q], time.time(), THR)
+t("Codex cut off: spent Antigravity peer skipped (alert instead)", act == "alert" and not calls["handoff"], (act, why))
+WHO["1004"] = ("", ""); AGY_API.clear()
+
+# ---- Antigravity quota parsing, model group, cyclic next account
+t("parse_agy_used G group (left -> used)", ah.parse_agy_used("left G:S86.02% W96.43% C:S100.00% W0.00%!", "G") == 14)
+t("parse_agy_used C group", ah.parse_agy_used("left G:S86.02% W96.43% C:S100.00% W0.00%!", "C") == 100)
+t("parse_agy_used A group", ah.parse_agy_used("left G:S100.00% A:W48.20%", "A") == 52)
+t("parse_agy_used boundary 5.60% left -> 94% used", ah.parse_agy_used("left G:S5.60% W90.00%", "G") == 94)
+t("parse_agy_used boundary 5.00% left -> 95% used", ah.parse_agy_used("left G:S5.00% W90.00%", "G") == 95)
+t("parse_agy_used checking/no data -> None", ah.parse_agy_used("checking", "G") is None and ah.parse_agy_used("no data: agy not signed in", "G") is None)
+t("agy_accounts order, comments out", ah.agy_accounts() == ["main", "others", "company", "kcai"], ah.agy_accounts())
+with open(os.path.join(panes_dir, "x5001"), "w") as f:
+    f.write("Claude Sonnet 5|high||100k 20%\n")
+t("agy_model_group from x<pid> Claude -> C", ah.agy_model_group("5001", "") == "C")
+t("agy_model_group from footer Argon -> A", ah.agy_model_group("5999", "? for shortcuts  Argon 2 · high\n") == "A")
+t("agy_model_group default Gemini -> G", ah.agy_model_group("5999", "? for shortcuts  Gemini 4 Neon · high\n") == "G")
+t("next_agy_account ties broken by cyclic order after others -> company",
+  ah.next_agy_account("others", {"main": 14, "company": 0, "kcai": 0}, 95) == "company")
+t("next_agy_account wraps kcai -> main",
+  ah.next_agy_account("kcai", {"main": 0, "others": 0, "company": 20}, 95) == "main")
+t("next_agy_account boundary 85% rejected, 84% accepted",
+  ah.next_agy_account("others", {"company": 85}, 95) == "" and ah.next_agy_account("others", {"company": 84}, 95) == "company")
+
+# ---- Antigravity proactive & cut-off handoff to next agy account
+def agy_pane(num, agent, pid, acct, screen=IDLE, **kw):
+    TOOLS[str(pid)] = "Antigravity"; WHO[str(pid)] = ("agy", acct); SCREENS[f"%{num}"] = screen
+    return pane(num, agent, pid, **kw)
+
+G = agy_pane(15, "wren", 1005, "others", IDLE)
+reset(); AGY_API.update({"others": 94, "company": 0, "kcai": 0, "main": 14})
 act, why = ah.evaluate(G, [G, Q], time.time(), THR)
-t("Antigravity cut off: peer takes over", act == "peer" and calls["handoff"][0][2] == "@otter", (act, why))
+t("Antigravity at 94% (below 95%): nothing", act == "none" and not calls["hswitch"], (act, why))
+reset(); AGY_API["others"] = 95
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("Antigravity at 95% (about to exhaust): switches to next agy account (company) with handoff",
+  act == "switch" and calls["hswitch"] == [("agy:company", "%15", "1005", "handoff")], (act, why, calls["hswitch"]))
+reset(); SCREENS["%15"] = HIT; AGY_API["others"] = 80
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("Antigravity cut off (even if cache stale): switches to company with handoff-continue",
+  act == "switch" and calls["hswitch"] == [("agy:company", "%15", "1005", "handoff-continue")], (act, why, calls["hswitch"]))
+
+# ---- Antigravity background task protection (never kill running ./dev.sh)
+BG_FOOT = "  ● [07:22:37] ./dev.sh running\n? for shortcuts  Gemini 4 Neon · xhigh · 1 task(s) · /tasks\n"
+reset(); SCREENS["%15"] = IDLE + BG_FOOT; AGY_API["others"] = 96
+act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+t("Antigravity proactive with bg task: skip, no respawn", act == "skip" and not calls["hswitch"], (act, why))
+Q_MAIN = agy_pane(18, "deer", 1008, "main", IDLE)
+Q_SAME = agy_pane(19, "orca", 1009, "others", IDLE)
+reset(); SCREENS["%15"] = HIT + BG_FOOT; AGY_API.update({"others": 100, "company": 0, "main": 14})
+act, why = ah.evaluate(G, [G, Q_SAME, Q_MAIN], time.time(), THR)
+t("Antigravity cut off with bg task: skips same-acct peer @orca, hands to spare @deer",
+  act == "peer" and not calls["hswitch"] and calls["handoff"] == [("%15", "@wren", "@deer", True)], (act, why, calls))
+
+# ---- Antigravity: NO other agy account has room -> ask user where to pass it
+reset(); SCREENS["%15"] = IDLE
+AGY_API.update({"others": 96, "company": 92, "kcai": 88, "main": 85})
+status(12, "S3% W22%"); API["nick"] = 22
+t0 = time.time()
+act, why = ah.evaluate(G, [G, N, Q_SAME], t0, THR)
+t("Antigravity low quota, no spare agy acct: asks user via display-menu -M",
+  act == "ask" and not calls["hswitch"] and not calls["handoff"] and len(calls["menu"]) == 1, (act, why, calls))
+m_argv = calls["menu"][0]
+t("ask menu passes -M and uses empty hotkeys '' on every item",
+  m_argv[:2] == ["display-menu", "-M"] and "Peer: @duck" in " ".join(m_argv) and "@orca" not in " ".join(m_argv)
+  and "Switch pane -> Claude nick" in " ".join(m_argv), m_argv)
+# Verify every (label, key, cmd) item after -T <title> has key == '' (no accidental letter stealing)
+items_tail = m_argv[m_argv.index("-T") + 2:]
+hotkeys = []
+idx = 0
+while idx < len(items_tail):
+    if items_tail[idx] == "":
+        idx += 1
+        continue
+    hotkeys.append(items_tail[idx + 1])
+    idx += 3
+t("ask menu has zero single-letter hotkeys", all(k == "" for k in hotkeys) and len(hotkeys) >= 3, hotkeys)
+# Proactive ask does NOT repeat 40 minutes later
+act, why = ah.evaluate(G, [G, N, Q_SAME], t0 + 2400, THR)
+t("proactive ask does not spam again 40m later", act == "cooldown" and len(calls["menu"]) == 1, (act, why))
+# If a real cut-off happens 2 minutes after proactive ask, it asks immediately (not held back by 30m cooldown)
+SCREENS["%15"] = HIT
+act, why = ah.evaluate(G, [G, N, Q_SAME], t0 + 120, THR)
+t("cut-off shortly after proactive ask upgrades and asks once", act == "ask" and len(calls["menu"]) == 2, (act, why))
+# Same cut-off does NOT spam again 40 minutes later
+act, why = ah.evaluate(G, [G, N, Q_SAME], t0 + 2600, THR)
+t("cut-off ask does not spam again 40m later", act == "cooldown" and len(calls["menu"]) == 2, (act, why))
+AGY_API.update({"others": 100, "company": 0, "kcai": 0, "main": 14})
 
 # ---- Antigravity's feedback question stands where its input box was (the screen of agy 1.5.26)
 ASK = " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n\n"
@@ -238,23 +350,24 @@ CUT = ("⚠  Individual quota reached. Please upgrade your\nsubscription to incr
 reset(); SCREENS["%15"] = SENT + CUT + ASK + FOOT; SCREENS["%14"] = IDLE
 t("feedback question: an idle pane it is not", ah.idle_reason(G, SCREENS["%15"]) == "feedback question open", ah.idle_reason(G, SCREENS["%15"]))
 act, why = ah.evaluate(G, [G, Q], time.time(), THR)
-t("Antigravity cut off, feedback question where its box was: peer takes over",
-  act == "peer" and calls["handoff"] == [("%15", "@wren", "@otter", True)], (act, why, calls["handoff"]))
+t("Antigravity cut off, feedback question where its box was: passes to next agy account",
+  act == "switch" and calls["hswitch"] == [("agy:company", "%15", "1005", "handoff-continue")], (act, why, calls["hswitch"]))
 reset(); SCREENS["%15"] = SENT + CUT + ASK.replace("? Help us improve:", "? Help us\n improve:") + FOOT
 act, why = ah.evaluate(dict(G, busy="1"), [G, Q], time.time(), THR, dry_run=True)
-t("the question wrapped in a narrow pane, busy mark stale: would hand over", act == "would-peer" and "@otter" in why, (act, why))
-reset(); SCREENS["%15"] = SENT + "● Done.\n\n" + ASK + FOOT
+t("the question wrapped in a narrow pane, busy mark stale: would switch to next agy",
+  act == "would-switch" and "agy company" in why, (act, why))
+reset(); AGY_API["others"] = 50; SCREENS["%15"] = SENT + "● Done.\n\n" + ASK + FOOT
 act, why = ah.evaluate(G, [G, Q], time.time(), THR)
-t("feedback question, not cut off: nothing", act == "none" and not calls["handoff"], (act, why))
+t("feedback question, not cut off: nothing", act == "none" and not calls["hswitch"], (act, why))
 reset(); SCREENS["%15"] = HIT; SCREENS["%14"] = SENT + "● Done.\n\n" + ASK + FOOT
-act, why = ah.evaluate(G, [G, Q], time.time(), THR)
+act, why = ah.evaluate(X, [X, Q], time.time(), THR)
 t("a peer that shows the feedback question is never picked", act == "alert" and not calls["handoff"], (act, why))
-reset(); SCREENS["%14"] = IDLE; SCREENS["%15"] = CUT + ASK + f"{R}\n> half a prompt\n{R}\n" + FOOT
+reset(); AGY_API["others"] = 100; SCREENS["%14"] = IDLE; SCREENS["%15"] = CUT + ASK + f"{R}\n> half a prompt\n{R}\n" + FOOT
 act, why = ah.evaluate(G, [G, Q], time.time(), THR)
-t("the question's words above an input box with a draft: skip, no handoff", act == "skip" and why == "unsent draft" and not calls["handoff"], (act, why))
-reset(); SCREENS["%15"] = SENT + CUT + ASK + "● It works again\n" + FOOT
+t("the question's words above an input box with a draft: skip, no handoff", act == "skip" and why == "unsent draft" and not calls["hswitch"], (act, why))
+reset(); AGY_API["others"] = 50; SCREENS["%15"] = SENT + CUT + ASK + "● It works again\n" + FOOT
 act, why = ah.evaluate(G, [G, Q], time.time(), THR)
-t("output below the question: not the question, no handoff", act != "peer" and not calls["handoff"], (act, why))
+t("output below the question: not the question, no handoff", act != "switch" and not calls["hswitch"], (act, why))
 reset(); SCREENS["%15"] = IDLE
 act, why = ah.evaluate(pane(16, "", 1006), [], time.time(), THR)
 t("plain terminal: nothing", act == "none", (act, why))
@@ -287,8 +400,10 @@ while IFS= read -r line; do
 done <<< "$py"
 
 echo "3. Fleet wiring"
+check "bin/agents passes bash -n" 'bash -n "$HERE/bin/agents"'
 check "agents runs it after each finished turn" 'grep -q "afc-handoff pane" "$HERE/bin/agents"'
 check "agents watcher runs it every 30 s" 'grep -q "afc-handoff\" tick" "$HERE/bin/agents"'
+check "agents --switch supports non-Claude account handoff and handoff-continue" 'grep -q "handoff-continue" "$HERE/bin/agents"'
 check "settings file documents auto-handoff" 'grep -q "^#auto-handoff 95" "$HERE/config/agents/settings"'
 
 echo "4. This machine (read-only dry run)"
@@ -296,7 +411,7 @@ if tmux -L "${AGENTS_SOCK:-agents}" has-session 2>/dev/null; then
   out=$(python3 -I "$HERE/bin/afc-handoff" tick --dry-run 2>&1); rc=$?
   check "dry run over the live fleet exits 0" '[[ $rc -eq 0 ]]' "rc=$rc $out"
   # the action is the third word: "cooldown  peer 25s ago" (a move the fleet made before) is no move
-  moved=$(awk '$3 == "switch" || $3 == "peer"' <<< "$out")
+  moved=$(awk '$3 == "switch" || $3 == "peer" || $3 == "ask"' <<< "$out")
   check "dry run moves nothing" '[[ -z "$moved" ]]' "$out"
 else
   echo "  skip  no fleet running"
