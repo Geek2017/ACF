@@ -177,7 +177,9 @@ ROLE_PROMPTS = {
         "`afc-ticket spawn --ticket <id>` (auto-spawns the project's default SWE + QA/Sec models, enables collab, "
         "and dispatches #<id> to SWE) or `afc-ticket dispatch <id>` if splits are open. "
         "Write NO product code for normal/risky tasks (only bounded `afc-ticket inline-fix` for trivial <=1-file "
-        "<=10-line non-risky fixes). If a peer sits idle with unread collab messages, run `afc-collab flush @peer` "
+        "<=10-line non-risky fixes). On the user's command, move, block, or unblock any ticket immediately via "
+        "`afc-ticket move <id...> <status> [--reason \"...\"]`, `afc-ticket block <id...> [--reason \"...\"]`, or "
+        "`afc-ticket unblock <id...>`. If a peer sits idle with unread collab messages, run `afc-collab flush @peer` "
         "yourself (never ask the user to nudge or press Enter). When a ticket reaches done/passed and more planned "
         "tickets remain ready, dispatch the next ticket immediately; approve or reject wait_user tickets on the user's word."
     ),

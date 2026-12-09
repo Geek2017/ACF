@@ -19,6 +19,35 @@ SCHEMA_VERSION = 3
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
 VALID_STATUSES = ("ready", "doing", "qa", "passed", "wait_user", "blocked", "done", "cancelled")
+STATUS_ALIASES = {
+    "open": "ready",
+    "todo": "ready",
+    "unblock": "ready",
+    "in_progress": "doing",
+    "in-progress": "doing",
+    "inprog": "doing",
+    "progress": "doing",
+    "for_qa": "qa",
+    "for-qa": "qa",
+    "review": "qa",
+    "wait": "wait_user",
+    "wait-user": "wait_user",
+    "waiting": "wait_user",
+    "block": "blocked",
+    "hold": "blocked",
+    "complete": "done",
+    "completed": "done",
+    "cancel": "cancelled",
+    "canceled": "cancelled",
+}
+
+
+def _normalize_status(status):
+    s = (status or "").strip().lower()
+    s = STATUS_ALIASES.get(s, s)
+    if s not in VALID_STATUSES:
+        raise TicketError(f"invalid status '{status}' (valid: {', '.join(VALID_STATUSES)})")
+    return s
 VALID_ROLES = ("lead", "swe", "qa", "user")
 VALID_PANE_ROLES = ("lead", "swe", "qa")
 VALID_SPAWN_TOOLS = ("claude", "codex", "agy", "gemini", "copilot", "opencode", "devin")
@@ -463,7 +492,7 @@ def _require_lead_authority(cfg, role, actor):
     act = (actor or "").strip()
     if not act:
         raise TicketError(f"lead action requires --actor matching current Lead '{assigned}'")
-    if act != assigned:
+    if act.lstrip("@") != assigned.lstrip("@"):
         raise TicketError(f"actor '{act}' is not the current Lead (assigned Lead is '{assigned}')")
 
 
@@ -1713,15 +1742,16 @@ def reject_ticket(cwd, ticket_id, note, actor="", role="lead", db=None):
 
 
 def unblock_ticket(cwd, ticket_id, note="", actor="user", role="user", db=None):
-    """Unblock a blocked ticket -> ready (user-only waiver; resets bounces & gate_runs)."""
+    """Unblock a blocked ticket -> ready (lead or user; swe/qa refused; resets bounces & gate_runs)."""
     proj = project_root(cwd)
-    r = _require_role(role, ("user",))
+    r = _require_role(role, ("lead", "user"))
     now = time.time()
     with _connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             cfg = _ensure_project_row(conn, proj, now)
             _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
             row = conn.execute(
                 "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
             ).fetchone()
@@ -1749,6 +1779,131 @@ def unblock_ticket(cwd, ticket_id, note="", actor="user", role="user", db=None):
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+
+def block_ticket(cwd, ticket_id, reason="", actor="", role="lead", db=None):
+    """Move any ticket to 'blocked' on Lead or User command (no status-transition refusal; swe/qa refused)."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    clean_reason = (reason or "").strip()
+    now = time.time()
+    prev_st = ""
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
+            ).fetchone()
+            if row is None:
+                raise TicketError(f"ticket #{ticket_id} not found")
+            prev_st = row["status"]
+            new_repro = clean_reason if clean_reason else row["repro"]
+            conn.execute(
+                """
+                UPDATE tickets
+                SET status = 'blocked', owner = '', owner_pane = '', claimed_at = 0,
+                    repro = ?, updated_at = ?
+                WHERE id = ? AND project = ?
+                """,
+                (new_repro, now, int(ticket_id), proj),
+            )
+            _log_event(
+                conn, proj, int(ticket_id), "block",
+                from_status=prev_st, to_status="blocked",
+                actor=actor, role=r, detail=clean_reason, now=now,
+            )
+            updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+            conn.execute("COMMIT")
+            res = _row_dict(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    if prev_st == "doing":
+        _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", "", proj=proj)
+    return res
+
+
+def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", actor="", role="lead", db=None):
+    """Move any ticket to any valid status on Lead or User command (no status/lock exceptions; swe/qa refused)."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    target = _normalize_status(to_status)
+    clean_note = (note or "").strip()
+    clean_owner = (owner or "").strip()
+    clean_pane = (pane or "").strip()
+    now = time.time()
+    prev_st = ""
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
+            ).fetchone()
+            if row is None:
+                raise TicketError(f"ticket #{ticket_id} not found")
+            prev_st = row["status"]
+            new_owner = row["owner"]
+            new_pane = row["owner_pane"]
+            new_claimed = row["claimed_at"]
+            new_bounces = int(row["bounces"])
+            new_gates = int(row["gate_runs"])
+            new_repro = row["repro"]
+            if target == "ready":
+                new_owner, new_pane, new_claimed = "", "", 0
+                new_bounces, new_gates = 0, 0
+            elif target == "blocked":
+                new_owner, new_pane, new_claimed = "", "", 0
+                if clean_note:
+                    new_repro = clean_note
+            elif target == "cancelled":
+                new_owner, new_pane, new_claimed = "", "", 0
+            elif target == "doing":
+                if clean_owner:
+                    new_owner = clean_owner
+                if clean_pane:
+                    new_pane = clean_pane
+                if not new_claimed:
+                    new_claimed = now
+            else:
+                if clean_owner:
+                    new_owner = clean_owner
+                if clean_pane:
+                    new_pane = clean_pane
+            conn.execute(
+                """
+                UPDATE tickets
+                SET status = ?, owner = ?, owner_pane = ?, claimed_at = ?,
+                    bounces = ?, gate_runs = ?, repro = ?, updated_at = ?
+                WHERE id = ? AND project = ?
+                """,
+                (
+                    target, new_owner, new_pane, new_claimed,
+                    new_bounces, new_gates, new_repro, now,
+                    int(ticket_id), proj,
+                ),
+            )
+            _log_event(
+                conn, proj, int(ticket_id), "move",
+                from_status=prev_st, to_status=target,
+                actor=actor, role=r, detail=clean_note, now=now,
+            )
+            updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+            conn.execute("COMMIT")
+            res = _row_dict(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    if target == "doing":
+        _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", f"waiting for SWE #{int(ticket_id)}", proj=proj)
+    elif prev_st == "doing" and target != "doing":
+        _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", "", proj=proj)
+    return res
 
 
 def cancel_ticket(cwd, ticket_id, reason="", actor="", role="lead", db=None):

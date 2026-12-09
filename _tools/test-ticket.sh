@@ -215,10 +215,16 @@ st=$(tk show "$t1" --json | python3 -c "import sys,json; d=json.load(sys.stdin);
 (( rc == 1 )) && [[ "$st" == "blocked 3" ]] \
   && ok "3 consecutive gate failures move ticket to blocked" || bad "gate 3 fails" "rc=$rc st=$st $out"
 
-# Only user can unblock (lead/swe/qa refused)
-out=$(tk unblock "$t1" --actor @zebu --role lead 2>&1); rc=$?
+# SWE/QA and wrong Lead cannot unblock; assigned Lead and user can
+out=$(tk unblock "$t1" --actor @swe1 --role swe 2>&1); rc=$?
 (( rc == 1 )) && [[ "$out" == *"not allowed"* ]] \
-  && ok "unblock refuses non-user role" || bad "unblock lead" "rc=$rc $out"
+  && ok "unblock refuses swe role" || bad "unblock swe" "rc=$rc $out"
+out=$(tk unblock "$t1" --actor @qa1 --role qa 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not allowed"* ]] \
+  && ok "unblock refuses qa role" || bad "unblock qa" "rc=$rc $out"
+out=$(tk unblock "$t1" --actor @wrong --role lead 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"not the current Lead"* ]] \
+  && ok "unblock refuses non-assigned Lead" || bad "unblock wrong lead" "rc=$rc $out"
 
 tk unblock "$t1" --actor user --role user --note "fixed env" >/dev/null
 tk set-gate "true" >/dev/null
@@ -1037,6 +1043,107 @@ EOF
   [[ "$role_persist_ok" == "OK" ]] \
     && ok "bin/agents persists @role=lead across restart and auto-syncs tickets.db lead_pane & lead_agent" || bad "role persistence on restart" "$role_persist_ok"
 fi
+
+# Regression: Lead and user can block, move (any status/alias, batch, no lock/terminal exceptions), and unblock; SWE/QA/wrong Lead/bad status refused
+mv_ok=$(T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" python3 -I - <<'PY' 2>&1
+import json, os, subprocess, sys
+sys.path.insert(0, os.environ["LIB_DIR"])
+import tickets
+
+tdir = os.environ["T_DIR"]
+tk_bin = os.environ["TICKET_BIN"]
+proj = os.path.join(tdir, "mv-proj")
+os.makedirs(proj, exist_ok=True)
+subprocess.run(["git", "init", "-q", proj], check=True)
+mdb = os.path.join(tdir, "mv.db")
+
+def run_tk(*args, env_extra=None):
+    env = os.environ.copy()
+    env.pop("TMUX_PANE", None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [tk_bin, "--cwd", proj, "--db", mdb, *args],
+        capture_output=True, text=True, env=env,
+    )
+
+tickets.assign_lead(proj, "@frog", pane="%5", actor="user", db=mdb)
+a = tickets.add_ticket(proj, "[CN] External builder API", size="risky", lane="auto", accept="cn owns", actor="@frog", role="lead", db=mdb)["id"]
+b = tickets.add_ticket(proj, "[CJ] Role menu guard", size="normal", lane="ui", accept="cj owns", actor="@frog", role="lead", db=mdb)["id"]
+c = tickets.add_ticket(proj, "[SF] Active UI task", size="normal", lane="ui", accept="sf owns", actor="@frog", role="lead", db=mdb)["id"]
+
+# 1. Lead blocks single ticket using inferred actor from Lead's own pane (%5)
+r = run_tk("block", str(a), "--reason", "External CN owner", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0, f"lead pane block failed: {r.stderr}"
+da = json.loads(r.stdout)
+assert da["status"] == "blocked" and da["repro"] == "External CN owner", da
+
+# 2. Batch block with #id,id syntax + actor without leading '@'
+r = run_tk("block", f"#{a},#{b}", "--actor", "frog", "--reason", "CN/CJ external hold", "--json")
+assert r.returncode == 0, f"batch block failed: {r.stderr}"
+batch = json.loads(r.stdout)
+assert [x["id"] for x in batch] == [a, b] and all(x["status"] == "blocked" for x in batch), batch
+
+# 3. Lead unblocks from own pane (%5) without explicit --actor
+r = run_tk("unblock", str(a), "--role", "lead", "--note", "CN unblocked", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0, f"lead unblock failed: {r.stderr}"
+assert json.loads(r.stdout)["status"] == "ready"
+
+# 4. Lead moves across EVERY status + friendly aliases + terminal reopen + UI-lock override (zero exceptions)
+tickets.claim_ticket(proj, c, owner="@mole", pane="%7", role="swe", db=mdb)  # holds UI lane
+for spec, want in (
+    ("in-progress", "doing"),      # overrides UI-lane lock on b cleanly!
+    ("for-qa", "qa"),
+    ("passed", "passed"),
+    ("wait-user", "wait_user"),
+    ("completed", "done"),
+    ("open", "ready"),             # reopens terminal 'done' without exception!
+    ("cancel", "cancelled"),
+    ("block", "blocked"),          # moves from terminal 'cancelled' -> 'blocked'!
+    ("blocked", "blocked"),        # idempotent move with updated note!
+):
+    r = run_tk("move", str(b), spec, "--reason", f"step {spec}", "--owner", "@mole", "--pane", "%7", "--json", env_extra={"TMUX_PANE": "%5"})
+    assert r.returncode == 0, f"move -> {spec} failed: {r.stderr}"
+    db_row = json.loads(r.stdout)
+    assert db_row["status"] == want, f"move {spec}: got {db_row['status']} want {want}"
+
+# 5. Batch move with positional status AND --to flag + user role
+r = run_tk("move", str(a), str(b), "blocked", "--reason", "Batch external", "--json", env_extra={"TMUX_PANE": "%5"})
+assert r.returncode == 0, f"batch move failed: {r.stderr}"
+assert all(x["status"] == "blocked" for x in json.loads(r.stdout))
+r = run_tk("move", str(a), "--to", "ready", "--role", "user", "--actor", "user", "--json")
+assert r.returncode == 0 and json.loads(r.stdout)["status"] == "ready", r.stderr
+
+# 6. Audit events recorded for block, move, unblock
+evs = [e["event"] for e in tickets.list_events(proj, b, db=mdb)]
+assert "block" in evs and "move" in evs, f"missing audit events: {evs}"
+
+# 7. Failure paths: SWE, QA, wrong Lead, bad status, bad ID, missing status, workflow OFF all refused
+for bad_args, needle in (
+    (["block", str(a), "--role", "swe", "--actor", "@mole"], "not allowed"),
+    (["block", str(a), "--role", "qa", "--actor", "@lark"], "not allowed"),
+    (["move", str(a), "done", "--role", "swe", "--actor", "@mole"], "not allowed"),
+    (["move", str(a), "done", "--role", "qa", "--actor", "@lark"], "not allowed"),
+    (["block", str(a), "--role", "lead", "--actor", "@old"], "not the current Lead"),
+    (["move", str(a), "blocked", "--role", "lead", "--actor", "@old"], "not the current Lead"),
+    (["move", str(a), "nonsense", "--actor", "@frog"], "invalid status"),
+    (["move", str(a), "--actor", "@frog"], "move requires"),
+    (["move", "99999", "blocked", "--actor", "@frog"], "not found"),
+    (["block", "notanid", "--actor", "@frog"], "invalid ticket id"),
+):
+    rr = run_tk(*bad_args)
+    assert rr.returncode == 1 and needle in rr.stderr, f"expected fail ({needle}) for {bad_args}: rc={rr.returncode} err={rr.stderr}"
+
+tickets.set_enabled(proj, False, actor="user", db=mdb)
+rr = run_tk("block", str(a), "--actor", "@frog")
+assert rr.returncode == 1 and "workflow is OFF" in rr.stderr, rr.stderr
+rr = run_tk("move", str(a), "ready", "--actor", "@frog")
+assert rr.returncode == 1 and "workflow is OFF" in rr.stderr, rr.stderr
+print("OK")
+PY
+)
+[[ "$mv_ok" == "OK" ]] \
+  && ok "Lead/user block, move (any status/alias/batch/terminal/UI-override), and unblock work; SWE/QA/wrong Lead/bad input refused" || bad "lead block/move/unblock" "$mv_ok"
 
 echo
 echo "$pass passed, $fail failed"
