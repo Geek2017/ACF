@@ -1545,7 +1545,7 @@ tickets.ready_qa(proj, t_b["id"], actor="@swe_opus", role="swe", workdir=proj, d
 p_qf = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, "qa-fail", str(t_b["id"]), "--repro", "edge case 500", "--json"], capture_output=True, text=True, env=env_lead)
 assert p_qf.returncode == 0 and json.loads(p_qf.stdout)["status"] == "ready" and json.loads(p_qf.stdout)["bounces"] == 1, p_qf.stderr
 
-# 3. Self-QA refused: Lead cannot qa-pass a ticket Lead owns
+# 3. Self-QA refused: Lead cannot qa-pass a ticket Lead owns (both explicit actor AND pane-match when actor omitted & lead unset)
 t_self = tickets.add_ticket(proj, "Lead own ticket", size="normal", lane="auto", accept="tests pass", actor="@lead_neon", role="lead", db=ddb)
 tickets.claim_ticket(proj, t_self["id"], owner="@lead_neon", pane="%1", role="lead", db=ddb)
 open(os.path.join(proj, "test_self.py"), "w").write("def test_s(): assert True\n")
@@ -1554,6 +1554,37 @@ git("commit", "-q", "-m", "add test_self")
 tickets.ready_qa(proj, t_self["id"], actor="@lead_neon", role="lead", workdir=proj, db=ddb)
 p_self = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, "qa-pass", str(t_self["id"]), "--actor", "@lead_neon", "--role", "lead"], capture_output=True, text=True, env=env_lead)
 assert p_self.returncode == 1 and "self-QA refused" in p_self.stderr, f"expected self-QA refusal: rc={p_self.returncode} err={p_self.stderr}"
+
+# Unset lead_agent + omitted --actor from owner's own pane (%9) must also refuse self-QA
+proj_u = os.path.join(tdir, "pair-self-pane")
+os.makedirs(proj_u, exist_ok=True)
+subprocess.run(["git", "-C", proj_u, "init", "-q"], check=True)
+subprocess.run(["git", "-C", proj_u, "config", "user.email", "t@e.com"], check=True)
+subprocess.run(["git", "-C", proj_u, "config", "user.name", "t"], check=True)
+open(os.path.join(proj_u, "test_u.py"), "w").write("def test_u(): assert True\n")
+subprocess.run(["git", "-C", proj_u, "add", "."], check=True)
+subprocess.run(["git", "-C", proj_u, "commit", "-q", "-m", "init"], check=True)
+tickets.set_enabled(proj_u, True, actor="user", db=ddb)
+tickets.set_gate(proj_u, "true", actor="user", db=ddb)
+tu = tickets.add_ticket(proj_u, "Unset lead self-QA", size="normal", lane="auto", accept="ok", actor="user", role="user", db=ddb)
+tickets.claim_ticket(proj_u, tu["id"], owner="@swe", pane="%9", role="swe", db=ddb)
+tickets.ready_qa(proj_u, tu["id"], actor="@swe", role="swe", workdir=proj_u, db=ddb)
+env_own = dict(os.environ, AFC_TICKETS_NO_NOTIFY="1", TMUX_PANE="%9")
+p_own = subprocess.run([tk_bin, "--cwd", proj_u, "--db", ddb, "qa-pass", str(tu["id"])], capture_output=True, text=True, env=env_own)
+assert p_own.returncode == 1 and "self-QA refused" in p_own.stderr, f"expected pane self-QA refusal: rc={p_own.returncode} err={p_own.stderr}"
+
+# 4. Empty spec fallback defaults to claude:opus (not agy:carbon), >20 batch brief marks overflow, and CLI spawn --ticket accepts space-separated IDs
+assert tickets.describe_role_model_spec("")["spec"] == "claude:opus"
+big_batch = [{"id": i, "lane": "auto", "size": "normal", "title": f"Task {i}", "accept": "ok"} for i in range(1, 24)]
+big_brief = tickets._build_batch_ticket_brief(big_batch, "swe", pane_id="%2", agent="swe")
+assert "+3 more; run `afc-ticket list`" in big_brief, big_brief
+import importlib.machinery, importlib.util
+_loader = importlib.machinery.SourceFileLoader("afc_ticket_cli", tk_bin)
+_spec = importlib.util.spec_from_loader("afc_ticket_cli", _loader)
+_cli = importlib.util.module_from_spec(_spec)
+_loader.exec_module(_cli)
+_ns = _cli._build_parser().parse_args(["spawn", "--ticket", "1", "2", "3", "--dry-run"])
+assert _cli._parse_ticket_ids(_ns.ticket, "usage") == [1, 2, 3], _ns.ticket
 print("OK")
 PY
 )

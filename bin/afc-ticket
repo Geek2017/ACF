@@ -187,7 +187,7 @@ def _build_parser():
     sp_spawn.add_argument("--qa-effort", default="")
     sp_spawn.add_argument("--with-qa", action="store_true", dest="with_qa")
     sp_spawn.add_argument("--pane", default="")
-    sp_spawn.add_argument("--ticket", "--tickets", dest="ticket", action="append", default=[])
+    sp_spawn.add_argument("--ticket", "--tickets", dest="ticket", nargs="+", action="extend", default=[])
     sp_spawn.add_argument("--actor", default="")
     sp_spawn.add_argument("--role", default="lead")
     sp_spawn.add_argument("--auto-approve", action="store_true", dest="auto_approve")

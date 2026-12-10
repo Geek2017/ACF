@@ -1941,9 +1941,14 @@ def qa_pass(cwd, ticket_id, actor="", role="lead", workdir=None, note="", sec_ta
                 raise TicketError(f"ticket #{ticket_id} must be 'qa' for qa-pass (is '{row['status']}')")
             norm_actor = (actor or "").strip().lstrip("@").lower()
             norm_owner = (row["owner"] or "").strip().lstrip("@").lower()
-            if norm_actor and norm_owner and norm_actor == norm_owner:
+            cur_pane = (os.environ.get("TMUX_PANE") or "").strip()
+            owner_pane = (row["owner_pane"] or "").strip()
+            if (norm_actor and norm_owner and norm_actor == norm_owner) or (
+                not norm_actor and cur_pane and owner_pane and cur_pane == owner_pane
+            ):
+                who_lbl = actor or cur_pane
                 raise TicketError(
-                    f"self-QA refused: '{actor}' owns ticket #{ticket_id} (cannot qa-pass own work)"
+                    f"self-QA refused: '{who_lbl}' owns ticket #{ticket_id} (cannot qa-pass own work)"
                 )
             if row["lane"] == "ui":
                 live_fp = compute_tree_fingerprint(wdir)
@@ -2774,7 +2779,7 @@ def describe_role_model_spec(spec, effort="default", refresh=False):
     """
     raw = (spec or "").strip()
     if not raw:
-        raw = "agy:carbon"
+        raw = DEFAULT_ROLE_MODELS["swe"]
     low = raw.lower()
     if low in ROLE_MODEL_SHORTCUTS:
         low = ROLE_MODEL_SHORTCUTS[low]
@@ -3093,6 +3098,8 @@ def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent
         rep = (t.get("repro") or "").strip().replace("\n", " ")[:120]
         rep_part = f" | Repro: {rep}" if rep else ""
         lines.append(f"- #{t['id']} ({t['lane']}/{t['size']}) {t['title'][:120]}{acc_part}{rep_part}")
+    if len(tickets_list) > 20:
+        lines.append(f"... (+{len(tickets_list) - 20} more; run `afc-ticket list`)")
     pane_flag = f" --pane {pane_id}" if pane_id else ""
     lines.append(
         f"Execute all {len(tickets_list)} approved tickets fast: fan out independent tickets via subagents/swarm "
