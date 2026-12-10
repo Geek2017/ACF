@@ -3075,7 +3075,7 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     elif ticket["status"] == "wait_user":
         lines.append(f"Ready for PO localhost preview/approval. After PO confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")
     elif ticket["status"] == "done":
-        lines.append("Auto-approved (done); lane lock released. Present verified localhost/summary to PO (or dispatch next approved batch).")
+        lines.append("Auto-approved (done); lane lock released. Present verified localhost/summary to PO (or dispatch next planned batch).")
     elif ticket["status"] == "passed":
         lines.append(f"QA passed. Run `afc-ticket approve {tid}` and present localhost/summary to PO for commit/deploy decision.")
     elif ticket["status"] == "blocked":
@@ -3084,7 +3084,7 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
 
 
 def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent="", note=""):
-    """Build one concise, bounded batch brief for Sr. SWE (or Lead) covering multiple approved tickets."""
+    """Build one concise, bounded batch brief for Sr. SWE (or Lead) covering multiple planned tickets."""
     if len(tickets_list) == 1:
         return _build_ticket_brief(tickets_list[0], target_role, pane_id=pane_id, agent=agent, note=note)
     who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
@@ -3102,7 +3102,7 @@ def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent
         lines.append(f"... (+{len(tickets_list) - 20} more; run `afc-ticket list`)")
     pane_flag = f" --pane {pane_id}" if pane_id else ""
     lines.append(
-        f"Execute all {len(tickets_list)} approved tickets fast: fan out independent tickets via subagents/swarm "
+        f"Execute all {len(tickets_list)} tickets fast: fan out independent tickets via subagents/swarm "
         f"(waves of 3-4, disjoint file locks or isolated worktrees), merge cleanly, add/update unit tests green. "
         f"For each ticket run `afc-ticket claim <id> --owner {who}{pane_flag}` and `afc-ticket ready-qa <id>` (hands back to Lead QA)."
     )

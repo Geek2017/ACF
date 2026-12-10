@@ -863,11 +863,11 @@ rules mode --cwd "$OG" --project local-first maybe >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "local-first rejects a value other than on/off/inherit/delete" || bad "local-first bad value" "rc=$rc"
 git -C "$OG" checkout -q -- work.py
 
-# 10n. Plan-Execute: default ON (analyze -> concise plan -> one final GO -> execute), per-project toggle & isolation
+# 10n. Plan-Execute: default ON (analyze -> concise plan -> auto-execute without GO stalls), per-project toggle & isolation
 out=$(hook claude prompt "{\"session_id\":\"pe1\",\"cwd\":\"$OG\",\"prompt\":\"refactor module\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Plan-Execute [on]"* && "$ctx" == *"Final GO"* && "$ctx" == *"wait for it"* && "$ctx" != *"Auto-Execute"* ]] \
-  && ok "plan-execute defaults ON and injects plan->final GO->execute directive" || bad "plan-execute default" "$ctx"
+[[ "$ctx" == *"Plan-Execute [on]"* && "$ctx" == *"Auto-Execute"* && "$ctx" == *"never ask for GO"* && "$ctx" != *"Final GO"* && "$ctx" != *"wait for it"* ]] \
+  && ok "plan-execute defaults ON and injects internal plan->auto-execute directive (no GO gate)" || bad "plan-execute default" "$ctx"
 
 rules mode --cwd "$OG" --project plan-execute off >/dev/null
 out=$(hook claude prompt "{\"session_id\":\"pe2\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
@@ -930,9 +930,9 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD — Pair Architect, Co-Coder & QA]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"1 Batch GO"* && "$ctx" == *"Plan-Execute [on]"* \
-   && "$ctx" != *"Dev Roster [UNSET — ASK USER]"* ]] \
-  && ok "role=lead injects Pair Architect/Co-Coder/QA + 1 Batch GO directive (no unset dev-roster nag)" || bad "role lead" "$ctx"
+[[ "$ctx" == *"Role [LEAD — Pair Architect, Co-Coder & QA]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"auto-dispatch immediately"* && "$ctx" == *"Plan-Execute [on]"* \
+   && "$ctx" != *"1 Batch GO"* && "$ctx" != *"Dev Roster [UNSET — ASK USER]"* ]] \
+  && ok "role=lead injects Pair Architect/Co-Coder/QA + auto-dispatch directive (no GO stall, no unset dev-roster nag)" || bad "role lead" "$ctx"
 
 # Turn 2 anchor on Lead stays compact without unset dev-roster nag; refreshes cleanly once optional solo or multi-dev roster is set
 out_rl2=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"break it down\"}")
