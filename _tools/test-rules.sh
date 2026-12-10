@@ -925,20 +925,20 @@ rules mode --pane security-fence off >/dev/null 2>&1; rc=$?
 rules mode --cwd "$OG" --project security-fence maybe >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "security-fence rejects invalid value with exit code 2" || bad "security-fence bad value" "rc=$rc"
 
-# 10p. Ticket @role hooks (lead / swe / qa+White-Hat) + SWE suppresses Plan-Execute + afc-ticket off suppresses roles
+# 10p. Ticket @role hooks (Pair Mode lead / sr. swe / legacy qa+White-Hat) + SWE suppresses Plan-Execute + afc-ticket off suppresses roles
 TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Dev Roster [UNSET — ASK USER]"* && "$ctx" == *"Plan-Execute [on]"* \
-   && "$ctx" == *"get the user's final GO; never auto-dispatch"* && "$ctx" != *"Auto-dispatch"* ]] \
-  && ok "role=lead injects LEAD thinking/scoping/dev-roster-unset/spawn directive" || bad "role lead" "$ctx"
+[[ "$ctx" == *"Role [LEAD — Pair Architect, Co-Coder & QA]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"1 Batch GO"* && "$ctx" == *"Plan-Execute [on]"* \
+   && "$ctx" != *"Dev Roster [UNSET — ASK USER]"* ]] \
+  && ok "role=lead injects Pair Architect/Co-Coder/QA + 1 Batch GO directive (no unset dev-roster nag)" || bad "role lead" "$ctx"
 
-# Turn 2 anchor on Lead keeps reminding while dev roster is unset; flips cleanly once Lead sets solo or multi-dev roster
+# Turn 2 anchor on Lead stays compact without unset dev-roster nag; refreshes cleanly once optional solo or multi-dev roster is set
 out_rl2=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"break it down\"}")
 ctx_rl2=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_rl2")
-[[ "$ctx_rl2" == *"[ACF mode active]"* && "$ctx_rl2" == *"[DEV ROSTER UNSET — ASK USER]"* ]] \
-  && ok "role=lead Turn-2 anchor keeps reminding to ask user while dev roster is unset" || bad "role lead anchor unset" "$ctx_rl2"
+[[ "$ctx_rl2" == *"[ACF mode active]"* && "$ctx_rl2" != *"[DEV ROSTER UNSET"* ]] \
+  && ok "role=lead Turn-2 anchor stays compact with no unset dev-roster nag" || bad "role lead anchor unset" "$ctx_rl2"
 
 AFC_TICKETS_DB="$TKDB" python3 -I "$HERE/bin/afc-ticket" --cwd "$OG" devs set JMG --role user >/dev/null
 out_rl3=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"proceed\"}")
@@ -954,13 +954,13 @@ ctx_rl4=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_rl4")
 
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl2\",\"cwd\":\"$OG\",\"prompt\":\"implement ticket\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [SWE — Execution Only]"* && "$ctx" == *"Do NOT re-plan"* && "$ctx" != *"Plan-Execute [on]"* ]] \
-  && ok "role=swe injects execution-only directive and suppresses Plan-Execute re-planning" || bad "role swe" "$ctx"
+[[ "$ctx" == *"Role [SR. SWE — Execution & Swarm]"* && "$ctx" == *"Do NOT re-plan"* && "$ctx" == *"subagents/swarm"* && "$ctx" != *"Plan-Execute [on]"* ]] \
+  && ok "role=swe injects Sr. SWE execution + swarm directive and suppresses Plan-Execute re-planning" || bad "role swe" "$ctx"
 
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=qa hook claude prompt "{\"session_id\":\"rl3\",\"cwd\":\"$OG\",\"prompt\":\"verify ticket\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [QA + White-Hat SecOps]"* && "$ctx" == *"allowlisted sec_targets"* && "$ctx" != *"Plan-Execute [on]"* ]] \
-  && ok "role=qa injects QA + White-Hat SecOps directive, no final-GO stall" || bad "role qa" "$ctx"
+[[ "$ctx" == *"Role [QA + White-Hat SecOps"* && "$ctx" == *"allowlisted sec_targets"* && "$ctx" != *"Plan-Execute [on]"* ]] \
+  && ok "role=qa injects legacy QA + White-Hat SecOps directive, no final-GO stall" || bad "role qa" "$ctx"
 
 AFC_TICKETS_DB="$TKDB" python3 -I "$HERE/bin/afc-ticket" --cwd "$OG" off >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=swe hook claude prompt "{\"session_id\":\"rl4\",\"cwd\":\"$OG\",\"prompt\":\"solo work\"}")
@@ -1044,8 +1044,8 @@ rules mode --pane swe-effort high >/dev/null 2>&1; rc=$?
 rules mode --cwd "$OG" --project delete swe-model >/dev/null
 rules mode --cwd "$OG" --project delete swe-effort >/dev/null
 m_out2=$(rules mode --cwd "$OG" 2>&1)
-[[ "$m_out2" == *"SWE model:"*"agy:carbon / effort=high -> "*"(model=inherit/agy:carbon, effort=inherit/high)"* ]] \
-  && ok "deleting project swe-model & swe-effort restores global inheritance" || bad "role model/effort delete" "$m_out2"
+[[ "$m_out2" == *"SWE model:"*"claude:opus / effort=high -> "*"(model=inherit/claude:opus, effort=inherit/high)"* ]] \
+  && ok "deleting project swe-model & swe-effort restores global Pair default (claude:opus/high)" || bad "role model/effort delete" "$m_out2"
 
 echo
 echo "$pass passed, $fail failed"

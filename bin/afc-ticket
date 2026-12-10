@@ -10,10 +10,10 @@ Usage:
   afc-ticket lead                                                  show assigned Lead & handoff context
   afc-ticket lead assign <agent> [--pane %ID] [--note "..."]       assign Lead to any agent (transfers Lead work)
   afc-ticket lead handoff <to-agent> [--pane %ID] [--note "..."]   hand off Lead role + active state to new Lead
-  afc-ticket spawn [--swe-tool T] [--qa-tool T] [--pane %ID] [--ticket ID]
-                                                                   spawn missing SWE + QA/Sec splits using configured default models (and optionally dispatch ticket)
-  afc-ticket dispatch <id> [--to swe|qa|lead] [--pane %ID] [--note "..."] [--no-spawn]
-                                                                   deliver ticket brief via collab (auto-spawns missing SWE/QA split using configured default models)
+  afc-ticket spawn [--swe-tool T] [--with-qa] [--qa-tool T] [--pane %ID] [--ticket ID[,ID...]]
+                                                                   spawn Sr. SWE split (2-pane Pair default; --with-qa for optional 3rd pane) and optionally dispatch ticket(s)
+  afc-ticket dispatch <id...> [--to swe|lead|qa] [--pane %ID] [--note "..."] [--no-spawn]
+                                                                   deliver 1 or N ticket briefs via collab (auto-spawns missing Sr. SWE split)
   afc-ticket models [--refresh]                                    show effective LEAD / SWE / QA/Sec latest resolved models (project -> global)
   afc-ticket role-set <pane_id> <lead|swe|qa|clear> [--agent A]    set/clear tmux @role & sync Lead
   afc-ticket role-menu <client> <pane_id> <pane_pid> <cwd>         open Alt+R role popup menu
@@ -185,15 +185,16 @@ def _build_parser():
     sp_spawn.add_argument("--qa-tool", default="")
     sp_spawn.add_argument("--swe-effort", default="")
     sp_spawn.add_argument("--qa-effort", default="")
+    sp_spawn.add_argument("--with-qa", action="store_true", dest="with_qa")
     sp_spawn.add_argument("--pane", default="")
-    sp_spawn.add_argument("--ticket", type=int, default=None)
+    sp_spawn.add_argument("--ticket", "--tickets", dest="ticket", action="append", default=[])
     sp_spawn.add_argument("--actor", default="")
     sp_spawn.add_argument("--role", default="lead")
     sp_spawn.add_argument("--auto-approve", action="store_true", dest="auto_approve")
     sp_spawn.add_argument("--dry-run", action="store_true")
 
     sp_disp = sub.add_parser("dispatch", parents=[common])
-    sp_disp.add_argument("id", type=int)
+    sp_disp.add_argument("ids", nargs="+")
     sp_disp.add_argument("--to", default="swe", dest="target_role")
     sp_disp.add_argument("--pane", default="")
     sp_disp.add_argument("--swe-tool", default="")
@@ -232,7 +233,7 @@ def _build_parser():
     sp_sec.add_argument("--target", required=True)
     sp_sec.add_argument("--note", required=True)
     sp_sec.add_argument("--actor", default="")
-    sp_sec.add_argument("--role", default="qa")
+    sp_sec.add_argument("--role", default="lead")
 
     sp_lead = sub.add_parser("lead", parents=[common])
     sp_lead.add_argument("lead_action", nargs="?", default="show", choices=("show", "assign", "handoff"))
@@ -304,7 +305,7 @@ def _build_parser():
     sp_qp = sub.add_parser("qa-pass", parents=[common])
     sp_qp.add_argument("id", type=int)
     sp_qp.add_argument("--actor", default="")
-    sp_qp.add_argument("--role", default="qa")
+    sp_qp.add_argument("--role", default="lead")
     sp_qp.add_argument("--workdir", default=None)
     sp_qp.add_argument("--note", default="")
     sp_qp.add_argument("--sec-target", default="")
@@ -315,7 +316,7 @@ def _build_parser():
     sp_qf.add_argument("--repro", default="")
     sp_qf.add_argument("--sec", action="store_true", dest="is_sec")
     sp_qf.add_argument("--actor", default="")
-    sp_qf.add_argument("--role", default="qa")
+    sp_qf.add_argument("--role", default="lead")
 
     sp_app = sub.add_parser("approve", parents=[common])
     sp_app.add_argument("id", type=int)
@@ -453,42 +454,54 @@ def main(argv):
                 res = tickets.set_devs(cwd, dev_args, clear=False, actor=act, role=ns.role, db=db)
                 _out(res, as_json, lambda d: print(f"Devs: {_fmt_devs(d.get('devs'))}"))
         elif cmd == "sec-check":
-            res = tickets.sec_check(cwd, ns.id, target=ns.target, note=ns.note, actor=ns.actor, role=ns.role, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db) if ns.role == "lead" else ns.actor
+            res = tickets.sec_check(cwd, ns.id, target=ns.target, note=ns.note, actor=act, role=ns.role, db=db)
             _out(res, as_json, lambda d: print(f"#{d['id']} sec_checked=True {d['sec_notes']}"))
         elif cmd == "spawn":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
             if getattr(ns, "auto_approve", False) and not ns.dry_run:
                 tickets.set_auto_approve(cwd, True, actor=act or "user", db=db)
+            tids = _parse_ticket_ids(ns.ticket, "usage: afc-ticket spawn --ticket <id[,id...]>") if ns.ticket else None
+            ticket_arg = (tids if len(tids) > 1 else tids[0]) if tids else None
             res = tickets.spawn_workers(
                 cwd, lead_pane=ns.pane, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
-                swe_effort=ns.swe_effort, qa_effort=ns.qa_effort,
-                actor=act, role=ns.role, dry_run=ns.dry_run, ticket_id=ns.ticket, db=db,
+                swe_effort=ns.swe_effort, qa_effort=ns.qa_effort, with_qa=bool(getattr(ns, "with_qa", False)),
+                actor=act, role=ns.role, dry_run=ns.dry_run, ticket_id=ticket_arg, db=db,
             )
-            _out(res, as_json, lambda d: print(
-                f"Lead={d['lead_pane']} ({d.get('lead_spec', 'neon')}/{d.get('lead_effort', 'xhigh')})  "
-                f"SWE={d['swe_pane'] or '-'} ({d.get('swe_spec', 'carbon')}/{d.get('swe_effort', 'high')})  "
-                f"QA/Sec={d['qa_pane'] or '-'} ({d.get('qa_spec', 'opus')}/{d.get('qa_effort', 'high')})"
-                + (f"  dispatched=#{d['dispatched']['ticket_id']}->{d['dispatched']['target_agent']}" if d.get("dispatched") else "")
-                + (" (dry-run)" if d.get("dry_run") else "")
-            ))
+            def _fmt_spawn(d):
+                qa_part = (
+                    f"  QA/Sec={d['qa_pane'] or '-'} ({d.get('qa_spec', 'claude:opus')}/{d.get('qa_effort', 'high')})"
+                    if d.get("with_qa") or d.get("qa_pane") else "  (Pair Mode: Lead QAs)"
+                )
+                disp = d.get("dispatched")
+                disp_ids = ",".join(f"#{i}" for i in (disp.get("ticket_ids") or [disp["ticket_id"]])) if disp else ""
+                disp_part = f"  dispatched={disp_ids}->{disp['target_agent']}" if disp else ""
+                print(
+                    f"Lead={d['lead_pane']} ({d.get('lead_spec', 'agy:neon')}/{d.get('lead_effort', 'xhigh')})  "
+                    f"Sr.SWE={d['swe_pane'] or '-'} ({d.get('swe_spec', 'claude:opus')}/{d.get('swe_effort', 'high')})"
+                    + qa_part + disp_part + (" (dry-run)" if d.get("dry_run") else "")
+                )
+            _out(res, as_json, _fmt_spawn)
             if notify and not res.get("dry_run"):
+                qa_toast = f" QA={res['qa_pane']} ({res.get('qa_spec','')}/{res.get('qa_effort','')})" if res.get("qa_pane") else ""
                 _notify_tmux(
-                    f"Splits ready: SWE={res['swe_pane'] or '-'} ({res.get('swe_spec','')}/{res.get('swe_effort','')}) "
-                    f"QA={res['qa_pane'] or '-'} ({res.get('qa_spec','')}/{res.get('qa_effort','')})",
+                    f"Pair ready: Sr.SWE={res['swe_pane'] or '-'} ({res.get('swe_spec','')}/{res.get('swe_effort','')}){qa_toast}",
                     3000,
                 )
         elif cmd == "dispatch":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            tids = _parse_ticket_ids(ns.ids, "usage: afc-ticket dispatch <id...> [--to swe|lead|qa]")
             res = tickets.dispatch_ticket(
-                cwd, ns.id, target_role=ns.target_role, from_pane=ns.pane, note=ns.note,
+                cwd, tids if len(tids) > 1 else tids[0], target_role=ns.target_role, from_pane=ns.pane, note=ns.note,
                 auto_spawn=not ns.no_spawn, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
                 actor=act, role=ns.role, db=db,
             )
+            ids_lbl = ",".join(f"#{i}" for i in (res.get("ticket_ids") or [res["ticket_id"]]))
             _out(res, as_json, lambda d: print(
-                f"Dispatched #{d['ticket_id']} -> {d['target_role'].upper()} {d['target_agent']} ({d['target_pane']})"
+                f"Dispatched {ids_lbl} -> {d['target_role'].upper()} {d['target_agent']} ({d['target_pane']})"
             ))
             if notify:
-                _notify_tmux(f"Dispatched #{res['ticket_id']} -> {res['target_role'].upper()} {res['target_agent']}", 3000)
+                _notify_tmux(f"Dispatched {ids_lbl} -> {res['target_role'].upper()} {res['target_agent']}", 3000)
         elif cmd == "models":
             if getattr(ns, "refresh", False):
                 tickets.refresh_provider_models(force=True)
@@ -651,13 +664,15 @@ def main(argv):
             res = tickets.inline_fix(cwd, ns.id, actor=act, role=ns.role, workdir=ns.workdir, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "qa-pass":
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db) if ns.role == "lead" else ns.actor
             res = tickets.qa_pass(
-                cwd, ns.id, actor=ns.actor, role=ns.role, workdir=ns.workdir,
+                cwd, ns.id, actor=act, role=ns.role, workdir=ns.workdir,
                 note=ns.note, sec_target=ns.sec_target, sec_note=ns.sec_note, db=db,
             )
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "qa-fail":
-            res = tickets.qa_fail(cwd, ns.id, repro=ns.repro, actor=ns.actor, role=ns.role, is_sec=ns.is_sec, db=db)
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db) if ns.role == "lead" else ns.actor
+            res = tickets.qa_fail(cwd, ns.id, repro=ns.repro, actor=act, role=ns.role, is_sec=ns.is_sec, db=db)
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
         elif cmd == "approve":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)

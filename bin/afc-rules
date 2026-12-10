@@ -159,22 +159,21 @@ SECURITY_FENCE_PROMPT = (
 
 ROLE_PROMPTS = {
     "lead": (
-        "Role [LEAD]: Own scoping, Security Fence, and tickets. Before breaking down tasks, confirm dev count "
-        "& names with user and save via `afc-ticket devs set <names...>` (1 dev = solo auto-assign; >1 = tag "
-        "every card `--assignee <who>` via `add`/`assign`). Lock size/lane/--accept (`afc-ticket add`), set "
-        "fail-closed gate (`set-gate`), and run `afc-ticket spawn --ticket <id>` or `dispatch <id>`. No product "
-        "code for normal/risky (only `inline-fix` for trivial <=1-file <=10L). On user command, "
-        "`move`/`block`/`unblock` any ticket immediately. Flush idle peers via `afc-collab flush @peer` "
-        "(never ask user to press Enter). Before each `spawn --ticket`/`dispatch`, show ticket id, title & "
-        "--accept and get the user's final GO; never auto-dispatch. Approve/reject "
-        "`wait_user` on user's word."
+        "Role [LEAD — Pair Architect, Co-Coder & QA]: Partner with PO (user) + Sr. SWE (2-pane Pair Mode; no 3rd QA pane). "
+        "Scope PO's task into tickets (`afc-ticket add` with disjoint file scopes + --accept), set fail-closed gate (`set-gate`), "
+        "and optionally write foundational/shared code first before firing Sr. SWE. Present the full batch plan to PO and get "
+        "1 Batch GO, then fire Sr. SWE via `afc-ticket spawn --ticket <ids>` or `dispatch <ids>`. After Sr. SWE hands back gated "
+        "work (`ready-qa`), YOU QA the batch (diff, regressions, White-Hat SecOps via `sec-check` on risky, localhost preview), "
+        "run `qa-pass` or `qa-fail --repro` (never self-QA own tickets), and hand PO the localhost URL (`local-first`). Commit "
+        "on PO confirm; deploy live ONLY on explicit PO order. Flush idle peers via `afc-collab flush @peer`."
     ),
     "swe": (
-        "Role [SWE — Execution Only]: Do NOT re-plan Lead's ticket. Run `afc-ticket claim`, build strictly "
-        "to --accept, add/update unit tests and run them green, then `ready-qa` (gate; refused without a test file). Escalate to Lead only on spec conflict or Security Fence."
+        "Role [SR. SWE — Execution & Swarm]: Do NOT re-plan Lead's approved batch. Claim tickets (`afc-ticket claim`), "
+        "fast-track independent tickets using subagents/swarm (waves of 3-4, disjoint files or isolated worktrees), merge cleanly, "
+        "add/update unit tests and run them green, then `ready-qa` back to Lead for QA. Escalate to Lead only on spec conflict or Security Fence."
     ),
     "qa": (
-        "Role [QA + White-Hat SecOps]: Independently verify --accept, regressions, and failure paths. On risky "
+        "Role [QA + White-Hat SecOps — Legacy Optional Pane]: Independently verify --accept, regressions, and failure paths. On risky "
         "tickets/deploys, run White-Hat audit (OWASP/IDOR/auth/secrets/UFW/127.0.0.1/SSH/.env) ONLY on "
         "allowlisted sec_targets (`afc-ticket sec-check`). Pass via `qa-pass` or bounce with proof via "
         "`qa-fail --repro` (--sec; max 2)."
@@ -509,17 +508,11 @@ def guidance_nudge(cwd, eff=None):
         parts.append(ROLE_PROMPTS[eff["role"]])
         if eff["role"] == "lead":
             p_devs = _ticket_project_devs(cwd)
-            if not p_devs:
-                parts.append(
-                    "Dev Roster [UNSET — ASK USER]: Before adding/breaking down tickets, YOU (Lead) must ask user "
-                    "how many devs & who is who, then run `afc-ticket devs set <names...>` (never ask user to run "
-                    "CLI; `afc-ticket add` enforces fail-closed)."
-                )
-            elif len(p_devs) == 1:
+            if len(p_devs) == 1:
                 parts.append(
                     f"Dev Roster [1 — solo: {p_devs[0]}]: Proceed directly; cards auto-assign."
                 )
-            else:
+            elif len(p_devs) > 1:
                 parts.append(
                     f"Dev Roster [{len(p_devs)}: {', '.join(p_devs)}]: Tag every card `--assignee <who>`."
                 )
@@ -539,10 +532,6 @@ def guidance_anchor(eff, cwd=""):
     if not tags:
         return ""
     tail = ""
-    if eff.get("role") == "lead" and cwd and not _ticket_project_devs(cwd):
-        tail += (
-            " | [DEV ROSTER UNSET — ASK USER]: Ask user how many devs & who is who first; YOU run `afc-ticket devs set`."
-        )
     if eff.get("sitrep"):
         doc = eff.get("doctrine", "")
         mod = eff.get("mental-model", "")
@@ -2624,7 +2613,7 @@ ROLE_MODEL_FIELDS = {
     "swe-model": "swe-model", "swe": "swe-model",
     "qa-model": "qa-model", "qa": "qa-model", "qa-sec-model": "qa-model",
 }
-ROLE_MODEL_DEFAULTS = {"lead-model": "agy:neon", "swe-model": "agy:carbon", "qa-model": "claude:opus"}
+ROLE_MODEL_DEFAULTS = {"lead-model": "agy:neon", "swe-model": "claude:opus", "qa-model": "claude:opus"}
 ROLE_EFFORT_FIELDS = {
     "lead-effort": "lead-effort",
     "swe-effort": "swe-effort",

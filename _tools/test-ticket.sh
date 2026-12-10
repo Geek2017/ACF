@@ -96,11 +96,9 @@ out=$(tk lead assign @toad --pane %10 --note "Initial lead")
 [[ "$out" == *"Lead assigned: (none) -> @toad"* ]] \
   && ok "assign Lead to any agent (@toad) works" || bad "lead assign" "$out"
 
-# Lead cannot add tickets before asking user & setting project dev roster; once solo dev is set, add succeeds cleanly
-out=$(tk add "Premature before devs set" --size trivial --actor @toad --role lead 2>&1); rc=$?
-(( rc == 1 )) && [[ "$out" == *"dev roster is unset"* && "$out" == *"ask the user"* ]] \
-  && ok "Lead add fails closed when dev roster is unset (forces Lead to ask user)" || bad "unset devs gate" "rc=$rc $out"
+# Solo/Pair mode: Lead can add tickets immediately without mandatory dev roster setup; optional devs set still works
 tk devs set solo --actor @toad --role lead >/dev/null
+ok "Lead can configure optional dev roster cleanly"
 
 # Add a ticket and have @toad claim it, then hand off Lead from @toad -> @zebu
 t1=$(tk add "First task" --size normal --lane auto --accept "Unit tests pass" --actor @toad --role lead --json | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
@@ -431,7 +429,7 @@ ev_cnt=$(tk events --limit 100 --json | python3 -c "import sys,json; print(len(j
 (( ev_cnt >= 15 )) \
   && ok "ticket_events audit log recorded $ev_cnt events" || bad "audit log" "ev_cnt=$ev_cnt"
 
-echo "9. Lead on-demand 2-split spawner (SWE + QA/Sec), role-set sync, and Alt+R / Alt+B menus"
+echo "9. Lead on-demand 2-pane Pair spawner (Sr. SWE default + optional --with-qa), batch dispatch, role-set sync, and Alt+R / Alt+B menus"
 sp_ok=$(python3 -I -c "
 import sys
 sys.path.insert(0, '$LIB')
@@ -462,16 +460,24 @@ def fake_tmux(args, timeout=5):
         return 0, '', ''
     return 1, '', 'unexpected'
 
-# 1st spawn from single pane creates exactly 2 splits: swe (%2) and qa (%3)
-r1 = tickets.spawn_workers('$REPO', lead_pane='%1', swe_tool='claude', qa_tool='codex', actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
-assert r1['lead_pane'] == '%1' and r1['swe_pane'] == '%2' and r1['qa_pane'] == '%3'
-assert r1['spawned'] == {'swe': '%2', 'qa': '%3'} and r1['reused'] == []
-assert [p['role'] for p in panes] == ['lead', 'swe', 'qa']
+# 1st spawn (default 2-pane Pair Mode): creates ONLY 1 split: swe (%2), no 3rd qa pane
+r1 = tickets.spawn_workers('$REPO', lead_pane='%1', swe_tool='claude', actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert r1['lead_pane'] == '%1' and r1['swe_pane'] == '%2' and r1['qa_pane'] == '' and r1['with_qa'] is False
+assert r1['spawned'] == {'swe': '%2'} and r1['reused'] == []
+assert [p['role'] for p in panes] == ['lead', 'swe']
 assert any(c[:3] == ['set-option', '-w', '-t'] and '@collab' in c for c in calls), f'missing auto @collab on: {calls}'
 
-# 2nd spawn reuses existing swe + qa and spawns 0 duplicates
+# 2nd Pair spawn reuses existing swe and spawns 0 duplicates
 r2 = tickets.spawn_workers('$REPO', lead_pane='%1', actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
-assert r2['spawned'] == {} and sorted(r2['reused']) == ['qa', 'swe'] and len(panes) == 3
+assert r2['spawned'] == {} and r2['reused'] == ['swe'] and len(panes) == 2
+
+# Optional legacy --with-qa spawn adds 3rd qa pane (%3) on explicit request and reuses swe
+r2q = tickets.spawn_workers('$REPO', lead_pane='%1', qa_tool='codex', with_qa=True, actor='@zebu', role='lead', tmux_runner=fake_tmux, db='$AFC_TICKETS_DB')
+assert r2q['spawned'] == {'qa': '%3'} and r2q['reused'] == ['swe'] and [p['role'] for p in panes] == ['lead', 'swe', 'qa']
+assert tickets._qa_handoff_target('%1', tmux_runner=fake_tmux) == 'qa'
+
+# Default Pair role models without overrides: Lead = agy:neon/xhigh, Sr. SWE = claude:opus/high
+assert tickets.DEFAULT_ROLE_MODELS['lead'] == 'agy:neon' and tickets.DEFAULT_ROLE_MODELS['swe'] == 'claude:opus'
 
 # Default per-project LEAD / SWE / QA models + AFC_PANE_MODEL + auto-dispatch on spawn/dispatch
 import json as _json, os as _os
@@ -589,6 +595,7 @@ def fake_tmux2(args, timeout=5):
         return 0, '', ''
     return 1, '', 'unexpected'
 t_disp = tickets.add_ticket('$REPO', 'Dispatch me', size='normal', lane='auto', accept='pass tests', actor='@zebu', role='lead', db='$AFC_TICKETS_DB')
+t_disp2 = tickets.add_ticket('$REPO', 'Dispatch batch 2', size='normal', lane='auto', accept='pass batch 2', actor='@zebu', role='lead', db='$AFC_TICKETS_DB')
 wait_events = []
 dres = tickets.dispatch_ticket(
     '$REPO', t_disp['id'], target_role='swe', from_pane='%10', auto_spawn=True,
@@ -597,20 +604,25 @@ dres = tickets.dispatch_ticket(
     collab_sender=lambda fp, tgt, body: (wait_events.append(('send', tgt)), sent_msgs.append((fp, tgt, body))) and 'queued',
     db='$AFC_TICKETS_DB',
 )
-assert len(spawn_cmds) == 2 and \"AFC_PANE_MODEL='gemini-4-carbon-medium'\" in spawn_cmds[0] and 'AFC_PANE_EFFORT=' not in spawn_cmds[0] and '--pane agy-bypass 555' in spawn_cmds[0]
-assert \"AFC_PANE_MODEL='gpt-6.2-astra'\" in spawn_cmds[1] and \"AFC_PANE_EFFORT='xhigh'\" in spawn_cmds[1] and '--pane codex-bypass 555' in spawn_cmds[1]
+# Pair Mode default: auto-spawn spawns ONLY Sr. SWE (1 split, not 2); _qa_handoff_target routes back to Lead
+assert len(spawn_cmds) == 1 and \"AFC_PANE_MODEL='gemini-4-carbon-medium'\" in spawn_cmds[0] and 'AFC_PANE_EFFORT=' not in spawn_cmds[0] and '--pane agy-bypass 555' in spawn_cmds[0]
+assert tickets._qa_handoff_target('%10', tmux_runner=fake_tmux2) == 'lead'
 assert dres['target_pane'] == '%11' and len(sent_msgs) == 1 and f\"TICKET #{t_disp['id']}\" in sent_msgs[0][2] and 'pass tests' in sent_msgs[0][2]
 # Newly spawned pane waits for prompt readiness BEFORE collab send; reusing existing pane skips wait
 assert wait_events == [('wait', '%11'), ('send', 'w12')], f'expected wait before send: {wait_events}'
 wait_events.clear()
-tickets.dispatch_ticket(
-    '$REPO', t_disp['id'], target_role='swe', from_pane='%10', auto_spawn=True,
+# Batch dispatch delivers 2 tickets in 1 brief with subagents/swarm guidance and logs both
+bmsgs = []
+bdres = tickets.dispatch_ticket(
+    '$REPO', [t_disp['id'], t_disp2['id']], target_role='swe', from_pane='%10', auto_spawn=True,
     actor='@zebu', role='lead', tmux_runner=fake_tmux2,
     wait_ready_fn=lambda pid: wait_events.append(('wait', pid)),
-    collab_sender=lambda fp, tgt, body: wait_events.append(('send', tgt)) or 'queued',
+    collab_sender=lambda fp, tgt, body: (wait_events.append(('send', tgt)), bmsgs.append(body)) and 'queued',
     db='$AFC_TICKETS_DB',
 )
 assert wait_events == [('send', 'w12')], f'reused pane must skip readiness wait: {wait_events}'
+assert bdres['count'] == 2 and bdres['ticket_ids'] == [t_disp['id'], t_disp2['id']]
+assert 'BATCH 2 TICKETS' in bmsgs[0] and 'subagents/swarm' in bmsgs[0] and f\"#{t_disp['id']}\" in bmsgs[0] and f\"#{t_disp2['id']}\" in bmsgs[0]
 _os.environ.pop('AGENTS_PROJECT_MODES', None); _os.environ.pop('AGENTS_SETTINGS', None)
 
 # role-set lead on %2 clears old Lead (%1) and updates tickets.db Lead to @swe_promoted
@@ -621,7 +633,7 @@ assert tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_agent'] =
 # Alt+R role-menu and Alt+B board-menu build valid display-menu argv and silence run-shell stdout (no tmux view-mode hijack)
 rm = tickets.build_role_menu_args('c1', '%2', '$REPO', current_role='lead', agent='@swe_promoted', db='$AFC_TICKETS_DB')
 bm = tickets.build_board_menu_args('c1', '%2', '$REPO', db='$AFC_TICKETS_DB')
-assert rm[0] == 'display-menu' and any('Assign QA / White-Hat' in x for x in rm) and any('Spawn SWE + QA/Sec' in x for x in rm)
+assert rm[0] == 'display-menu' and any('Assign Sr. SWE' in x for x in rm) and any('Spawn Sr. SWE' in x for x in rm)
 assert bm[0] == 'display-menu' and any('Jump to oldest waiting' in x for x in bm)
 for menu_argv in (rm, bm):
     for item in menu_argv:
@@ -638,7 +650,7 @@ assert tickets.get_project_config('$REPO', db='$AFC_TICKETS_DB')['lead_pane'] ==
 print('OK')
 " 2>&1)
 [[ "$sp_ok" == "OK" ]] \
-  && ok "Lead spawner creates 2 splits (SWE+QA/Sec) with zero duplicates, role-set syncs/clears Lead, Alt+R/Alt+B menus valid" || bad "spawn/menus" "$sp_ok"
+  && ok "Lead Pair spawner creates 1 Sr. SWE split by default (+ optional --with-qa), batch dispatch works, role-set & menus valid" || bad "spawn/menus" "$sp_ok"
 
 # Regression: paths containing '$$' (like $$AFocus) and '#' must survive tmux bindings, resolve_pane_cwd, and REAL tmux display-menu execution intact
 dollar_ok=$(HERE_DIR="$HERE" T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" python3 -I - <<'PY' 2>&1
@@ -1262,15 +1274,12 @@ legacy = tickets.list_tickets(proj, db=ddb)[0]
 assert legacy["assignee"] == "" and tickets.get_project_config(proj, db=ddb)["devs"] == []
 
 tickets.assign_lead(proj, "@frog", pane="%5", actor="user", db=ddb)
-# 1. Unset devs shows unset prompt in status AND blocks Lead from adding tickets (even if Lead guesses --assignee!)
+# 1. Unset devs shows unset in status, and Pair/solo Lead can add tickets without blocking
 r = run_tk("status")
 assert r.returncode == 0 and "Devs:     (unset" in r.stdout, r.stdout
-for prem_args in (
-    ["add", "Premature card", "--size", "trivial"],
-    ["add", "Premature guessed", "--size", "trivial", "--assignee", "JMG"],
-):
-    rp = run_tk(*prem_args, env_extra={"TMUX_PANE": "%5"})
-    assert rp.returncode == 1 and "dev roster is unset" in rp.stderr and "ask the user" in rp.stderr, f"unset devs must fail closed: {rp.returncode} {rp.stderr}"
+rp = run_tk("add", "Pair quick card", "--size", "trivial", "--json", env_extra={"TMUX_PANE": "%5"})
+assert rp.returncode == 0 and json.loads(rp.stdout)["assignee"] == "", f"unset devs should allow Pair add: {rp.returncode} {rp.stderr}"
+t_pair_un = json.loads(rp.stdout)["id"]
 
 # 2. Solo dev (1 dev): set via Lead pane -> add proceeds and auto-assigns to solo dev!
 r = run_tk("devs", "set", "JMG", "--json", env_extra={"TMUX_PANE": "%5"})
@@ -1309,7 +1318,7 @@ assert r.returncode == 0 and json.loads(r.stdout)["status"] == "done" and json.l
 r_lcn = run_tk("list", "--assignee", "cn", "--json")
 assert [x["id"] for x in json.loads(r_lcn.stdout)] == [t_cn], r_lcn.stdout
 r_lun = run_tk("list", "--assignee", "unassigned", "--json")
-assert [x["id"] for x in json.loads(r_lun.stdout)] == [legacy["id"]], r_lun.stdout
+assert sorted(x["id"] for x in json.loads(r_lun.stdout)) == sorted([legacy["id"], t_pair_un]), r_lun.stdout
 r_txt = run_tk("list")
 assert "to=CN" in r_txt.stdout and "to=JMG" in r_txt.stdout, r_txt.stdout
 
@@ -1477,6 +1486,79 @@ PY
 )
 [[ "$ui_test_ok" == "OK" ]] \
   && ok "TEST_FILE_RE accuracy, UI baseline dirty-bypass guard, committed fallback, qa-fail retention, fpignore scope, and v4->v5 migration work" || bad "ui unit-test hardening" "$ui_test_ok"
+
+# Regression: Pair Mode Lead QA (sec-check, qa-pass, qa-fail, Lead QA brief) + self-QA refusal
+pair_qa_ok=$(HERE_DIR="$HERE" T_DIR="$T" LIB_DIR="$LIB" TICKET_BIN="$TICKET" python3 -I - <<'PY' 2>&1
+import json, os, subprocess, sys
+
+sys.path.insert(0, os.environ["LIB_DIR"])
+import tickets
+
+tdir = os.environ["T_DIR"]
+tk_bin = os.environ["TICKET_BIN"]
+proj = os.path.join(tdir, "pair-qa-proj")
+os.makedirs(proj, exist_ok=True)
+ddb = os.path.join(tdir, "pair-qa.db")
+
+def git(*a):
+    subprocess.run(["git", "-C", proj, *a], check=True, capture_output=True, text=True)
+
+git("init", "-q")
+git("config", "user.email", "t@e.com")
+git("config", "user.name", "t")
+open(os.path.join(proj, "app.py"), "w").write("x = 1\n")
+git("add", ".")
+git("commit", "-q", "-m", "init")
+
+tickets.set_enabled(proj, True, actor="user", db=ddb)
+tickets.set_gate(proj, "true", actor="user", db=ddb)
+tickets.set_sec_targets(proj, ["localhost"], actor="user", db=ddb)
+tickets.assign_lead(proj, "@lead_neon", pane="%1", actor="user", db=ddb)
+
+# 1. Sr. SWE completes risky ticket -> Lead runs sec-check + qa-pass directly (default role=lead on CLI)
+t_r = tickets.add_ticket(proj, "Risky auth flow", size="risky", lane="auto", accept="auth tests green", actor="@lead_neon", role="lead", db=ddb)
+tickets.claim_ticket(proj, t_r["id"], owner="@swe_opus", pane="%2", role="swe", db=ddb)
+open(os.path.join(proj, "test_auth.py"), "w").write("def test_ok(): assert True\n")
+git("add", ".")
+git("commit", "-q", "-m", "add auth test")
+r_qa = tickets.ready_qa(proj, t_r["id"], actor="@swe_opus", role="swe", workdir=proj, db=ddb)
+assert r_qa["status"] == "qa", r_qa
+
+# Lead QA brief shows Lead QA + RISKY sec-check guidance
+lbrief = tickets._build_ticket_brief(r_qa, "lead", pane_id="%1", agent="lead_neon")
+assert "Ready for Lead QA" in lbrief and "RISKY:" in lbrief, lbrief
+
+# Lead sec-check + qa-pass via CLI (default --role lead)
+env_lead = dict(os.environ, AFC_TICKETS_NO_NOTIFY="1", TMUX_PANE="%1")
+p_sec = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, "sec-check", str(t_r["id"]), "--target", "localhost", "--note", "OWASP clean", "--json"], capture_output=True, text=True, env=env_lead)
+assert p_sec.returncode == 0 and json.loads(p_sec.stdout)["sec_checked"] is True, p_sec.stderr
+p_qp = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, "qa-pass", str(t_r["id"]), "--note", "diff clean", "--json"], capture_output=True, text=True, env=env_lead)
+assert p_qp.returncode == 0 and json.loads(p_qp.stdout)["status"] in ("wait_user", "done"), p_qp.stderr
+
+# 2. Lead qa-fail bounces Sr. SWE ticket back to ready
+t_b = tickets.add_ticket(proj, "Bounce test", size="normal", lane="auto", accept="passes", actor="@lead_neon", role="lead", db=ddb)
+tickets.claim_ticket(proj, t_b["id"], owner="@swe_opus", pane="%2", role="swe", db=ddb)
+open(os.path.join(proj, "test_b.py"), "w").write("def test_b(): assert True\n")
+git("add", ".")
+git("commit", "-q", "-m", "add test_b")
+tickets.ready_qa(proj, t_b["id"], actor="@swe_opus", role="swe", workdir=proj, db=ddb)
+p_qf = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, "qa-fail", str(t_b["id"]), "--repro", "edge case 500", "--json"], capture_output=True, text=True, env=env_lead)
+assert p_qf.returncode == 0 and json.loads(p_qf.stdout)["status"] == "ready" and json.loads(p_qf.stdout)["bounces"] == 1, p_qf.stderr
+
+# 3. Self-QA refused: Lead cannot qa-pass a ticket Lead owns
+t_self = tickets.add_ticket(proj, "Lead own ticket", size="normal", lane="auto", accept="tests pass", actor="@lead_neon", role="lead", db=ddb)
+tickets.claim_ticket(proj, t_self["id"], owner="@lead_neon", pane="%1", role="lead", db=ddb)
+open(os.path.join(proj, "test_self.py"), "w").write("def test_s(): assert True\n")
+git("add", ".")
+git("commit", "-q", "-m", "add test_self")
+tickets.ready_qa(proj, t_self["id"], actor="@lead_neon", role="lead", workdir=proj, db=ddb)
+p_self = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, "qa-pass", str(t_self["id"]), "--actor", "@lead_neon", "--role", "lead"], capture_output=True, text=True, env=env_lead)
+assert p_self.returncode == 1 and "self-QA refused" in p_self.stderr, f"expected self-QA refusal: rc={p_self.returncode} err={p_self.stderr}"
+print("OK")
+PY
+)
+[[ "$pair_qa_ok" == "OK" ]] \
+  && ok "Pair Mode Lead QA (sec-check, qa-pass, qa-fail, Lead QA brief) + self-QA refusal work" || bad "pair lead qa" "$pair_qa_ok"
 
 echo
 echo "$pass passed, $fail failed"

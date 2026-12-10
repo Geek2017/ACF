@@ -726,7 +726,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             gqm_idx = ckeys.index("qa-model")
             gqe_idx = ckeys.index("qa-effort")
             rm_def = (
-                citems[glm_idx]["default"] == "agy:neon" and citems[gsm_idx]["default"] == "agy:carbon" and citems[gqm_idx]["default"] == "claude:opus"
+                citems[glm_idx]["default"] == "agy:neon" and citems[gsm_idx]["default"] == "claude:opus" and citems[gqm_idx]["default"] == "claude:opus"
                 and citems[gle_idx]["default"] == "xhigh" and citems[gse_idx]["default"] == "high" and citems[gqe_idx]["default"] == "high"
                 and all(citems[k]["default"] == "inherit" for k in (plm_idx, ple_idx, psm_idx, pse_idx, pqm_idx, pqe_idx))
                 and "agy:neon" in citems[psm_idx]["choices"] and "claude:opus" in citems[psm_idx]["choices"]
@@ -739,7 +739,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             cfg_app.handle_key("\r")  # agy:neon -> agy:carbon
             rm_set = cfg_app.proj_modes.get("swe-model") == "agy:carbon" and cfg_app._effective_modes().get("swe-model") == "agy:carbon"
             cfg_app.handle_key("\x1b[3~")  # Del -> inherit
-            rm_inh = "swe-model" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-model") == "agy:carbon"
+            rm_inh = "swe-model" not in cfg_app.proj_modes and cfg_app._effective_modes().get("swe-model") == "claude:opus"
             cfg_app.sel[mod.TAB_CONFIG] = pse_idx
             cfg_app.handle_key("\r")  # inherit -> default
             cfg_app.handle_key("\r")  # default -> low

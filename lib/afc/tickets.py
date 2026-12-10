@@ -52,7 +52,7 @@ def _normalize_status(status):
 VALID_ROLES = ("lead", "swe", "qa", "user")
 VALID_PANE_ROLES = ("lead", "swe", "qa")
 VALID_SPAWN_TOOLS = ("claude", "codex", "agy", "gemini", "copilot", "opencode", "devin")
-DEFAULT_ROLE_MODELS = {"lead": "agy:neon", "swe": "agy:carbon", "qa": "claude:opus"}
+DEFAULT_ROLE_MODELS = {"lead": "agy:neon", "swe": "claude:opus", "qa": "claude:opus"}
 DEFAULT_ROLE_EFFORTS = {"lead": "xhigh", "swe": "high", "qa": "high"}
 VALID_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
 ROLE_MODEL_FIELDS = {"lead": "lead-model", "swe": "swe-model", "qa": "qa-model"}
@@ -1240,21 +1240,13 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
             _require_enabled(cfg)
             _require_lead_authority(cfg, r, actor)
             cfg_devs = _row_dict(cfg).get("devs") or []
-            if r == "lead":
-                if not cfg_devs:
-                    raise TicketError(
-                        "dev roster is unset — STOP and ask the user how many devs are working on this "
-                        "task/project and who is who, then run 'afc-ticket devs set <names...>' first"
-                    )
-                if len(cfg_devs) == 1:
-                    if not clean_assignee:
-                        clean_assignee = cfg_devs[0]
-                elif not clean_assignee:
-                    raise TicketError(
-                        f"multi-dev project ({', '.join(cfg_devs)}) requires --assignee <dev> on every ticket card"
-                    )
-            elif not clean_assignee and len(cfg_devs) == 1:
-                clean_assignee = cfg_devs[0]
+            if len(cfg_devs) == 1:
+                if not clean_assignee:
+                    clean_assignee = cfg_devs[0]
+            elif len(cfg_devs) > 1 and r == "lead" and not clean_assignee:
+                raise TicketError(
+                    f"multi-dev project ({', '.join(cfg_devs)}) requires --assignee <dev> on every ticket card"
+                )
             for did in deps:
                 exists = conn.execute(
                     "SELECT id FROM tickets WHERE id = ? AND project = ?", (did, proj)
@@ -1715,7 +1707,7 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
                 conn.execute("ROLLBACK")
             raise
     if res["status"] == "qa":
-        _auto_handoff_notify(cwd, res, "qa", note=f"gate passed by {actor or 'swe'}", db=db)
+        _auto_handoff_notify(cwd, res, _qa_handoff_target(), note=f"gate passed by {actor or 'swe'}", db=db)
     elif res["status"] == "wait_user":
         _auto_handoff_notify(cwd, res, "lead", note="trivial UI fix gated; ready for user preview", db=db)
     elif res["status"] == "done":
@@ -1884,10 +1876,10 @@ def set_sec_targets(cwd, targets, clear=False, actor="user", db=None):
             raise
 
 
-def sec_check(cwd, ticket_id, target, note, actor="", role="qa", db=None):
-    """Record a White-Hat security check by QA against an explicitly allowlisted owned target."""
+def sec_check(cwd, ticket_id, target, note, actor="", role="lead", db=None):
+    """Record a White-Hat security check by Lead (or legacy QA) against an explicitly allowlisted owned target."""
     proj = project_root(cwd)
-    r = _require_role(role, ("qa",))
+    r = _require_role(role, ("lead", "qa"))
     tgt = _validate_target(target)
     clean_note = (note or "").strip()
     if not clean_note:
@@ -1898,6 +1890,7 @@ def sec_check(cwd, ticket_id, target, note, actor="", role="qa", db=None):
         try:
             cfg = _ensure_project_row(conn, proj, now)
             _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
             allowed = json.loads(cfg["sec_targets"] or "[]")
             if not is_target_allowed(tgt, allowed):
                 raise TicketError(
@@ -1927,10 +1920,10 @@ def sec_check(cwd, ticket_id, target, note, actor="", role="qa", db=None):
             raise
 
 
-def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_target="", sec_note="", db=None):
+def qa_pass(cwd, ticket_id, actor="", role="lead", workdir=None, note="", sec_target="", sec_note="", db=None):
     proj = project_root(cwd)
     wdir = os.path.realpath(os.path.expanduser(workdir or cwd))
-    r = _require_role(role, ("qa",))
+    r = _require_role(role, ("lead", "qa"))
     now = time.time()
 
     with _connect(db) as conn:
@@ -1938,6 +1931,7 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
         try:
             cfg = _ensure_project_row(conn, proj, now)
             _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
             row = conn.execute(
                 "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
             ).fetchone()
@@ -1945,6 +1939,12 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
                 raise TicketError(f"ticket #{ticket_id} not found")
             if row["status"] != "qa":
                 raise TicketError(f"ticket #{ticket_id} must be 'qa' for qa-pass (is '{row['status']}')")
+            norm_actor = (actor or "").strip().lstrip("@").lower()
+            norm_owner = (row["owner"] or "").strip().lstrip("@").lower()
+            if norm_actor and norm_owner and norm_actor == norm_owner:
+                raise TicketError(
+                    f"self-QA refused: '{actor}' owns ticket #{ticket_id} (cannot qa-pass own work)"
+                )
             if row["lane"] == "ui":
                 live_fp = compute_tree_fingerprint(wdir)
                 if not row["tree_fp"] or live_fp != row["tree_fp"]:
@@ -1999,13 +1999,14 @@ def qa_pass(cwd, ticket_id, actor="", role="qa", workdir=None, note="", sec_targ
     lead_note = note or (sec_notes if sec_done else "QA passed")
     if res["status"] == "done" and ready_ids:
         lead_note = f"{lead_note} | Ready queue: {', '.join('#' + str(i) for i in ready_ids)}"
-    _auto_handoff_notify(cwd, res, "lead", note=lead_note, db=db)
+    if r == "qa":
+        _auto_handoff_notify(cwd, res, "lead", note=lead_note, db=db)
     return res
 
 
-def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
+def qa_fail(cwd, ticket_id, repro, actor="", role="lead", is_sec=False, db=None):
     proj = project_root(cwd)
-    r = _require_role(role, ("qa",))
+    r = _require_role(role, ("lead", "qa"))
     rep = (repro or "").strip()
     if not rep:
         raise TicketError("qa-fail requires --repro (no repro, no bounce)")
@@ -2017,6 +2018,7 @@ def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
         try:
             cfg = _ensure_project_row(conn, proj, now)
             _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
             row = conn.execute(
                 "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
             ).fetchone()
@@ -2053,7 +2055,8 @@ def qa_fail(cwd, ticket_id, repro, actor="", role="qa", is_sec=False, db=None):
             raise
     _set_qa_wait_status(os.environ.get("TMUX_PANE") or "", "", proj=proj)
     if res["status"] == "blocked":
-        _auto_handoff_notify(cwd, res, "lead", note=f"QA bounce cap reached: {stored_rep}", db=db)
+        if r == "qa":
+            _auto_handoff_notify(cwd, res, "lead", note=f"QA bounce cap reached: {stored_rep}", db=db)
     else:
         _auto_handoff_notify(cwd, res, "swe", note=f"QA bounce {new_bounces}/{MAX_BOUNCES}: {stored_rep}", db=db)
     return res
@@ -2996,15 +2999,29 @@ def resolve_role_models(cwd, refresh=False):
     return out
 
 
+def _qa_handoff_target(from_pane="", tmux_runner=None):
+    """Return 'qa' if a dedicated @role=qa pane exists in this window, else 'lead' (2-pane Pair default)."""
+    fp = (from_pane or os.environ.get("TMUX_PANE") or "").strip()
+    if not fp or (tmux_runner is None and not os.environ.get("TMUX")):
+        return "lead"
+    try:
+        panes = _list_window_panes(fp, tmux_runner=tmux_runner or _default_tmux_run)
+        if any(p["role"] == "qa" for p in panes):
+            return "qa"
+    except TicketError:
+        pass
+    return "lead"
+
+
 def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
-    """Build concise, bounded dispatch brief for SWE, QA/SEC, or LEAD pane."""
+    """Build concise, bounded dispatch brief for Sr. SWE, legacy QA/SEC, or LEAD pane."""
     tid = ticket["id"]
     who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
     asg = (ticket.get("assignee") or "").strip()
     asg_line = f"Assigned to: {asg}" if asg else ""
     if target_role == "swe":
         lines = [
-            f"[TICKET #{tid} · SWE EXECUTE] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
+            f"[TICKET #{tid} · SR. SWE EXECUTE] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
         if asg_line:
             lines.append(asg_line)
@@ -3016,7 +3033,9 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
             lines.append(f"Lead note: {note[:300]}")
         pane_flag = f" --pane {pane_id}" if pane_id else ""
         lines.append(
-            f"Run: `afc-ticket claim {tid} --owner {who}{pane_flag}` -> implement strictly to Accept, add/update unit tests and run them green -> `afc-ticket ready-qa {tid}`."
+            f"Run: `afc-ticket claim {tid} --owner {who}{pane_flag}` -> implement strictly to Accept "
+            f"(use subagents/swarm in waves of 3-4 with disjoint files/worktrees if multi-part), "
+            f"add/update unit tests and run them green -> `afc-ticket ready-qa {tid}`."
         )
         return "\n".join(lines)
     if target_role == "qa":
@@ -3040,14 +3059,46 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
         lines.append(asg_line)
     if note:
         lines.append(f"Note: {note[:400]}")
-    if ticket["status"] == "wait_user":
-        lines.append(f"Ready for user preview/approval. After user confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")
+    if ticket["status"] == "qa":
+        if ticket.get("accept"):
+            lines.append(f"Accept: {ticket['accept'][:400]}")
+        if ticket["size"] == "risky":
+            lines.append(f"RISKY: run White-Hat audit + `afc-ticket sec-check {tid} --target <host> --note \"...\"` before qa-pass.")
+        lines.append(
+            f"Ready for Lead QA. Audit diff + regressions + localhost, then run `afc-ticket qa-pass {tid}` or `afc-ticket qa-fail {tid} --repro \"<steps>\"`."
+        )
+    elif ticket["status"] == "wait_user":
+        lines.append(f"Ready for PO localhost preview/approval. After PO confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")
     elif ticket["status"] == "done":
-        lines.append("Auto-approved (done); lane lock released. Ask the user for final GO on the next planned ticket, then run `afc-ticket dispatch <next_id>`; or report final summary if all planned tickets are done.")
+        lines.append("Auto-approved (done); lane lock released. Present verified localhost/summary to PO (or dispatch next approved batch).")
     elif ticket["status"] == "passed":
-        lines.append(f"QA passed. Run `afc-ticket approve {tid}`, then ask the user for final GO before you dispatch the next planned ticket.")
+        lines.append(f"QA passed. Run `afc-ticket approve {tid}` and present localhost/summary to PO for commit/deploy decision.")
     elif ticket["status"] == "blocked":
-        lines.append(f"Ticket blocked (cap reached). Escalate to user for `afc-ticket unblock {tid}`.")
+        lines.append(f"Ticket blocked (cap reached). Escalate to PO for `afc-ticket unblock {tid}`.")
+    return "\n".join(lines)
+
+
+def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent="", note=""):
+    """Build one concise, bounded batch brief for Sr. SWE (or Lead) covering multiple approved tickets."""
+    if len(tickets_list) == 1:
+        return _build_ticket_brief(tickets_list[0], target_role, pane_id=pane_id, agent=agent, note=note)
+    who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
+    ids_lbl = ", ".join(f"#{t['id']}" for t in tickets_list)
+    lines = [f"[BATCH {len(tickets_list)} TICKETS · SR. SWE EXECUTE] {ids_lbl}"]
+    if note:
+        lines.append(f"Lead note: {note[:300]}")
+    for t in tickets_list[:20]:
+        acc = (t.get("accept") or "").strip().replace("\n", " ")[:180]
+        acc_part = f" | Accept: {acc}" if acc else ""
+        rep = (t.get("repro") or "").strip().replace("\n", " ")[:120]
+        rep_part = f" | Repro: {rep}" if rep else ""
+        lines.append(f"- #{t['id']} ({t['lane']}/{t['size']}) {t['title'][:120]}{acc_part}{rep_part}")
+    pane_flag = f" --pane {pane_id}" if pane_id else ""
+    lines.append(
+        f"Execute all {len(tickets_list)} approved tickets fast: fan out independent tickets via subagents/swarm "
+        f"(waves of 3-4, disjoint file locks or isolated worktrees), merge cleanly, add/update unit tests green. "
+        f"For each ticket run `afc-ticket claim <id> --owner {who}{pane_flag}` and `afc-ticket ready-qa <id>` (hands back to Lead QA)."
+    )
     return "\n".join(lines)
 
 
@@ -3133,12 +3184,35 @@ def _set_qa_wait_status(pane_ref, status_text, notify_msg="", proj="", tmux_runn
     return qa_p["pane_id"]
 
 
+def _normalize_ticket_ids(ticket_id):
+    """Normalize a single ticket id or sequence of ticket ids into a unique positive int list."""
+    raw = ticket_id if isinstance(ticket_id, (list, tuple)) else [ticket_id]
+    ids = []
+    seen = set()
+    for item in raw:
+        if item is None:
+            continue
+        for part in str(item).split(","):
+            tok = part.strip().lstrip("#")
+            if not tok:
+                continue
+            if not tok.isdigit() or int(tok) <= 0:
+                raise TicketError(f"invalid ticket id '{part}'")
+            tid = int(tok)
+            if tid not in seen:
+                seen.add(tid)
+                ids.append(tid)
+    if not ids:
+        raise TicketError("at least one ticket id is required")
+    return ids
+
+
 def dispatch_ticket(
     cwd, ticket_id, target_role="swe", from_pane="", note="",
     auto_spawn=True, swe_tool="", qa_tool="", actor="", role="lead",
     tmux_runner=None, collab_sender=None, wait_ready_fn=None, just_spawned=False, db=None,
 ):
-    """Deliver ticket #<id> brief to target role pane (swe|qa|lead) via collab; auto-spawns missing SWE/QA if requested."""
+    """Deliver 1 or N ticket briefs to target role pane (swe|lead|qa) via collab; auto-spawns missing split if requested."""
     proj = project_root(cwd)
     tr = (target_role or "swe").strip().lower()
     if tr not in VALID_PANE_ROLES:
@@ -3149,7 +3223,9 @@ def dispatch_ticket(
 
     cfg = get_project_config(cwd, db=db)
     _require_enabled(cfg)
-    ticket = get_ticket(cwd, ticket_id, db=db)
+    tids = _normalize_ticket_ids(ticket_id)
+    tickets_list = [get_ticket(cwd, tid, db=db) for tid in tids]
+    ticket = tickets_list[0]
 
     run = tmux_runner or _default_tmux_run
     panes = _list_window_panes(fp, tmux_runner=run)
@@ -3159,6 +3235,7 @@ def dispatch_ticket(
     if target is None and auto_spawn and tr in ("swe", "qa"):
         spawned_info = spawn_workers(
             cwd, lead_pane=fp, swe_tool=swe_tool, qa_tool=qa_tool,
+            with_qa=(tr == "qa"),
             actor=actor, role=role, dry_run=False, auto_collab=True,
             tmux_runner=tmux_runner, db=db,
         )
@@ -3189,19 +3266,20 @@ def dispatch_ticket(
     if not target_agent:
         target_agent = target["pane_id"]
 
-    brief = _build_ticket_brief(ticket, tr, pane_id=target["pane_id"], agent=target_agent, note=note)
+    brief = _build_batch_ticket_brief(tickets_list, tr, pane_id=target["pane_id"], agent=target_agent, note=note)
     sender = collab_sender or _default_collab_send
+    ids_disp = ", ".join(f"#{i}" for i in tids)
     try:
         delivery = sender(fp, target_agent, brief)
     except Exception as e:
-        raise TicketError(f"failed to deliver ticket #{ticket_id} to {tr} ({target_agent}): {e}") from e
+        raise TicketError(f"failed to deliver ticket {ids_disp} to {tr} ({target_agent}): {e}") from e
 
-    # Show "waiting for SWE" badge + toast on the QA split while SWE works; clear once QA receives work.
+    # Show "waiting for SWE" badge + toast only if an explicit legacy QA split exists; clear once QA receives work.
     if tr == "swe":
         _set_qa_wait_status(
             fp,
-            f"waiting for SWE #{int(ticket_id)}",
-            notify_msg=f"QA/Sec ({{qa}}): waiting for SWE to finish #{int(ticket_id)}",
+            f"waiting for SWE {ids_disp}",
+            notify_msg=f"QA/Sec ({{qa}}): waiting for SWE to finish {ids_disp}",
             proj=proj,
             tmux_runner=run,
         )
@@ -3212,13 +3290,14 @@ def dispatch_ticket(
     with _connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            _log_event(
-                conn, proj, int(ticket_id), "dispatch",
-                from_status=ticket["status"], to_status=tr,
-                actor=actor or cfg["lead_agent"] or fp, role=role or "lead",
-                detail=f"target={target['pane_id']}(@{target_agent.lstrip('@')}) {note or ''}".strip(),
-                now=now,
-            )
+            for t in tickets_list:
+                _log_event(
+                    conn, proj, int(t["id"]), "dispatch",
+                    from_status=t["status"], to_status=tr,
+                    actor=actor or cfg["lead_agent"] or fp, role=role or "lead",
+                    detail=f"target={target['pane_id']}(@{target_agent.lstrip('@')}) {note or ''}".strip(),
+                    now=now,
+                )
             conn.execute("COMMIT")
         except Exception:
             if conn.in_transaction:
@@ -3227,7 +3306,9 @@ def dispatch_ticket(
 
     return {
         "project": proj,
-        "ticket_id": int(ticket_id),
+        "ticket_id": int(tids[0]),
+        "ticket_ids": tids,
+        "count": len(tids),
         "target_role": tr,
         "target_pane": target["pane_id"],
         "target_agent": f"@{target_agent.lstrip('@')}" if not target_agent.startswith("%") else target_agent,
@@ -3240,9 +3321,9 @@ def dispatch_ticket(
 def spawn_workers(
     cwd, lead_pane="", swe_tool="", qa_tool="", swe_effort="", qa_effort="",
     actor="", role="lead", dry_run=False, auto_collab=True,
-    ticket_id=None, tmux_runner=None, collab_sender=None, wait_ready_fn=None, db=None,
+    ticket_id=None, with_qa=False, tmux_runner=None, collab_sender=None, wait_ready_fn=None, db=None,
 ):
-    """From Lead pane, spawn up to 2 worker splits (SWE + QA/Sec) using configured per-project/global default models & efforts."""
+    """From Lead pane, spawn Sr. SWE split (2-pane Pair Mode default; pass with_qa=True for optional legacy QA split)."""
     proj = project_root(cwd)
     r = _require_role(role, ("lead", "user"))
     do_refresh = (not dry_run) and (tmux_runner is None)
@@ -3278,31 +3359,34 @@ def spawn_workers(
     lead_pid = me["pid"] or "0"
     swe_existing = next((p["pane_id"] for p in panes if p["role"] == "swe"), "")
     qa_existing = next((p["pane_id"] for p in panes if p["role"] == "qa"), "")
+    want_qa = bool(with_qa or (qa_tool or "").strip() or (qa_effort or "").strip())
 
     to_spawn = []
     if not swe_existing:
         to_spawn.append(("swe", swe_what, swe_model, swe_cli_ef, swe_ef, swe_canon, swe_latest))
-    if not qa_existing:
+    if want_qa and not qa_existing:
         to_spawn.append(("qa", qa_what, qa_model, qa_cli_ef, qa_ef, qa_canon, qa_latest))
 
     if dry_run:
+        reused = [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing if want_qa else "")) if ex]
         return {
             "project": proj,
             "window_id": win,
             "lead_pane": lp,
             "swe_pane": swe_existing,
             "qa_pane": qa_existing,
+            "with_qa": want_qa,
             "lead_spec": defaults["lead"]["spec"],
             "lead_effort": defaults["lead"]["effort"],
             "swe_spec": swe_canon,
             "swe_effort": swe_ef,
-            "qa_spec": qa_canon,
-            "qa_effort": qa_ef,
+            "qa_spec": qa_canon if want_qa else "",
+            "qa_effort": qa_ef if want_qa else "",
             "would_spawn": [
                 {"role": rl, "tool": pw, "model": md, "latest_id": lid, "effort": ef, "cli_effort": cef, "spec": sp}
                 for rl, pw, md, cef, ef, sp, lid in to_spawn
             ],
-            "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
+            "reused": reused,
             "dry_run": True,
         }
 
@@ -3317,6 +3401,7 @@ def spawn_workers(
     even_bin = os.path.join(real_home(), ".local", "bin", "afc-even")
     spawned = {}
     last_target = lp
+    tids = _normalize_ticket_ids(ticket_id) if ticket_id is not None else []
 
     for rl, pw, md, cef, ef, sp, _lid in to_spawn:
         env_parts = []
@@ -3331,9 +3416,9 @@ def spawn_workers(
             raise TicketError(f"failed to spawn {rl} split: {err or f'exit {rc}'}")
         run(["set", "-p", "-t", new_id, "@role", rl])
         if rl == "qa":
-            wait_lbl = f"waiting for SWE #{int(ticket_id)}" if ticket_id is not None else "waiting for SWE"
+            wait_lbl = f"waiting for SWE {', '.join('#' + str(i) for i in tids)}" if tids else "waiting for SWE"
             run(["set", "-p", "-t", new_id, "@qa_status", wait_lbl])
-            if ticket_id is None:
+            if not tids:
                 run(["display-message", "-d", "5000", f"QA/Sec ({new_id}): {wait_lbl}"])
         spawned[rl] = new_id
         last_target = new_id
@@ -3354,8 +3439,9 @@ def spawn_workers(
                 conn, proj, None, "spawn_workers",
                 actor=actor or cfg["lead_agent"] or lp, role=r,
                 detail=(
-                    f"spawned={json.dumps(spawned)} swe={swe_canon}/{swe_ef} qa={qa_canon}/{qa_ef} "
-                    f"reused_swe={swe_existing or '-'} reused_qa={qa_existing or '-'} collab={'on' if collab_on else 'off'}"
+                    f"spawned={json.dumps(spawned)} swe={swe_canon}/{swe_ef}"
+                    + (f" qa={qa_canon}/{qa_ef}" if want_qa else " mode=pair")
+                    + f" reused_swe={swe_existing or '-'} reused_qa={qa_existing or '-'} collab={'on' if collab_on else 'off'}"
                 ),
                 now=now,
             )
@@ -3366,29 +3452,31 @@ def spawn_workers(
             raise
 
     dispatched = None
-    if ticket_id is not None:
+    if tids:
         dispatched = dispatch_ticket(
-            cwd, ticket_id, target_role="swe", from_pane=lp,
+            cwd, tids if len(tids) > 1 else tids[0], target_role="swe", from_pane=lp,
             auto_spawn=False, actor=actor, role=r,
             tmux_runner=tmux_runner, collab_sender=collab_sender,
             wait_ready_fn=wait_ready_fn, just_spawned=bool(spawned.get("swe")), db=db,
         )
 
+    reused = [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing if want_qa else "")) if ex]
     return {
         "project": proj,
         "window_id": win,
         "lead_pane": lp,
         "swe_pane": swe_existing or spawned.get("swe", ""),
         "qa_pane": qa_existing or spawned.get("qa", ""),
+        "with_qa": want_qa,
         "lead_spec": defaults["lead"]["spec"],
         "lead_effort": defaults["lead"]["effort"],
         "swe_spec": swe_canon,
         "swe_effort": swe_ef,
-        "qa_spec": qa_canon,
-        "qa_effort": qa_ef,
+        "qa_spec": qa_canon if want_qa else "",
+        "qa_effort": qa_ef if want_qa else "",
         "collab_enabled": collab_on,
         "spawned": spawned,
-        "reused": [rl for rl, ex in (("swe", swe_existing), ("qa", qa_existing)) if ex],
+        "reused": reused,
         "dispatched": dispatched,
         "dry_run": False,
     }
@@ -3442,16 +3530,16 @@ def build_role_menu_args(client, pane_id, cwd, current_role="", agent="", db=Non
 
     return [
         "display-menu", "-M", "-c", client, "-x", "C", "-y", "C", "-T", title,
-        "Assign Lead (auto-handoff from prev Lead)", "l",
+        "Assign Lead (scope + code + QA)", "l",
         _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} lead{ag_flag}"),
-        "Assign SWE (execution only — no re-plan)", "s",
+        "Assign Sr. SWE (execute + swarm)", "s",
         _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} swe"),
-        "Assign QA / White-Hat SecOps", "q",
+        "Assign QA / SecOps (legacy 3rd pane)", "q",
         _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} qa"),
         "Clear role (solo agent)", "c",
         _menu_run_shell(f"{base} role-set {_sh_quote(pane_id)} clear"),
         "",
-        f"Spawn SWE + QA/Sec ({swe_lbl} / {qa_lbl})", "w",
+        f"Spawn Sr. SWE ({swe_lbl})", "w",
         _menu_run_shell(f"{base} spawn --pane {_sh_quote(pane_id)} --role user"),
         aa_lbl, "a",
         _menu_run_shell(f"{base} {aa_cmd}"),
