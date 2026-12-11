@@ -2492,8 +2492,8 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
         return {"pane_id": pid_str, "role": "", "cleared_panes": [], "cleared_lead": cleared_lead, "handoff": None}
 
     resolved_agent = (agent or "").strip()
+    panes = _list_window_panes(pid_str, tmux_runner=run)
     if rv == "lead":
-        panes = _list_window_panes(pid_str, tmux_runner=run)
         for p in panes:
             if p["pane_id"] == pid_str and not resolved_agent and p["agent"]:
                 resolved_agent = f"@{p['agent']}" if not p["agent"].startswith("@") else p["agent"]
@@ -2507,6 +2507,25 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
     if rv != "qa":
         run(["set", "-pu", "-t", pid_str, "@qa_status"])
 
+    collab_on = False
+    me_pane = next((p for p in panes if p["pane_id"] == pid_str), None)
+    win = me_pane["window_id"] if me_pane else ""
+    if win:
+        eff_roles = set()
+        for p in panes:
+            if p["pane_id"] == pid_str:
+                eff_roles.add(rv)
+            elif p["pane_id"] in cleared_panes:
+                continue
+            elif p["role"]:
+                eff_roles.add(p["role"])
+        if "lead" in eff_roles and bool(eff_roles & {"swe", "qa"}):
+            rc_c, _, _ = run(["set-option", "-w", "-t", win, "@collab", "on"])
+            if rc_c == 0:
+                run(["set-option", "-wu", "-t", win, "@collab_n"])
+                run(["set-option", "-wu", "-t", win, "@collab_stopped"])
+                collab_on = True
+
     if rv == "lead":
         handoff = assign_lead(
             cwd, resolved_agent or pid_str, pane=pid_str, note=note,
@@ -2517,6 +2536,7 @@ def set_pane_role(cwd, pane_id, role_val, agent="", actor="", note="", tmux_runn
         "role": rv,
         "agent": resolved_agent or pid_str,
         "cleared_panes": cleared_panes,
+        "collab_enabled": collab_on,
         "handoff": handoff,
     }
 
@@ -3433,7 +3453,10 @@ def spawn_workers(
     collab_on = False
     if auto_collab and win:
         rc_c, _, _ = run(["set-option", "-w", "-t", win, "@collab", "on"])
-        collab_on = rc_c == 0
+        if rc_c == 0:
+            run(["set-option", "-wu", "-t", win, "@collab_n"])
+            run(["set-option", "-wu", "-t", win, "@collab_stopped"])
+            collab_on = True
 
     if spawned and win:
         run(["run-shell", "-b", f"'{even_bin}' --window {win}"])

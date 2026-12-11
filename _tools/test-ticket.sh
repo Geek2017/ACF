@@ -1585,11 +1585,33 @@ _cli = importlib.util.module_from_spec(_spec)
 _loader.exec_module(_cli)
 _ns = _cli._build_parser().parse_args(["spawn", "--ticket", "1", "2", "3", "--dry-run"])
 assert _cli._parse_ticket_ids(_ns.ticket, "usage") == [1, 2, 3], _ns.ticket
+# 5. set_pane_role auto-enables @collab on once Lead + SWE exist in the same window (never for solo Lead)
+solo_calls = []
+def fake_tmux_solo(args, timeout=5):
+    solo_calls.append(list(args))
+    if args[0] == "list-panes":
+        return 0, "%1\t@5\t100\t\tlead1\t" + proj, ""
+    return 0, "", ""
+res_solo = tickets.set_pane_role(proj, "%1", "lead", agent="@lead1", actor="user", tmux_runner=fake_tmux_solo, db=ddb)
+assert res_solo["collab_enabled"] is False, res_solo
+assert not any("@collab" in c for c in solo_calls), solo_calls
+
+pair_calls = []
+def fake_tmux_pair(args, timeout=5):
+    pair_calls.append(list(args))
+    if args[0] == "list-panes":
+        return 0, f"%1\t@5\t100\tlead\tlead1\t{proj}\n%2\t@5\t101\t\tswe1\t{proj}", ""
+    return 0, "", ""
+res_pair = tickets.set_pane_role(proj, "%2", "swe", actor="user", tmux_runner=fake_tmux_pair, db=ddb)
+assert res_pair["collab_enabled"] is True, res_pair
+assert any(c == ["set-option", "-w", "-t", "@5", "@collab", "on"] for c in pair_calls), pair_calls
+assert any(c == ["set-option", "-wu", "-t", "@5", "@collab_stopped"] for c in pair_calls), pair_calls
+
 print("OK")
 PY
 )
 [[ "$pair_qa_ok" == "OK" ]] \
-  && ok "Pair Mode Lead QA (sec-check, qa-pass, qa-fail, Lead QA brief) + self-QA refusal work" || bad "pair lead qa" "$pair_qa_ok"
+  && ok "Pair Mode Lead QA (sec-check, qa-pass, qa-fail, Lead QA brief), self-QA refusal, and role-set auto-collab work" || bad "pair lead qa" "$pair_qa_ok"
 
 echo
 echo "$pass passed, $fail failed"

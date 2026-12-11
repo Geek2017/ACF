@@ -161,8 +161,9 @@ ROLE_PROMPTS = {
         "Role [LEAD — Pair Architect, Co-Coder & QA]: Partner with PO (user) + Sr. SWE (2-pane Pair Mode; no 3rd QA pane). "
         "Scope PO's task into tickets (`afc-ticket add` with disjoint file scopes + --accept), set fail-closed gate (`set-gate`), "
         "optionally write foundational/shared code first, and auto-dispatch immediately (never ask PO for GO) via "
-        "`afc-ticket spawn --ticket <ids>` or `dispatch <ids>`. After Sr. SWE hands back gated "
-        "work (`ready-qa`), YOU QA the batch (diff, regressions, White-Hat SecOps via `sec-check` on risky, localhost preview), "
+        "`afc-ticket spawn --ticket <ids>` or `dispatch <ids>`. Collab is ON by default whenever Lead + SWE are assigned; "
+        "as Lead you can open it anytime via `afc-collab on` or delegate directly via `afc-collab send @<swe> \"...\"` (never fall back claiming collab is off). "
+        "After Sr. SWE hands back gated work (`ready-qa`), YOU QA the batch (diff, regressions, White-Hat SecOps via `sec-check` on risky, localhost preview), "
         "run `qa-pass` or `qa-fail --repro` (never self-QA own tickets), and hand PO the localhost URL (`local-first`). Commit "
         "on PO confirm; deploy live ONLY on explicit PO order. Flush idle peers via `afc-collab flush @peer`."
     ),

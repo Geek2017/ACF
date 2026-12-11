@@ -1517,6 +1517,7 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
   local json='"w":([0-9]+),"h":([0-9]+)'
   if [[ "$layout" =~ $json || "$layout" =~ ^[0-9a-f]+,([0-9]+)x([0-9]+), ]]; then size=(-x "${BASH_REMATCH[1]}" -y "${BASH_REMATCH[2]}"); fi
   for line in "${panes[@]}"; do [[ "$line" == term$TAB* ]] || agents_in=1; done
+  local has_lead=0 has_worker=0
   for pass in shown minimised; do   # the splits on screen first, in their order: the layout is dealt out in that order
     for line in "${panes[@]}"; do
       IFS=$TAB read -r tool acct chat flag cwd <<< "$line"
@@ -1549,6 +1550,8 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
       case "$flag" in *L*) prole=lead ;; *S*) prole=swe ;; *Q*) prole=qa ;; esac
       if [[ -n "$prole" ]]; then
         t set -p -t "$id" @role "$prole" 2>/dev/null || true
+        [[ "$prole" == lead ]] && has_lead=1
+        [[ "$prole" == swe || "$prole" == qa ]] && has_worker=1
         if [[ "$prole" == lead && -x "$HOME/.local/bin/afc-ticket" ]]; then
           [[ -x "$HOME/.local/bin/afc-collab" ]] && AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-collab" name "$id" >/dev/null 2>&1 || true
           AGENTS_SOCK="$SOCK" "$HOME/.local/bin/afc-ticket" --cwd "$cwd" role-set "$id" lead --actor user >/dev/null 2>&1 || true
@@ -1559,6 +1562,10 @@ restore_tab() {  # reopens one saved tab from the caller's name, project, layout
     done
   done
   [[ -n "$win" ]] || return 0
+  if (( has_lead && has_worker )); then
+    t set-option -w -t "$win" @collab on >/dev/null 2>&1 || true
+    t set-option -wu -t "$win" @collab_stopped >/dev/null 2>&1 || true
+  fi
   for line in "${panes[@]}"; do IFS=$TAB read -r tool acct chat flag cwd <<< "$line"; chats+="|$tool $chat|"; done
   if [[ "$project" != - ]]; then t set-option -w -t "$win" @project "$project"; restored+=("$project"); fi
   [[ "$project" != - && "$(lane_of "$project")" == express ]] && { lane_apply_window "$win" express || true; }

@@ -1197,6 +1197,45 @@ finally:
     collab._deliver = orig_deliver
 PY
 
+echo "Lead+SWE Pair auto-collab and Lead auto-open authority"
+# Start clean: collab off and neither @collab nor @collab_stopped set on ProjA
+inpane "$A" collab stop >/dev/null
+tm set-option -wu -t "$A" @collab_stopped
+tm set-option -pu -t "$A" @role
+tm set-option -pu -t "$B" @role
+# Assign Lead ($A) + SWE ($B) on ProjA -> prompt_hook auto-enables @collab on by default
+tm set -p -t "$A" @role lead
+tm set -p -t "$B" @role swe
+out=$(hook claude "$A" "task your SWE to build the banner")
+ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
+[[ "$(tm display -p -t "$A" '#{@collab}')" == on && "$ctx" == *"Collab mode is on"* && "$ctx" == *"Lead Pair authority"* ]] \
+  && ok "Lead+SWE tab auto-enables collab on prompt_hook with Lead Pair authority" || bad "pair auto-collab" "collab=$(tm display -p -t "$A" '#{@collab}') | $ctx"
+
+# Explicit /collab stop sets @collab_stopped and keeps collab OFF on plain prompts (respects user stop)
+inpane "$A" collab stop >/dev/null
+out=$(hook claude "$A" "just checking status")
+[[ -z "$(tm display -p -t "$A" '#{@collab}')" && "$(tm display -p -t "$A" '#{@collab_stopped}')" == 1 ]] \
+  && ok "explicit /collab stop is respected in Lead+SWE tab (prompt_hook does not fight user stop)" || bad "pair stop respect" "collab=$(tm display -p -t "$A" '#{@collab}') stopped=$(tm display -p -t "$A" '#{@collab_stopped}')"
+
+# Assigned Lead CAN open collab via `afc-collab on` (even from an agent shell), while SWE cannot
+out=$(env CLAUDECODE=1 TMUX="$SP,1,0" TMUX_PANE="$B" python3 -I "$HERE/bin/afc-collab" on 2>&1); rc=$?
+(( rc == 1 )) && [[ "$out" == *"master control"* ]] \
+  && ok "SWE pane still cannot self-enable collab via afc-collab on" || bad "swe self-enable" "rc=$rc $out"
+out=$(env CLAUDECODE=1 TMUX="$SP,1,0" TMUX_PANE="$A" python3 -I "$HERE/bin/afc-collab" on 2>&1); rc=$?
+(( rc == 0 )) && [[ "$out" == *"Collab on in tab ProjA"* && "$(tm display -p -t "$A" '#{@collab}')" == on ]] \
+  && ok "assigned Lead pane can open collab via afc-collab on" || bad "lead collab on" "rc=$rc $out"
+
+# Assigned Lead calling `afc-collab send` while collab is off auto-enables collab and delivers to SWE
+inpane "$A" collab stop >/dev/null; rm -f "$T/in-B"
+out=$(inpane "$A" collab send "@$nb" "lead auto-open send test" 2>&1); rc=$?; sleep 0.5
+(( rc == 0 )) && [[ "$out" == "sent to @$nb" && "$(tm display -p -t "$A" '#{@collab}')" == on && "$(cat "$T/in-B" 2>/dev/null)" == "[collab from @$na] lead auto-open send test" ]] \
+  && ok "assigned Lead afc-collab send auto-enables collab and delivers to SWE" || bad "lead auto-send" "rc=$rc $out | collab=$(tm display -p -t "$A" '#{@collab}') | inB=$(cat "$T/in-B" 2>/dev/null)"
+
+# Clean up test roles/state
+tm set-option -pu -t "$A" @role
+tm set-option -pu -t "$B" @role
+inpane "$A" collab stop >/dev/null
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

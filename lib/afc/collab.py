@@ -72,11 +72,13 @@ TOOL_WORDS = (("claude", "Claude"), ("codex", "Codex"), ("gemini", "Gemini"), ("
               ("devin", "Devin"))
 SEP = "\t"
 FIELDS = ("pane", "agent", "window", "project", "collab", "count", "pid", "path", "busy", "session", "index",
-          "in_mode", "active", "pane_active", "doctrine", "mental_model", "state", "bgshell")
+          "in_mode", "active", "pane_active", "doctrine", "mental_model", "state", "bgshell",
+          "role", "collab_stopped")
 FMT = SEP.join(("#{pane_id}", "#{@agent}", "#{window_id}", "#{@project}", "#{@collab}", "#{@collab_n}",
                 "#{pane_pid}", "#{pane_current_path}", "#{@busy}", "#{session_name}", "#{window_index}",
                 "#{pane_in_mode}", "#{&&:#{pane_active},#{window_active}}", "#{pane_active}",
-                "#{@doctrine}", "#{@mental_model}", "#{@state}", "#{@bgshell}"))
+                "#{@doctrine}", "#{@mental_model}", "#{@state}", "#{@bgshell}",
+                "#{@role}", "#{@collab_stopped}"))
 
 
 class CollabError(Exception):
@@ -448,6 +450,17 @@ def mention_context(me, panes, prompt):
     return "\n".join(blocks)
 
 
+def is_lead_pane(p):
+    """True when pane p holds the assigned Pair/Ticket Lead role (@role=lead)."""
+    return bool(p) and (p.get("role") or "").strip().lower() == "lead"
+
+
+def has_pair_roles(me, panes):
+    """True when me's project tab has both a Lead pane and at least one SWE/QA worker pane."""
+    roles = {(p.get("role") or "").strip().lower() for p in ([me] + peers_of(me, panes))}
+    return "lead" in roles and bool(roles & {"swe", "qa"})
+
+
 def roster_context(me, panes, prompt=""):
     """The collab note every prompt carries while collab is on in this agent's tab."""
     peers = peers_of(me, panes)
@@ -464,13 +477,22 @@ def roster_context(me, panes, prompt=""):
                      f"Do not treat it as a peer request and do not message @{fm.group(1)}; tell the user.")
     else:
         reply_cue = ""
+    if is_lead_pane(me):
+        control_rule = (
+            "Lead Pair authority: as assigned Lead, you may message your assigned SWE/QA peers directly via "
+            "afc-collab send (and re-open collab via afc-collab on if needed) to delegate or coordinate work."
+        )
+    else:
+        control_rule = (
+            "Master control rule: NEVER initiate peer messages on your own volition. "
+            "Only run afc-collab send when the user explicitly instructs you to coordinate with a peer, or when "
+            "replying to an active [collab from @peer] thread; otherwise ask the user for consent first."
+        )
     return (f"[ACF collab] Collab mode is on in tab {tab_label(me)}. You are @{me['agent']} "
             f"({agent_tool(me['pid'])}). Peers: {who}. To message a peer, run: "
             f"afc-collab send @<name> \"<message>\" (or @all). It arrives in their pane as a prompt that starts "
             f"[collab from @{me['agent']}]; answers come back the same way. To read a peer's screen: "
-            f"afc-collab peek @<name>. Master control rule: NEVER initiate peer messages on your own volition. "
-            f"Only run afc-collab send when the user explicitly instructs you to coordinate with a peer, or when "
-            f"replying to an active [collab from @peer] thread; otherwise ask the user for consent first. "
+            f"afc-collab peek @<name>. {control_rule} "
             f"Keep messages concise, and stop once resolved. {left} of {MAX_SENDS} messages left.{reply_cue}")
 
 
@@ -710,7 +732,11 @@ def _tab_windows(me, panes):
 def set_collab(me, panes, on):
     for w in _tab_windows(me, panes):
         args = ("set-option", "-w", "-t", w, "@collab", "on") if on else ("set-option", "-wu", "-t", w, "@collab")
-        if tmx(*args) is None or tmx("set-option", "-wu", "-t", w, "@collab_n") is None:
+        stop_args = (
+            ("set-option", "-wu", "-t", w, "@collab_stopped") if on
+            else ("set-option", "-w", "-t", w, "@collab_stopped", "1")
+        )
+        if tmx(*args) is None or tmx("set-option", "-wu", "-t", w, "@collab_n") is None or tmx(*stop_args) is None:
             raise CollabError(f"could not change collab mode on window {w}")
     if not on:
         expire_project(group_key(me))
@@ -1413,7 +1439,8 @@ def send(from_pane, target, text, auto_on=False, one_shot=False, skipped=None):
         me = find_pane(panes, from_pane)
         if not me or not me["agent"]:
             raise CollabError("this pane has no agent name; run it inside a fleet pane")
-        _need_collab(me, auto_on or one_shot)
+        lead_auto = is_lead_pane(me)
+        _need_collab(me, auto_on or one_shot or lead_auto)
         targets = _targets(me, panes, target)
         flat_text = _flat(text)
         raw_body = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -1427,9 +1454,9 @@ def send(from_pane, target, text, auto_on=False, one_shot=False, skipped=None):
         used = _messages_used(me, len(targets))
         if skipped is not None:
             skipped.extend(hints)
-        if me["collab"] != "on" and auto_on:
+        if me["collab"] != "on" and (auto_on or lead_auto):
             set_collab(me, panes, True)
-            me["collab"], me["count"] = "on", "0"
+            me["collab"], me["count"], me["collab_stopped"] = "on", "0", ""
         proj = group_key(me)
         short_inline = len(flat_text) <= WAKE_INLINE_MAX
         for p in targets:
@@ -1840,6 +1867,12 @@ def prompt_hook(prompt, pane_id=None, tool="", cwd="", panes=None):
     me = find_pane(panes, pane_id)
     if not me:
         return None, ""
+    if me["collab"] != "on" and not me.get("collab_stopped") and has_pair_roles(me, panes):
+        try:
+            set_collab(me, panes, True)
+            me["collab"], me["count"], me["collab_stopped"] = "on", "0", ""
+        except CollabError:
+            pass
     if not (has_at or me["collab"] == "on"):
         # A one-shot message can still wait here: held back by a draft, with collab off
         unread = drain_inbox(me["pane"], project=group_key(me)) if me["agent"] else []
