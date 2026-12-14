@@ -45,7 +45,8 @@ import datetime, fcntl, glob, hashlib, json, os, re, shutil, sqlite3, stat, subp
 
 HOME = os.path.expanduser("~")
 _HERE = os.path.dirname(os.path.realpath(__file__))
-for _lib in (os.path.join(_HERE, "..", "lib", "afc"), os.path.join(HOME, ".local", "lib", "afc")):
+# Insert the installed copy first and the tool's own ../lib/afc last, so the sibling wins.
+for _lib in (os.path.join(HOME, ".local", "lib", "afc"), os.path.join(_HERE, "..", "lib", "afc")):
     if _lib not in sys.path:
         sys.path.insert(0, _lib)
 from pb import pb_all, pb_fields, pb_get, pb_strings, pb_text  # noqa: E402

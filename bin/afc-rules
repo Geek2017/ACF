@@ -51,7 +51,8 @@ import datetime, fnmatch, glob, hashlib, importlib.machinery, importlib.util, js
 HOME = os.path.expanduser("~")
 CFG = f"{HOME}/.config/agents"
 HERE = os.path.dirname(os.path.realpath(__file__))
-for _lib in (os.path.join(HERE, "..", "lib", "afc"), os.path.join(HOME, ".local", "lib", "afc")):
+# Insert the installed copy first and the tool's own ../lib/afc last, so the sibling wins.
+for _lib in (os.path.join(HOME, ".local", "lib", "afc"), os.path.join(HERE, "..", "lib", "afc")):
     if _lib not in sys.path:
         sys.path.insert(0, _lib)
 import state as afc_state  # noqa: E402

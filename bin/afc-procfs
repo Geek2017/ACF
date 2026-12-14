@@ -18,7 +18,11 @@ import os, shutil, sys
 
 if sys.platform != "darwin":
     sys.exit(0)
-sys.path.insert(0, os.path.join(os.path.expanduser("~"), ".local/lib/afc"))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+# Insert the installed copy first and the tool's own ../lib/afc last, so the sibling wins.
+for _lib in (os.path.join(os.path.expanduser("~"), ".local", "lib", "afc"), os.path.join(_HERE, "..", "lib", "afc")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
 import macproc  # noqa: E402
 
 BASE = os.path.join((os.environ.get("TMPDIR") or "/tmp").rstrip("/"), "afc-proc")

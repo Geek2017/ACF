@@ -169,6 +169,11 @@ else
       _tools/test-all.sh|_tools/test-harness.sh)
         add_suite test-harness.sh ;;
     esac
+    # Second table: these files also map to the lib load-order suite (the table above stops at its first match).
+    case "$f" in
+      bin/afc-ticket|bin/afc-budget|bin/afc-collab|bin/afc-handoff|bin/afc-logs|bin/afc-menu|bin/afc-resume|bin/afc-rules|bin/afc-sleep|bin/afc-splash|bin/afc-agent-info|bin/afc-procfs|_tools/test-libpath.sh)
+        add_suite test-libpath.sh ;;
+    esac
   done
 fi
 
