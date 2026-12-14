@@ -10,18 +10,20 @@ Usage:
   afc-ticket lead                                                  show assigned Lead & handoff context
   afc-ticket lead assign <agent> [--pane %ID] [--note "..."]       assign Lead to any agent (transfers Lead work)
   afc-ticket lead handoff <to-agent> [--pane %ID] [--note "..."]   hand off Lead role + active state to new Lead
-  afc-ticket spawn [--swe-tool T] [--with-qa] [--qa-tool T] [--pane %ID] [--ticket ID[,ID...]]
-                                                                   spawn Sr. SWE split (2-pane Pair default; --with-qa for optional 3rd pane) and optionally dispatch ticket(s)
-  afc-ticket dispatch <id...> [--to swe|lead|qa] [--pane %ID] [--note "..."] [--no-spawn]
-                                                                   deliver 1 or N ticket briefs via collab (auto-spawns missing Sr. SWE split)
+  afc-ticket spawn [--swe-tool T] [--with-qa] [--qa-tool T] [--pane %ID] [--ticket ID[,ID...] | --group NAME]
+                                                                   spawn Sr. SWE split (2-pane Pair default; --with-qa for optional 3rd pane) and optionally dispatch ticket(s) or a group
+  afc-ticket dispatch [<id...> | --group NAME] [--to swe|lead|qa] [--pane %ID] [--note "..."] [--no-spawn]
+                                                                   deliver 1, N, or grouped ticket briefs via collab (auto-spawns missing Sr. SWE split)
   afc-ticket models [--refresh]                                    show effective LEAD / SWE / QA/Sec latest resolved models (project -> global)
   afc-ticket role-set <pane_id> <lead|swe|qa|clear> [--agent A]    set/clear tmux @role & sync Lead
   afc-ticket role-menu <client> <pane_id> <pane_pid> <cwd>         open Alt+R role popup menu
   afc-ticket board-menu <client> <pane_id> <cwd>                   open Alt+B ticket board / jump popup
-  afc-ticket add "<title>" [--size trivial|normal|risky] [--lane ui|auto]
+  afc-ticket add "<title>" [--size trivial|normal|risky] [--lane ui|auto] [--group NAME]
                  [--accept "..."] [--depends-on ID[,ID]] [--assignee DEV] [--actor A] [--role lead|user]
+  afc-ticket group <id...> <name> | <id...> --to <name> | <id...> --clear [--actor A] [--role lead|user]
+  afc-ticket groups [--all] [--json]                               show progress summary for named groups and individual tickets
   afc-ticket assign <id...> <dev> | <id...> --clear [--actor A] [--role lead|user]
-  afc-ticket list [--status S] [--assignee DEV] [--json]
+  afc-ticket list [--status S] [--assignee DEV] [--group NAME | --individual] [--json]
   afc-ticket show <id> [--json]
   afc-ticket status [--json]
   afc-ticket events [<id>] [--limit N] [--json]
@@ -36,9 +38,9 @@ Usage:
   afc-ticket approve <id> [--actor A] [--role lead|user] [--workdir DIR] [--note "..."]
   afc-ticket reject <id> --note "<why>" [--actor A] [--role lead|user]
   afc-ticket block <id...> [--reason "..."] [--actor A] [--role lead|user]
-  afc-ticket move <id...> <status> [--reason "..."] [--assignee DEV] [--owner O] [--pane %ID] [--actor A] [--role lead|user]
+  afc-ticket move [<id...> | --group NAME] <status> [--reason "..."] [--assignee DEV] [--set-group NAME] [--owner O] [--pane %ID] [--actor A] [--role lead|user]
   afc-ticket unblock <id...> [--actor A] [--role lead|user] [--note "..."]
-  afc-ticket cancel <id> [--actor A] [--role lead|user] [--reason "..."]
+  afc-ticket cancel [<id...> | --group NAME] [--actor A] [--role lead|user] [--reason "..."]
 
 Global flags (accepted before or after subcommand):
   --cwd DIR        project directory (defaults to current working directory)
@@ -90,10 +92,39 @@ def _fmt_ticket(t):
     deps = ",".join(f"#{d}" for d in (t.get("depends_on") or [])) or "-"
     own = t.get("owner") or "-"
     asg = t.get("assignee") or "-"
+    grp = t.get("group_name") or "-"
     return (
         f"#{t['id']:<4} [{t['status']:<9}] {t['lane']:<4} {t['size']:<7} "
-        f"to={asg:<10} owner={own:<10} b={t['bounces']}/2 g={t['gate_runs']}/3 deps={deps:<6} {t['title']}"
+        f"grp={grp:<12} to={asg:<10} owner={own:<10} b={t['bounces']}/2 g={t['gate_runs']}/3 deps={deps:<6} {t['title']}"
     )
+
+
+def _fmt_groups_line(groups, individual=None):
+    parts = [f"{g['name']} {g['done']}/{g['total']}" for g in (groups or [])]
+    indiv = individual or {}
+    if int(indiv.get("total") or 0) > 0:
+        parts.append(f"Individual {indiv.get('done', 0)}/{indiv.get('total', 0)}")
+    return " · ".join(parts)
+
+
+def _print_groups(gdata):
+    groups = gdata.get("groups") or []
+    indiv = gdata.get("individual") or {}
+    if not groups and not int(indiv.get("total") or 0):
+        print("(no tickets)")
+        return
+    def _row(label, b):
+        ids_s = ",".join(f"#{i}" for i in (b.get("ticket_ids") or [])) or "-"
+        st_bits = " ".join(
+            f"{k}={v}" for k, v in (b.get("counts") or {}).items()
+            if v and k not in ("done", "cancelled")
+        )
+        open_txt = f"open={b['open']}" + (f" ({st_bits})" if st_bits else "")
+        print(f"{label:<20} {b['done']}/{b['total']} done  {open_txt:<28} ids={ids_s}")
+    for g in groups:
+        _row(g["name"], g)
+    if int(indiv.get("total") or 0) > 0:
+        _row("(individual)", indiv)
 
 
 def _out(data, as_json, formatter=None):
@@ -125,6 +156,9 @@ def _print_status(s):
     print(f"Project:  {s['project']}")
     print(f"Workflow: {state}  |  AutoApprove: {auto_app} ({auto_src})  |  Lead: {lead}  |  Gate: {gate}")
     print(f"Devs:     {_fmt_devs(s.get('devs'))}")
+    grp_line = _fmt_groups_line(s.get("groups"), s.get("individual"))
+    if s.get("groups"):
+        print(f"Groups:   {grp_line}")
     print(f"SecTgts:  {targets}")
     print(
         f"Counts:   ready={c['ready']}  doing={c['doing']}  qa={c['qa']}  "
@@ -188,13 +222,15 @@ def _build_parser():
     sp_spawn.add_argument("--with-qa", action="store_true", dest="with_qa")
     sp_spawn.add_argument("--pane", default="")
     sp_spawn.add_argument("--ticket", "--tickets", dest="ticket", nargs="+", action="extend", default=[])
+    sp_spawn.add_argument("--group", "--epic", dest="group", default="")
     sp_spawn.add_argument("--actor", default="")
     sp_spawn.add_argument("--role", default="lead")
     sp_spawn.add_argument("--auto-approve", action="store_true", dest="auto_approve")
     sp_spawn.add_argument("--dry-run", action="store_true")
 
     sp_disp = sub.add_parser("dispatch", parents=[common])
-    sp_disp.add_argument("ids", nargs="+")
+    sp_disp.add_argument("ids", nargs="*")
+    sp_disp.add_argument("--group", "--epic", dest="group", default="")
     sp_disp.add_argument("--to", default="swe", dest="target_role")
     sp_disp.add_argument("--pane", default="")
     sp_disp.add_argument("--swe-tool", default="")
@@ -247,11 +283,22 @@ def _build_parser():
     sp_add.add_argument("title")
     sp_add.add_argument("--size", default="normal")
     sp_add.add_argument("--lane", default="auto")
+    sp_add.add_argument("--group", "--epic", dest="group", default="")
     sp_add.add_argument("--accept", default="")
     sp_add.add_argument("--depends-on", action="append", default=[])
     sp_add.add_argument("--assignee", "--dev", dest="assignee", default="")
     sp_add.add_argument("--actor", default="")
     sp_add.add_argument("--role", default="lead")
+
+    sp_grp = sub.add_parser("group", parents=[common])
+    sp_grp.add_argument("items", nargs="+")
+    sp_grp.add_argument("--to", "--name", dest="to_group", default="")
+    sp_grp.add_argument("--clear", "--ungroup", "--individual", action="store_true", dest="clear")
+    sp_grp.add_argument("--actor", default="")
+    sp_grp.add_argument("--role", default="lead")
+
+    sp_grps = sub.add_parser("groups", parents=[common])
+    sp_grps.add_argument("--all", action="store_true", dest="include_cancelled")
 
     sp_asg = sub.add_parser("assign", parents=[common])
     sp_asg.add_argument("items", nargs="+")
@@ -263,6 +310,8 @@ def _build_parser():
     sp_list = sub.add_parser("list", parents=[common])
     sp_list.add_argument("--status", default=None)
     sp_list.add_argument("--assignee", "--dev", dest="assignee", default=None)
+    sp_list.add_argument("--group", "--epic", dest="group", default=None)
+    sp_list.add_argument("--individual", "--ungrouped", action="store_true", dest="individual")
 
     sp_show = sub.add_parser("show", parents=[common])
     sp_show.add_argument("id", type=int)
@@ -339,7 +388,9 @@ def _build_parser():
     sp_blk.add_argument("--note", default="")
 
     sp_mov = sub.add_parser("move", parents=[common])
-    sp_mov.add_argument("items", nargs="+")
+    sp_mov.add_argument("items", nargs="*")
+    sp_mov.add_argument("--group", "--epic", dest="group", default="")
+    sp_mov.add_argument("--set-group", dest="set_group", default=None)
     sp_mov.add_argument("--to", "--status", dest="to_status", default="")
     sp_mov.add_argument("--assignee", "--dev", dest="assignee", default=None)
     sp_mov.add_argument("--actor", default="")
@@ -357,7 +408,8 @@ def _build_parser():
     sp_unb.add_argument("--reason", default="")
 
     sp_can = sub.add_parser("cancel", parents=[common])
-    sp_can.add_argument("id", type=int)
+    sp_can.add_argument("ids", nargs="*")
+    sp_can.add_argument("--group", "--epic", dest="group", default="")
     sp_can.add_argument("--actor", default="")
     sp_can.add_argument("--role", default="lead")
     sp_can.add_argument("--reason", default="")
@@ -461,7 +513,14 @@ def main(argv):
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
             if getattr(ns, "auto_approve", False) and not ns.dry_run:
                 tickets.set_auto_approve(cwd, True, actor=act or "user", db=db)
-            tids = _parse_ticket_ids(ns.ticket, "usage: afc-ticket spawn --ticket <id[,id...]>") if ns.ticket else None
+            if ns.ticket and (ns.group or "").strip():
+                raise tickets.TicketError("spawn: pass either --ticket or --group, not both")
+            if (ns.group or "").strip():
+                tids = tickets.resolve_group_ticket_ids(cwd, ns.group, statuses=("ready",), db=db)
+            elif ns.ticket:
+                tids = _parse_ticket_ids(ns.ticket, "usage: afc-ticket spawn --ticket <id[,id...]>")
+            else:
+                tids = None
             ticket_arg = (tids if len(tids) > 1 else tids[0]) if tids else None
             res = tickets.spawn_workers(
                 cwd, lead_pane=ns.pane, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
@@ -490,7 +549,15 @@ def main(argv):
                 )
         elif cmd == "dispatch":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
-            tids = _parse_ticket_ids(ns.ids, "usage: afc-ticket dispatch <id...> [--to swe|lead|qa]")
+            grp_arg = (ns.group or "").strip()
+            if grp_arg and ns.ids:
+                raise tickets.TicketError("dispatch: pass either ticket IDs or --group, not both")
+            if grp_arg:
+                tr_low = (ns.target_role or "swe").strip().lower()
+                st_filter = ("ready",) if tr_low == "swe" else (("qa",) if tr_low == "qa" else None)
+                tids = tickets.resolve_group_ticket_ids(cwd, grp_arg, statuses=st_filter, exclude_terminal=True, db=db)
+            else:
+                tids = _parse_ticket_ids(ns.ids, "usage: afc-ticket dispatch <id...> | --group <name> [--to swe|lead|qa]")
             res = tickets.dispatch_ticket(
                 cwd, tids if len(tids) > 1 else tids[0], target_role=ns.target_role, from_pane=ns.pane, note=ns.note,
                 auto_spawn=not ns.no_spawn, swe_tool=ns.swe_tool, qa_tool=ns.qa_tool,
@@ -585,9 +652,40 @@ def main(argv):
             res = tickets.add_ticket(
                 cwd, ns.title, size=ns.size, lane=ns.lane, accept=ns.accept,
                 depends_on=_parse_deps(ns.depends_on), assignee=ns.assignee,
-                actor=act, role=ns.role, db=db,
+                group=ns.group, actor=act, role=ns.role, db=db,
             )
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "group":
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            usage = "usage: afc-ticket group <id...> <name> | --to <name> | --clear"
+            raw_items = list(ns.items or [])
+            if ns.clear:
+                grp_val = ""
+                id_tokens = raw_items
+            elif (ns.to_group or "").strip():
+                grp_val = ns.to_group.strip()
+                id_tokens = raw_items
+            else:
+                if len(raw_items) < 2:
+                    raise tickets.TicketError(f"group requires <id...> <name> ({usage})")
+                grp_val = raw_items[-1]
+                id_tokens = raw_items[:-1]
+            tids = _parse_ticket_ids(id_tokens, usage)
+            results = [
+                tickets.set_ticket_group(cwd, tid, group=grp_val, actor=act, role=ns.role, db=db)
+                for tid in tids
+            ]
+            if len(results) == 1:
+                _out(results[0], as_json, lambda d: print(_fmt_ticket(d)))
+            else:
+                _out(results, as_json, lambda rs: print("\n".join(_fmt_ticket(d) for d in rs)))
+            if notify:
+                lbl = ", ".join(f"#{d['id']}" for d in results)
+                g_lbl = results[0].get("group_name") or "(individual)"
+                _notify_tmux(f"Grouped {lbl} -> {g_lbl}", 3000)
+        elif cmd == "groups":
+            res = tickets.list_groups(cwd, include_cancelled=bool(ns.include_cancelled), db=db)
+            _out(res, as_json, _print_groups)
         elif cmd == "assign":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
             usage = "usage: afc-ticket assign <id...> <dev> | --to <dev> | --clear"
@@ -617,17 +715,30 @@ def main(argv):
                 who_lbl = results[0].get("assignee") or "(unassigned)"
                 _notify_tmux(f"Assigned {lbl} -> {who_lbl}", 3000)
         elif cmd == "list":
-            rows = tickets.list_tickets(cwd, status=ns.status, assignee=ns.assignee, db=db)
-            _out(rows, as_json, lambda rs: print("\n".join(_fmt_ticket(t) for t in rs) if rs else "(no tickets)"))
+            rows = tickets.list_tickets(
+                cwd, status=ns.status, assignee=ns.assignee,
+                group=ns.group, individual=bool(ns.individual), db=db,
+            )
+            def _fmt_list(rs):
+                if not rs:
+                    print("(no tickets)")
+                    return
+                if not ns.status and not ns.assignee and not ns.group and not ns.individual:
+                    gdata = tickets.list_groups(cwd, db=db)
+                    if gdata.get("groups"):
+                        print(f"Groups: {_fmt_groups_line(gdata['groups'], gdata['individual'])}")
+                print("\n".join(_fmt_ticket(t) for t in rs))
+            _out(rows, as_json, _fmt_list)
         elif cmd == "show":
             res = tickets.get_ticket(cwd, ns.id, db=db)
             _out(res, as_json, lambda d: print(json.dumps(d, indent=2, ensure_ascii=False)))
             if notify:
+                grp = f" [{res['group_name']}]" if res.get("group_name") else ""
                 asg = f" to={res['assignee']}" if res.get("assignee") else ""
                 own = f" owner={res['owner']}" if res.get("owner") else ""
                 deps = f" deps={','.join('#' + str(x) for x in res['depends_on'])}" if res.get("depends_on") else ""
                 _notify_tmux(
-                    f"#{res['id']} [{res['status']}]{asg} {res['lane']}/{res['size']}{own}{deps}: {res['title'][:64]}",
+                    f"#{res['id']} [{res['status']}]{grp}{asg} {res['lane']}/{res['size']}{own}{deps}: {res['title'][:64]}",
                     5000,
                 )
         elif cmd == "status":
@@ -699,23 +810,35 @@ def main(argv):
                 _notify_tmux(f"Blocked {lbl}", 3000)
         elif cmd == "move":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
-            usage = "usage: afc-ticket move <id...> <status> [--reason \"...\"]"
+            usage = "usage: afc-ticket move [<id...> | --group <name>] <status> [--reason \"...\"]"
             to_flag = (ns.to_status or "").strip()
+            grp_filter = (ns.group or "").strip()
             raw_items = list(ns.items or [])
-            if to_flag:
-                to_st = to_flag
-                id_tokens = raw_items
+            if grp_filter:
+                if to_flag:
+                    if raw_items:
+                        raise tickets.TicketError(f"move: pass either ticket IDs or --group, not both ({usage})")
+                    to_st = to_flag
+                else:
+                    if len(raw_items) != 1:
+                        raise tickets.TicketError(f"move --group requires <status> ({usage})")
+                    to_st = raw_items[0]
+                tids = tickets.resolve_group_ticket_ids(cwd, grp_filter, exclude_terminal=True, db=db)
             else:
-                if len(raw_items) < 2:
-                    raise tickets.TicketError(f"move requires <id...> <status> ({usage})")
-                to_st = raw_items[-1]
-                id_tokens = raw_items[:-1]
-            tids = _parse_ticket_ids(id_tokens, usage)
+                if to_flag:
+                    to_st = to_flag
+                    id_tokens = raw_items
+                else:
+                    if len(raw_items) < 2:
+                        raise tickets.TicketError(f"move requires <id...> <status> ({usage})")
+                    to_st = raw_items[-1]
+                    id_tokens = raw_items[:-1]
+                tids = _parse_ticket_ids(id_tokens, usage)
             detail = (ns.reason or ns.note or "").strip()
             results = [
                 tickets.move_ticket(
                     cwd, tid, to_st, note=detail, owner=ns.owner, pane=ns.pane,
-                    assignee=ns.assignee, actor=act, role=ns.role, db=db,
+                    assignee=ns.assignee, group=ns.set_group, actor=act, role=ns.role, db=db,
                 )
                 for tid in tids
             ]
@@ -744,8 +867,21 @@ def main(argv):
                 _notify_tmux(f"Unblocked {lbl} -> ready", 3000)
         elif cmd == "cancel":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
-            res = tickets.cancel_ticket(cwd, ns.id, reason=ns.reason, actor=act, role=ns.role, db=db)
-            _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+            grp_arg = (ns.group or "").strip()
+            if grp_arg and ns.ids:
+                raise tickets.TicketError("cancel: pass either ticket ID(s) or --group, not both")
+            if grp_arg:
+                tids = tickets.resolve_group_ticket_ids(cwd, grp_arg, exclude_terminal=True, db=db)
+            else:
+                tids = _parse_ticket_ids(ns.ids, "usage: afc-ticket cancel <id...> | --group <name> [--reason \"...\"]")
+            results = [
+                tickets.cancel_ticket(cwd, tid, reason=ns.reason, actor=act, role=ns.role, db=db)
+                for tid in tids
+            ]
+            if len(results) == 1:
+                _out(results[0], as_json, lambda d: print(_fmt_ticket(d)))
+            else:
+                _out(results, as_json, lambda rs: print("\n".join(_fmt_ticket(d) for d in rs)))
         else:
             print(f"afc-ticket: unknown command '{cmd}'", file=sys.stderr)
             return 2

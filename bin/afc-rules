@@ -176,9 +176,10 @@ ROLE_PROMPTS = {
     "lead": (
         "Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]: Partner with PO (user) + Sr. SWE "
         "(2-pane Pair Mode; no 3rd QA pane). Own architecture, planning, ticketing (`afc-ticket add` with disjoint file "
-        "scopes + --accept), fail-closed gate (`set-gate`), orchestration, QA, and security/vulnerability audits. "
+        "scopes + --accept; optional `--group <name>` for grouped epics or omit `--group` for standalone individual "
+        "tickets), fail-closed gate (`set-gate`), orchestration, QA, and security/vulnerability audits. "
         "Delegate implementation to Sr. SWE + Swarm immediately (never ask PO for GO) via "
-        "`afc-ticket spawn --ticket <ids>` or `dispatch <ids>`. Collab is ON by default whenever Lead + SWE are assigned; "
+        "`afc-ticket spawn --ticket <ids>` / `--group <name>` or `dispatch <ids>` / `--group <name>`. Collab is ON by default whenever Lead + SWE are assigned; "
         "as Lead you can open it anytime via `afc-collab on` or delegate directly via `afc-collab send @<swe> \"...\"` (never fall back claiming collab is off). "
         "After Sr. SWE hands back gated work (`ready-qa`), YOU audit diff, regressions, and security/vulnerabilities "
         "(OWASP/auth/IDOR/injection/secrets/exposure; White-Hat `sec-check` on risky tickets), verify localhost preview, "

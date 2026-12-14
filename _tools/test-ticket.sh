@@ -77,8 +77,8 @@ ver = c.execute('PRAGMA user_version').fetchone()[0]
 jm = c.execute('PRAGMA journal_mode').fetchone()[0]
 print(f'ok ver={ver} jm={jm}')
 ")
-[[ "$out" == *"ok ver=5 jm=wal"* ]] \
-  && ok "schema user_version=5, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+[[ "$out" == *"ok ver=6 jm=wal"* ]] \
+  && ok "schema user_version=6, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
 
 echo "2. Project ON/OFF toggle"
 tk off >/dev/null
@@ -796,11 +796,12 @@ c.close()
 cfg = tickets.get_project_config('$REPO', db=p)
 assert cfg['sec_targets'] == [] and cfg['auto_approve'] is False
 c2 = sqlite3.connect(p)
-assert c2.execute('PRAGMA user_version').fetchone()[0] == 5
+assert c2.execute('PRAGMA user_version').fetchone()[0] == 6
+assert 'group_name' in [r[1] for r in c2.execute('PRAGMA table_info(tickets)').fetchall()]
 print('OK')
 " 2>&1)
 [[ "$mig_ok" == "OK" ]] \
-  && ok "schema migrates cleanly in place from v1 to v5" || bad "v1->v5 migration" "$mig_ok"
+  && ok "schema migrates cleanly in place from v1 to v6" || bad "v1->v6 migration" "$mig_ok"
 
 # CLI smoke check for afc-ticket auto-approve on/off & status output
 aa_on_out=$(tk auto-approve on 2>&1)
@@ -1620,6 +1621,142 @@ PY
 )
 [[ "$pair_qa_ok" == "OK" ]] \
   && ok "Pair Mode Lead QA (sec-check, qa-pass, qa-fail, Lead QA brief), self-QA refusal, and role-set auto-collab work" || bad "pair lead qa" "$pair_qa_ok"
+
+# Regression: Ticket Grouping (--group / group / groups / group actions) + Individual Standalone Ticketing + Alt+B board
+grp_ok=$(AFC_TICKETS_NO_NOTIFY=1 python3 -I - "$LIB" "$TICKET" "$T" <<'PY' 2>&1
+import json, os, sqlite3, subprocess, sys
+lib, tk_bin, tmp = sys.argv[1:4]
+sys.path.insert(0, lib)
+import tickets
+
+proj = os.path.join(tmp, "grp-proj")
+os.makedirs(proj, exist_ok=True)
+ddb = os.path.join(tmp, "grp.db")
+subprocess.run(["git", "-C", proj, "init", "-q"], check=True)
+subprocess.run(["git", "-C", proj, "config", "user.name", "Test"], check=True)
+subprocess.run(["git", "-C", proj, "config", "user.email", "t@e.invalid"], check=True)
+open(os.path.join(proj, "a.py"), "w").write("x = 1\n")
+subprocess.run(["git", "-C", proj, "add", "."], check=True)
+subprocess.run(["git", "-C", proj, "commit", "-q", "-m", "init"], check=True)
+
+def cli(*args, expect_rc=0):
+    p = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, *args], capture_output=True, text=True)
+    assert p.returncode == expect_rc, f"args={args} rc={p.returncode} out={p.stdout} err={p.stderr}"
+    return p.stdout, p.stderr
+
+tickets.assign_lead(proj, "@lead", pane="%1", actor="user", db=ddb)
+tickets.set_gate(proj, "true", actor="@lead", db=ddb)
+
+# 1. Add grouped tickets (--group) and standalone individual tickets (no --group)
+t1 = json.loads(cli("add", "Login API", "--group", "Auth", "--accept", "ok", "--actor", "@lead", "--json")[0])
+t2 = json.loads(cli("add", "JWT refresh", "--group", "Auth", "--accept", "ok", "--actor", "@lead", "--json")[0])
+t3 = json.loads(cli("add", "Stripe webhook", "--group", "Billing", "--accept", "ok", "--actor", "@lead", "--json")[0])
+t4 = json.loads(cli("add", "Fix footer typo", "--size", "trivial", "--actor", "@lead", "--json")[0])
+assert t1["group_name"] == "Auth" and t2["group_name"] == "Auth"
+assert t3["group_name"] == "Billing" and t4["group_name"] == ""
+
+# Reserved filter aliases rejected as group names (fail-closed)
+_, err_res = cli("add", "Bad group", "--group", "individual", "--size", "trivial", "--actor", "@lead", expect_rc=1)
+assert "reserved for standalone individual tickets" in err_res, err_res
+
+# 2. Filtering: list --group, list --individual, list --group individual, unfiltered header
+auth_rows = json.loads(cli("list", "--group", "auth", "--json")[0])
+assert [r["id"] for r in auth_rows] == [t1["id"], t2["id"]], auth_rows
+indiv_rows = json.loads(cli("list", "--individual", "--json")[0])
+assert [r["id"] for r in indiv_rows] == [t4["id"]], indiv_rows
+indiv_rows2 = json.loads(cli("list", "--group", "ungrouped", "--json")[0])
+assert [r["id"] for r in indiv_rows2] == [t4["id"]], indiv_rows2
+list_txt = cli("list")[0]
+assert "Groups: Auth 0/2" in list_txt and "Billing 0/1" in list_txt and "Individual 0/1" in list_txt, list_txt
+
+# 3. Individual execution inside a group: claim, gate, ready-qa, qa-pass, approve on #1 while #2 stays ready
+tickets.claim_ticket(proj, t1["id"], owner="@swe", pane="%2", role="swe", db=ddb)
+open(os.path.join(proj, "test_login.py"), "w").write("def test_login(): assert True\n")
+subprocess.run(["git", "-C", proj, "add", "."], check=True)
+subprocess.run(["git", "-C", proj, "commit", "-q", "-m", "login test"], check=True)
+r_qa = tickets.ready_qa(proj, t1["id"], actor="@swe", role="swe", workdir=proj, db=ddb)
+assert r_qa["status"] == "qa" and r_qa["group_name"] == "Auth"
+tickets.qa_pass(proj, t1["id"], actor="@lead", role="lead", workdir=proj, db=ddb)
+tickets.approve_ticket(proj, t1["id"], actor="@lead", role="lead", workdir=proj, db=ddb)
+
+# 4. Group progress summary in groups, status, and Alt+B board
+gjson = json.loads(cli("groups", "--json")[0])
+auth_g = next(g for g in gjson["groups"] if g["name"] == "Auth")
+assert auth_g["done"] == 1 and auth_g["total"] == 2 and auth_g["open"] == 1, auth_g
+assert gjson["individual"]["total"] == 1 and gjson["individual"]["done"] == 0, gjson["individual"]
+st_txt = cli("status")[0]
+assert "Groups:" in st_txt and "Auth 1/2" in st_txt and "Individual 0/1" in st_txt, st_txt
+
+bm = tickets.build_board_menu_args("c1", "%1", proj, db=ddb)
+bm_txt = "\n".join(bm)
+assert "Groups: Auth 1/2" in bm_txt and "Billing 0/1" in bm_txt and "Individual 0/1" in bm_txt, bm_txt
+assert "[Auth]" in bm_txt and "[Billing]" in bm_txt, bm_txt
+# Standalone individual card (#4) must NOT have a group badge
+t4_lbl = next(x for x in bm if f"##{t4['id']} " in x)
+assert "[Auth]" not in t4_lbl and "[Billing]" not in t4_lbl, t4_lbl
+
+# 5. Briefs include group context for both single and batch dispatch
+sb = tickets._build_ticket_brief(t2, "swe", pane_id="%2", agent="swe")
+assert "Group: Auth" in sb, sb
+bb_same = tickets._build_batch_ticket_brief([t1, t2], "swe", pane_id="%2", agent="swe")
+assert "[Group: Auth]" in bb_same, bb_same
+bb_mix = tickets._build_batch_ticket_brief([t2, t3, t4], "swe", pane_id="%2", agent="swe")
+assert f"#{t2['id']} [Auth]" in bb_mix and f"#{t3['id']} [Billing]" in bb_mix and f"#{t4['id']} (" in bb_mix, bb_mix
+
+# 6. Group command: assign group, clear back to individual, refuse SWE role
+cli("group", str(t4["id"]), "Billing", "--actor", "@lead")
+assert tickets.get_ticket(proj, t4["id"], db=ddb)["group_name"] == "Billing"
+cli("group", str(t4["id"]), "--clear", "--actor", "@lead")
+assert tickets.get_ticket(proj, t4["id"], db=ddb)["group_name"] == ""
+_, err_swe = cli("group", str(t4["id"]), "Auth", "--actor", "@swe", "--role", "swe", expect_rc=1)
+assert "not allowed" in err_swe, err_swe
+
+# 7. Group-level actions: resolve_group_ticket_ids, spawn --group --dry-run, move --group, cancel --group
+assert tickets.resolve_group_ticket_ids(proj, "Auth", statuses=("ready",), db=ddb) == [t2["id"]]
+assert tickets.resolve_group_ticket_ids(proj, "individual", statuses=("ready",), db=ddb) == [t4["id"]]
+# spawn --group and --ticket mutually exclusive
+_, err_both = cli("spawn", "--group", "Auth", "--ticket", str(t2["id"]), "--dry-run", "--actor", "@lead", expect_rc=1)
+assert "not both" in err_both, err_both
+# dispatch --group and explicit IDs mutually exclusive
+_, err_dboth = cli("dispatch", str(t2["id"]), "--group", "Auth", "--actor", "@lead", expect_rc=1)
+assert "not both" in err_dboth, err_dboth
+# move --group moves active tickets in group (leaving done #1 alone)
+cli("move", "--group", "Auth", "blocked", "--reason", "waiting oauth keys", "--actor", "@lead")
+assert tickets.get_ticket(proj, t2["id"], db=ddb)["status"] == "blocked"
+assert tickets.get_ticket(proj, t1["id"], db=ddb)["status"] == "done"
+# cancel --group cancels active tickets in Billing (leaving individual #4 untouched)
+t5 = json.loads(cli("add", "Invoice PDF", "--group", "Billing", "--accept", "ok", "--actor", "@lead", "--json")[0])
+cli("cancel", "--group", "Billing", "--reason", "deferred", "--actor", "@lead")
+assert tickets.get_ticket(proj, t3["id"], db=ddb)["status"] == "cancelled"
+assert tickets.get_ticket(proj, t5["id"], db=ddb)["status"] == "cancelled"
+assert tickets.get_ticket(proj, t4["id"], db=ddb)["status"] == "ready"
+# cancel --group on empty active group fails closed
+_, err_empty = cli("cancel", "--group", "Billing", "--actor", "@lead", expect_rc=1)
+assert "no active tickets found" in err_empty, err_empty
+
+# 8. In-place v5 -> v6 schema migration preserves existing tickets as individual (group_name='')
+v5p = os.path.join(tmp, "v5.db")
+c5 = sqlite3.connect(v5p)
+c5.executescript("""
+CREATE TABLE project_config (project TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, lead_agent TEXT NOT NULL DEFAULT '', lead_pane TEXT NOT NULL DEFAULT '', lead_assigned_at REAL NOT NULL DEFAULT 0, lead_handoff_note TEXT NOT NULL DEFAULT '', gate_cmd TEXT NOT NULL DEFAULT '', sec_targets TEXT NOT NULL DEFAULT '[]', auto_approve INTEGER NOT NULL DEFAULT 0, devs TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL);
+CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL, size TEXT NOT NULL, lane TEXT NOT NULL, status TEXT NOT NULL, accept TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL DEFAULT '', owner_pane TEXT NOT NULL DEFAULT '', claimed_at REAL NOT NULL DEFAULT 0, bounces INTEGER NOT NULL DEFAULT 0, gate_runs INTEGER NOT NULL DEFAULT 0, commit_sha TEXT NOT NULL DEFAULT '', tree_fp TEXT NOT NULL DEFAULT '', repro TEXT NOT NULL DEFAULT '', sec_checked INTEGER NOT NULL DEFAULT 0, sec_notes TEXT NOT NULL DEFAULT '', assignee TEXT NOT NULL DEFAULT '', test_baseline TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE ticket_events (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, ticket_id INTEGER, event TEXT NOT NULL, from_status TEXT NOT NULL DEFAULT '', to_status TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+INSERT INTO project_config (project, enabled, updated_at) VALUES ('""" + tickets.project_root(proj) + """', 1, 1);
+INSERT INTO tickets (project, title, size, lane, status, created_at, updated_at) VALUES ('""" + tickets.project_root(proj) + """', 'Legacy solo card', 'trivial', 'auto', 'ready', 1, 1);
+PRAGMA user_version = 5;
+""")
+c5.close()
+legacy = tickets.list_tickets(proj, db=v5p)
+assert len(legacy) == 1 and legacy[0]["group_name"] == ""
+c6 = sqlite3.connect(v5p)
+assert c6.execute("PRAGMA user_version").fetchone()[0] == 6
+c6.close()
+
+print("OK")
+PY
+)
+[[ "$grp_ok" == "OK" ]] \
+  && ok "Ticket grouping (--group, group/groups, dispatch/spawn/move/cancel --group), individual ticketing, Alt+B badges/progress, and v5->v6 migration work" || bad "ticket grouping" "$grp_ok"
 
 echo
 echo "$pass passed, $fail failed"

@@ -935,9 +935,9 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]"* && "$ctx" == *"Delegate implementation to Sr. SWE"* && "$ctx" == *"security/vulnerabilities"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* \
+[[ "$ctx" == *"Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]"* && "$ctx" == *"--group <name>"* && "$ctx" == *"standalone individual"* && "$ctx" == *"Delegate implementation to Sr. SWE"* && "$ctx" == *"security/vulnerabilities"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* \
    && "$ctx" != *"1 Batch GO"* && "$ctx" != *"Dev Roster [UNSET — ASK USER]"* ]] \
-  && ok "role=lead injects Architecture/Planning/Ticketing/Orchestration/QA/SecOps + Sr. SWE delegation (no GO stall, no unset dev-roster nag)" || bad "role lead" "$ctx"
+  && ok "role=lead injects Architecture/Planning/Ticketing/Orchestration/QA/SecOps + grouping + Sr. SWE delegation (no GO stall, no unset dev-roster nag)" || bad "role lead" "$ctx"
 
 # Turn 2 anchor on Lead stays compact without unset dev-roster nag; refreshes cleanly once optional solo or multi-dev roster is set
 out_rl2=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"break it down\"}")

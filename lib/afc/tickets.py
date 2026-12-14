@@ -15,7 +15,7 @@ import sqlite3
 import subprocess
 import time
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
@@ -384,6 +384,7 @@ _SCHEMA_STMTS = (
         sec_checked INTEGER NOT NULL DEFAULT 0,
         sec_notes TEXT NOT NULL DEFAULT '',
         assignee TEXT NOT NULL DEFAULT '',
+        group_name TEXT NOT NULL DEFAULT '',
         test_baseline TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
@@ -391,6 +392,7 @@ _SCHEMA_STMTS = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_tickets_proj_status ON tickets(project, status)",
+    "CREATE INDEX IF NOT EXISTS idx_tickets_proj_group ON tickets(project, group_name)",
     """
     CREATE TABLE IF NOT EXISTS ticket_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -434,6 +436,9 @@ def _init_schema(conn):
                 conn.execute("ALTER TABLE tickets ADD COLUMN assignee TEXT NOT NULL DEFAULT ''")
             if ver < 5:
                 conn.execute("ALTER TABLE tickets ADD COLUMN test_baseline TEXT NOT NULL DEFAULT ''")
+            if ver < 6:
+                conn.execute("ALTER TABLE tickets ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_proj_group ON tickets(project, group_name)")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -1017,6 +1022,23 @@ def _clean_dev_name(raw, required=False):
     return val
 
 
+_INDIVIDUAL_GROUP_ALIASES = frozenset(("individual", "ungrouped", "standalone", "none", "-"))
+
+
+def _clean_group_name(raw, required=False):
+    """Sanitize a ticket group/epic label (single-line, bounded <=40 chars; rejects filter aliases)."""
+    val = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    if len(val) > 40:
+        val = val[:40].strip()
+    if val and val.lower() in _INDIVIDUAL_GROUP_ALIASES:
+        raise TicketError(
+            f"invalid group name '{val}' (reserved for standalone individual tickets; omit --group or use --clear)"
+        )
+    if required and not val:
+        raise TicketError("group name cannot be empty")
+    return val
+
+
 def set_devs(cwd, devs=None, clear=False, actor="", role="lead", db=None):
     """Configure per-project dev roster (1 dev = solo auto-assign; multi-dev = explicit card assignees)."""
     proj = project_root(cwd)
@@ -1204,7 +1226,7 @@ def handoff_lead(cwd, to_agent, pane="", note="", actor="", db=None):
 
 # ---- Ticket CRUD & State Transitions ------------------------------------------------------------
 
-def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=None, assignee="", actor="", role="lead", db=None):
+def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=None, assignee="", group="", actor="", role="lead", db=None):
     proj = project_root(cwd)
     clean_title = (title or "").strip()
     if not clean_title:
@@ -1219,6 +1241,7 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
     if sz in ("normal", "risky") and not acc:
         raise TicketError(f"--accept criteria is required for {sz} tickets")
     clean_assignee = _clean_dev_name(assignee, required=False)
+    clean_group = _clean_group_name(group, required=False)
     r = _require_role(role, ("lead", "user"))
 
     deps = []
@@ -1257,13 +1280,17 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
                 """
                 INSERT INTO tickets (
                     project, title, size, lane, status, accept, depends_on,
-                    assignee, created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?)
+                    assignee, group_name, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (proj, clean_title, sz, ln, acc, json.dumps(deps), clean_assignee, actor or "", now, now),
+                (proj, clean_title, sz, ln, acc, json.dumps(deps), clean_assignee, clean_group, actor or "", now, now),
             )
             tid = cur.lastrowid
-            ev_detail = f"size={sz} lane={ln}" + (f" assignee={clean_assignee}" if clean_assignee else "")
+            ev_detail = (
+                f"size={sz} lane={ln}"
+                + (f" group={clean_group}" if clean_group else "")
+                + (f" assignee={clean_assignee}" if clean_assignee else "")
+            )
             _log_event(
                 conn, proj, tid, "add", from_status="", to_status="ready",
                 actor=actor, role=r, detail=ev_detail, now=now,
@@ -1271,6 +1298,42 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
             row = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
             conn.execute("COMMIT")
             return _row_dict(row)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
+def set_ticket_group(cwd, ticket_id, group="", actor="", role="lead", db=None):
+    """Set or clear the group/epic label on a ticket (empty string = standalone individual ticket; swe/qa refused)."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    clean_group = _clean_group_name(group, required=False)
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
+            ).fetchone()
+            if row is None:
+                raise TicketError(f"ticket #{ticket_id} not found")
+            prev_grp = row["group_name"] or ""
+            conn.execute(
+                "UPDATE tickets SET group_name = ?, updated_at = ? WHERE id = ? AND project = ?",
+                (clean_group, now, int(ticket_id), proj),
+            )
+            _log_event(
+                conn, proj, int(ticket_id), "group",
+                from_status=prev_grp, to_status=clean_group,
+                actor=actor, role=r,
+                detail=f"group={clean_group or '(individual)'}", now=now,
+            )
+            updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(updated)
         except Exception:
             conn.execute("ROLLBACK")
             raise
@@ -1312,7 +1375,7 @@ def assign_ticket(cwd, ticket_id, assignee="", actor="", role="lead", db=None):
             raise
 
 
-def list_tickets(cwd, status=None, assignee=None, db=None):
+def list_tickets(cwd, status=None, assignee=None, group=None, individual=False, db=None):
     proj = project_root(cwd)
     where = ["project = ?"]
     params = [proj]
@@ -1327,10 +1390,96 @@ def list_tickets(cwd, status=None, assignee=None, db=None):
         else:
             where.append("LOWER(assignee) = LOWER(?)")
             params.append(asg_raw)
+    if individual:
+        where.append("group_name = ''")
+    elif group is not None and str(group).strip() != "":
+        grp_raw = str(group).strip()
+        if grp_raw.lower() in _INDIVIDUAL_GROUP_ALIASES:
+            where.append("group_name = ''")
+        else:
+            where.append("LOWER(group_name) = LOWER(?)")
+            params.append(grp_raw)
     sql = f"SELECT * FROM tickets WHERE {' AND '.join(where)} ORDER BY id ASC"
     with _connect(db) as conn:
         rows = conn.execute(sql, tuple(params)).fetchall()
         return [_row_dict(r) for r in rows]
+
+
+def _summarize_group_rows(rows, include_cancelled=False):
+    """Aggregate group progress (done/total/open/by-status) plus standalone individual summary."""
+    by_low = {}
+    order = []
+    indiv = {
+        "name": "", "total": 0, "done": 0, "open": 0, "cancelled": 0,
+        "counts": {s: 0 for s in VALID_STATUSES}, "ticket_ids": [],
+    }
+    for r in rows:
+        st = r["status"]
+        if st == "cancelled" and not include_cancelled:
+            continue
+        raw_g = (r["group_name"] or "").strip()
+        if not raw_g:
+            bucket = indiv
+        else:
+            low = raw_g.lower()
+            bucket = by_low.get(low)
+            if bucket is None:
+                bucket = {
+                    "name": raw_g, "total": 0, "done": 0, "open": 0, "cancelled": 0,
+                    "counts": {s: 0 for s in VALID_STATUSES}, "ticket_ids": [],
+                }
+                by_low[low] = bucket
+                order.append(low)
+        bucket["total"] += 1
+        bucket["counts"][st] = bucket["counts"].get(st, 0) + 1
+        if st == "done":
+            bucket["done"] += 1
+        elif st == "cancelled":
+            bucket["cancelled"] += 1
+        else:
+            bucket["open"] += 1
+        bucket["ticket_ids"].append(int(r["id"]))
+    groups = [by_low[k] for k in order]
+    groups.sort(key=lambda g: (0 if g["open"] > 0 else 1, g["name"].lower()))
+    return {"groups": groups, "individual": indiv}
+
+
+def list_groups(cwd, include_cancelled=False, db=None):
+    """Return progress summary for all named ticket groups plus standalone individual tickets."""
+    proj = project_root(cwd)
+    with _connect(db) as conn:
+        rows = conn.execute(
+            "SELECT id, status, group_name FROM tickets WHERE project = ? ORDER BY id ASC",
+            (proj,),
+        ).fetchall()
+    res = _summarize_group_rows(rows, include_cancelled=include_cancelled)
+    res["project"] = proj
+    return res
+
+
+def resolve_group_ticket_ids(cwd, group_name, statuses=None, exclude_terminal=True, db=None):
+    """Resolve ordered ticket IDs in a named group (or standalone individual tickets); raises if empty."""
+    raw = str(group_name or "").strip()
+    if not raw:
+        raise TicketError("group name is required")
+    is_indiv = raw.lower() in _INDIVIDUAL_GROUP_ALIASES
+    rows = list_tickets(cwd, group=None if is_indiv else raw, individual=is_indiv, db=db)
+    allowed = {_normalize_status(s) for s in statuses} if statuses else None
+    tids = []
+    for t in rows:
+        if allowed is not None:
+            if t["status"] not in allowed:
+                continue
+        elif exclude_terminal and t["status"] in TERMINAL_STATUSES:
+            continue
+        tids.append(int(t["id"]))
+    if not tids:
+        lbl = "individual tickets" if is_indiv else f"group '{raw}'"
+        if allowed is not None:
+            st_lbl = ",".join(sorted(allowed))
+            raise TicketError(f"no {st_lbl} tickets found in {lbl}")
+        raise TicketError(f"no active tickets found in {lbl}")
+    return tids
 
 
 def get_ticket(cwd, ticket_id, db=None):
@@ -1367,11 +1516,12 @@ def status_summary(cwd, db=None):
     counts = {s: 0 for s in VALID_STATUSES}
     with _connect(db) as conn:
         rows = conn.execute(
-            "SELECT status, COUNT(*) AS n FROM tickets WHERE project = ? GROUP BY status",
+            "SELECT id, status, group_name FROM tickets WHERE project = ? ORDER BY id ASC",
             (proj,),
         ).fetchall()
         for r in rows:
-            counts[r["status"]] = r["n"]
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+    gs = _summarize_group_rows(rows, include_cancelled=False)
     return {
         "project": proj,
         "enabled": cfg["enabled"],
@@ -1382,6 +1532,15 @@ def status_summary(cwd, db=None):
         "auto_approve": bool(cfg.get("auto_approve")),
         "auto_approve_source": cfg.get("auto_approve_source") or "project",
         "devs": cfg.get("devs") or [],
+        "groups": [
+            {"name": g["name"], "done": g["done"], "total": g["total"], "open": g["open"]}
+            for g in gs["groups"]
+        ],
+        "individual": {
+            "done": gs["individual"]["done"],
+            "total": gs["individual"]["total"],
+            "open": gs["individual"]["open"],
+        },
         "counts": counts,
     }
 
@@ -2242,7 +2401,7 @@ def block_ticket(cwd, ticket_id, reason="", actor="", role="lead", db=None):
     return res
 
 
-def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=None, actor="", role="lead", db=None):
+def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=None, group=None, actor="", role="lead", db=None):
     """Move any ticket to any valid status on Lead or User command (no status/lock exceptions; swe/qa refused)."""
     proj = project_root(cwd)
     r = _require_role(role, ("lead", "user"))
@@ -2252,6 +2411,8 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=
     clean_pane = (pane or "").strip()
     has_asg = assignee is not None
     clean_asg = _clean_dev_name(assignee, required=False) if has_asg else ""
+    has_grp = group is not None
+    clean_grp = _clean_group_name(group, required=False) if has_grp else ""
     now = time.time()
     prev_st = ""
     with _connect(db) as conn:
@@ -2273,6 +2434,7 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=
             new_gates = int(row["gate_runs"])
             new_repro = row["repro"]
             new_asg = clean_asg if has_asg else (row["assignee"] or "")
+            new_grp = clean_grp if has_grp else (row["group_name"] or "")
             if target == "ready":
                 new_owner, new_pane, new_claimed = "", "", 0
                 new_bounces, new_gates = 0, 0
@@ -2298,12 +2460,12 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=
                 """
                 UPDATE tickets
                 SET status = ?, owner = ?, owner_pane = ?, claimed_at = ?,
-                    bounces = ?, gate_runs = ?, repro = ?, assignee = ?, updated_at = ?
+                    bounces = ?, gate_runs = ?, repro = ?, assignee = ?, group_name = ?, updated_at = ?
                 WHERE id = ? AND project = ?
                 """,
                 (
                     target, new_owner, new_pane, new_claimed,
-                    new_bounces, new_gates, new_repro, new_asg, now,
+                    new_bounces, new_gates, new_repro, new_asg, new_grp, now,
                     int(ticket_id), proj,
                 ),
             )
@@ -2311,6 +2473,9 @@ def move_ticket(cwd, ticket_id, to_status, note="", owner="", pane="", assignee=
             if has_asg:
                 asg_tag = f"assignee={new_asg or '(unassigned)'}"
                 ev_detail = f"{ev_detail} | {asg_tag}" if ev_detail else asg_tag
+            if has_grp:
+                grp_tag = f"group={new_grp or '(individual)'}"
+                ev_detail = f"{ev_detail} | {grp_tag}" if ev_detail else grp_tag
             _log_event(
                 conn, proj, int(ticket_id), "move",
                 from_status=prev_st, to_status=target,
@@ -3044,10 +3209,14 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
     asg = (ticket.get("assignee") or "").strip()
     asg_line = f"Assigned to: {asg}" if asg else ""
+    grp = (ticket.get("group_name") or "").strip()
+    grp_line = f"Group: {grp}" if grp else ""
     if target_role == "swe":
         lines = [
             f"[TICKET #{tid} · SR. SWE EXECUTE] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
+        if grp_line:
+            lines.append(grp_line)
         if asg_line:
             lines.append(asg_line)
         if ticket.get("accept"):
@@ -3067,6 +3236,8 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
         lines = [
             f"[TICKET #{tid} · QA/SEC VERIFY] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
+        if grp_line:
+            lines.append(grp_line)
         if asg_line:
             lines.append(asg_line)
         if ticket.get("accept"):
@@ -3080,6 +3251,8 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     lines = [
         f"[TICKET #{tid} · LEAD UPDATE] status={ticket['status']} ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
     ]
+    if grp_line:
+        lines.append(grp_line)
     if asg_line:
         lines.append(asg_line)
     if note:
@@ -3109,15 +3282,23 @@ def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent
         return _build_ticket_brief(tickets_list[0], target_role, pane_id=pane_id, agent=agent, note=note)
     who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
     ids_lbl = ", ".join(f"#{t['id']}" for t in tickets_list)
-    lines = [f"[BATCH {len(tickets_list)} TICKETS · SR. SWE EXECUTE] {ids_lbl}"]
+    uniq_groups = []
+    for t in tickets_list:
+        gn = (t.get("group_name") or "").strip()
+        if gn and gn not in uniq_groups:
+            uniq_groups.append(gn)
+    grp_hdr = f" [Group: {uniq_groups[0]}]" if len(uniq_groups) == 1 else ""
+    lines = [f"[BATCH {len(tickets_list)} TICKETS · SR. SWE EXECUTE]{grp_hdr} {ids_lbl}"]
     if note:
         lines.append(f"Lead note: {note[:300]}")
     for t in tickets_list[:20]:
+        gn = (t.get("group_name") or "").strip()
+        g_part = f" [{gn}]" if gn and len(uniq_groups) != 1 else ""
         acc = (t.get("accept") or "").strip().replace("\n", " ")[:180]
         acc_part = f" | Accept: {acc}" if acc else ""
         rep = (t.get("repro") or "").strip().replace("\n", " ")[:120]
         rep_part = f" | Repro: {rep}" if rep else ""
-        lines.append(f"- #{t['id']} ({t['lane']}/{t['size']}) {t['title'][:120]}{acc_part}{rep_part}")
+        lines.append(f"- #{t['id']}{g_part} ({t['lane']}/{t['size']}) {t['title'][:120]}{acc_part}{rep_part}")
     if len(tickets_list) > 20:
         lines.append(f"... (+{len(tickets_list) - 20} more; run `afc-ticket list`)")
     pane_flag = f" --pane {pane_id}" if pane_id else ""
@@ -3647,6 +3828,15 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
         else:
             devs_txt = f"Devs: {len(proj_devs)} ({_tmux_fmt_escape(', '.join(proj_devs[:6]))})"
         args += [f"-#[nodim,fg=#7dcfff]{devs_txt}#[default]", "", ""]
+    proj_groups = st.get("groups") or []
+    indiv_info = st.get("individual") or {}
+    if proj_groups:
+        g_parts = [f"{_tmux_fmt_escape(g['name'][:16])} {g['done']}/{g['total']}" for g in proj_groups[:4]]
+        if len(proj_groups) > 4:
+            g_parts.append(f"+{len(proj_groups) - 4} more")
+        if int(indiv_info.get("total") or 0) > 0:
+            g_parts.append(f"Individual {indiv_info.get('done', 0)}/{indiv_info.get('total', 0)}")
+        args += [f"-#[nodim,fg=#bb9af7]Groups: {' · '.join(g_parts)}#[default]", "", ""]
     args += [""]
 
     all_rows = list_tickets(cwd, db=db)
@@ -3664,15 +3854,22 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
             return ""
         return f" #[fg=#7dcfff][{_tmux_fmt_escape(asg[:14])}]#[default]"
 
+    def _grp_tag(ticket):
+        grp = (ticket.get("group_name") or "").strip()
+        if not grp:
+            return ""
+        return f" #[fg=#bb9af7][{_tmux_fmt_escape(grp[:16])}]#[default]"
+
     waiting = [t for t in open_rows if t["status"] in ("wait_user", "blocked")]
     if waiting:
         w0 = waiting[0]
         jump_pane = _pick_pane(w0.get("owner_pane") or "", st.get("lead_pane") or "", allow_lead=True)
         if jump_pane:
             wtitle = _tmux_fmt_escape(w0["title"][:34])
+            wgrp = f" [{_tmux_fmt_escape(w0['group_name'][:14])}]" if w0.get("group_name") else ""
             wasg = f" [{_tmux_fmt_escape(w0['assignee'][:14])}]" if w0.get("assignee") else ""
             args += [
-                f"Jump to oldest waiting: ##{w0['id']} [{w0['status']}]{wasg} {wtitle}", "j",
+                f"Jump to oldest waiting: ##{w0['id']} [{w0['status']}]{wgrp}{wasg} {wtitle}", "j",
                 f"select-pane -t {_sh_quote(jump_pane)}",
                 "",
             ]
@@ -3704,7 +3901,7 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
                 key_num += 1
                 ttitle = _tmux_fmt_escape(t["title"][:32])
                 badge = _BOARD_BADGE.get(t["status"], f"[{t['status']}]")
-                lbl = f"{badge} ##{t['id']} [{t['status']}]{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
+                lbl = f"{badge} ##{t['id']} [{t['status']}]{_grp_tag(t)}{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
                 allow_lead = t["status"] in ("wait_user", "blocked")
                 pref_owner = qa_pane if (t["status"] == "qa" and qa_pane) else (t.get("owner_pane") or "")
                 tpane = _pick_pane(pref_owner, lead_pane, allow_lead=allow_lead)
@@ -3715,7 +3912,7 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
             args += [f"-#[nodim,fg=#9ece6a,bold]── DONE ({len(done_rows)}) ──#[default]", "", ""]
             for t in done_rows[:3]:
                 ttitle = _tmux_fmt_escape(t["title"][:32])
-                lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done]{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
+                lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done]{_grp_tag(t)}{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
                 args += [lbl, "", _menu_run_shell(f"{base} show {int(t['id'])}")]
 
     aa_on = bool(st.get("auto_approve"))
