@@ -30,6 +30,10 @@ bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && pri
 
 export AFC_TICKETS_DB="$T/tickets.db"
 export AGENTS_SETTINGS="$T/test-settings"
+export AFC_CLAUDE_JSON="$T/no-claude.json"
+export AFC_CODEX_MODELS_CACHE="$T/no-codex.json"
+export AFC_MODEL_CACHE="$T/no-models.json"
+export AFC_NO_MODEL_REFRESH=1
 : > "$AGENTS_SETTINGS"
 unset XDG_STATE_HOME AFC_LIVE_PANES
 
@@ -534,6 +538,7 @@ open(_mc, 'w').write(_json.dumps({
     'gemini': ['gemini-3.8-flash', 'gemini-5-flash', 'gemini-5-flash-preview'],
     'copilot': ['claude-opus-5.5', 'claude-opus-6.0', 'claude-opus-6.0-fast', 'gpt-7.0-astra', 'grok-5.1'],
 }))
+_saved_mc = {k: _os.environ.get(k) for k in ('AFC_CLAUDE_JSON', 'AFC_CODEX_MODELS_CACHE', 'AFC_MODEL_CACHE', 'AFC_NO_MODEL_REFRESH')}
 _os.environ['AFC_CLAUDE_JSON'] = _cj
 _os.environ['AFC_CODEX_MODELS_CACHE'] = _cx
 _os.environ['AFC_MODEL_CACHE'] = _mc
@@ -560,8 +565,11 @@ try:
     d_gm = tickets.describe_role_model_spec('gemini:flash', effort='high')
     assert d_gm['model'] == 'gemini-5-flash' and d_gm['cli_effort'] == ''
 finally:
-    for _ek in ('AFC_CLAUDE_JSON', 'AFC_CODEX_MODELS_CACHE', 'AFC_MODEL_CACHE', 'AFC_NO_MODEL_REFRESH'):
-        _os.environ.pop(_ek, None)
+    for _ek, _ev in _saved_mc.items():
+        if _ev is None:
+            _os.environ.pop(_ek, None)
+        else:
+            _os.environ[_ek] = _ev
 # Invalid tool / model / effort refused fail-closed
 for bad_sp in ('bogus', 'claude:bad;rm'):
     try:
@@ -1524,9 +1532,9 @@ git("commit", "-q", "-m", "add auth test")
 r_qa = tickets.ready_qa(proj, t_r["id"], actor="@swe_opus", role="swe", workdir=proj, db=ddb)
 assert r_qa["status"] == "qa", r_qa
 
-# Lead QA brief shows Lead QA + RISKY sec-check guidance
+# Lead QA brief shows Lead QA & SecOps + vulnerability audit + RISKY sec-check guidance
 lbrief = tickets._build_ticket_brief(r_qa, "lead", pane_id="%1", agent="lead_neon")
-assert "Ready for Lead QA" in lbrief and "RISKY:" in lbrief, lbrief
+assert "Ready for Lead QA & SecOps" in lbrief and "security/vulnerabilities" in lbrief and "RISKY:" in lbrief, lbrief
 
 # Lead sec-check + qa-pass via CLI (default --role lead)
 env_lead = dict(os.environ, AFC_TICKETS_NO_NOTIFY="1", TMUX_PANE="%1")

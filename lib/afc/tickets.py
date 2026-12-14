@@ -3090,7 +3090,7 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
         if ticket["size"] == "risky":
             lines.append(f"RISKY: run White-Hat audit + `afc-ticket sec-check {tid} --target <host> --note \"...\"` before qa-pass.")
         lines.append(
-            f"Ready for Lead QA. Audit diff + regressions + localhost, then run `afc-ticket qa-pass {tid}` or `afc-ticket qa-fail {tid} --repro \"<steps>\"`."
+            f"Ready for Lead QA & SecOps. Audit diff + regressions + security/vulnerabilities + localhost, then run `afc-ticket qa-pass {tid}` or `afc-ticket qa-fail {tid} --repro \"<steps>\"`."
         )
     elif ticket["status"] == "wait_user":
         lines.append(f"Ready for PO localhost preview/approval. After PO confirms, run `afc-ticket approve {tid}` or `afc-ticket reject {tid} --note \"...\"`.")

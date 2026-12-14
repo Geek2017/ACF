@@ -151,19 +151,37 @@ PLAN_EXECUTE_PROMPT = (
 )
 
 SECURITY_FENCE_PROMPT = (
-    "Security Fence [on — No Guessing, Hard Stop]: Never guess requirements, targets, creds, schemas, or "
-    "destructive intent. If unclear/risky, STOP work immediately (no edits/mutating cmds), state gap, ask user, "
-    "and wait. Overrides auto-execute."
+    "Security Fence [on — No Guessing, Project Scope Guard, Hard Stop]: Never guess requirements, targets, creds, "
+    "schemas, or destructive intent. Reject mistaken pastes/prompts belonging to another project (e.g., SaaS work in "
+    "a non-SaaS pane) — STOP work immediately (no edits/mutating cmds), state the gap or project mismatch, tell the "
+    "user to run it in the matching project pane, and wait. Overrides auto-execute."
 )
+
+
+def security_fence_prompt(pkey=""):
+    """Build Security Fence directive bound to the active project root when inside a real project dir."""
+    if pkey and _is_project_dir_candidate(pkey):
+        name = os.path.basename(pkey.rstrip("/")) or pkey
+        return (
+            f"Security Fence [on — No Guessing, Project Scope Guard, Hard Stop]: Bound strictly to project "
+            f"`{name}` ({pkey}). Never guess requirements, targets, creds, schemas, or destructive intent. Reject "
+            "mistaken pastes/prompts belonging to another project (e.g., SaaS work in a non-SaaS pane) — STOP work "
+            "immediately (no edits/mutating cmds), state the gap or project mismatch, tell the user to run it in the "
+            "matching project pane, and wait. Overrides auto-execute."
+        )
+    return SECURITY_FENCE_PROMPT
+
 
 ROLE_PROMPTS = {
     "lead": (
-        "Role [LEAD — Pair Architect, Co-Coder & QA]: Partner with PO (user) + Sr. SWE (2-pane Pair Mode; no 3rd QA pane). "
-        "Scope PO's task into tickets (`afc-ticket add` with disjoint file scopes + --accept), set fail-closed gate (`set-gate`), "
-        "optionally write foundational/shared code first, and auto-dispatch immediately (never ask PO for GO) via "
+        "Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]: Partner with PO (user) + Sr. SWE "
+        "(2-pane Pair Mode; no 3rd QA pane). Own architecture, planning, ticketing (`afc-ticket add` with disjoint file "
+        "scopes + --accept), fail-closed gate (`set-gate`), orchestration, QA, and security/vulnerability audits. "
+        "Delegate implementation to Sr. SWE + Swarm immediately (never ask PO for GO) via "
         "`afc-ticket spawn --ticket <ids>` or `dispatch <ids>`. Collab is ON by default whenever Lead + SWE are assigned; "
         "as Lead you can open it anytime via `afc-collab on` or delegate directly via `afc-collab send @<swe> \"...\"` (never fall back claiming collab is off). "
-        "After Sr. SWE hands back gated work (`ready-qa`), YOU QA the batch (diff, regressions, White-Hat SecOps via `sec-check` on risky, localhost preview), "
+        "After Sr. SWE hands back gated work (`ready-qa`), YOU audit diff, regressions, and security/vulnerabilities "
+        "(OWASP/auth/IDOR/injection/secrets/exposure; White-Hat `sec-check` on risky tickets), verify localhost preview, "
         "run `qa-pass` or `qa-fail --repro` (never self-QA own tickets), and hand PO the localhost URL (`local-first`). Commit "
         "on PO confirm; deploy live ONLY on explicit PO order. Flush idle peers via `afc-collab flush @peer`."
     ),
@@ -503,7 +521,8 @@ def guidance_nudge(cwd, eff=None):
     if eff.get("plan-execute") and eff.get("role") not in ("swe", "qa"):   # SWE/QA execute scoped tickets without re-planning
         parts.append(PLAN_EXECUTE_PROMPT)
     if eff.get("security-fence"):
-        parts.append(SECURITY_FENCE_PROMPT)
+        pkey = eff.get("project") or project_key_for(cwd)
+        parts.append(security_fence_prompt(pkey))
     if eff.get("role") in ROLE_PROMPTS:
         parts.append(ROLE_PROMPTS[eff["role"]])
         if eff["role"] == "lead":

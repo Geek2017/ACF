@@ -893,11 +893,16 @@ ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
 rules mode --pane plan-execute off >/dev/null 2>&1; rc=$?
 (( rc == 2 )) && ok "plan-execute rejects --pane scope with exit code 2" || bad "plan-execute pane scope" "rc=$rc"
 
-# 10o. Security Fence: default ON (no guessing, ask first, hard stop), per-project toggle, aliases & isolation
+# 10o. Security Fence: default ON (no guessing, project scope guard, ask first, hard stop), per-project toggle, aliases & isolation
 out=$(hook claude prompt "{\"session_id\":\"sf1\",\"cwd\":\"$OG\",\"prompt\":\"deploy app\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Security Fence [on"* && "$ctx" == *"Never guess"* && "$ctx" == *"STOP work immediately"* ]] \
-  && ok "security-fence defaults ON and injects no-guess/ask-first/hard-stop directive" || bad "security-fence default" "$ctx"
+[[ "$ctx" == *"Security Fence [on"* && "$ctx" == *"Project Scope Guard"* && "$ctx" == *"Bound strictly to project"* && "$ctx" == *"$OG"* && "$ctx" == *"mistaken pastes/prompts belonging to another project"* && "$ctx" == *"Never guess"* && "$ctx" == *"STOP work immediately"* ]] \
+  && ok "security-fence defaults ON with project-bound Scope Guard + no-guess/hard-stop directive" || bad "security-fence default" "$ctx"
+
+out_home=$(hook claude prompt "{\"session_id\":\"sf_home\",\"cwd\":\"$HOME\",\"prompt\":\"edit\"}")
+ctx_home=$(j '["hookSpecificOutput"]["additionalContext"]' "$out_home")
+[[ "$ctx_home" == *"Project Scope Guard"* && "$ctx_home" == *"mistaken pastes/prompts belonging to another project"* && "$ctx_home" != *"Bound strictly to project"* ]] \
+  && ok "security-fence in HOME keeps Project Scope Guard without binding to HOME as a project" || bad "security-fence home" "$ctx_home"
 
 rules mode --cwd "$OG" --project no-guess off >/dev/null
 out=$(hook claude prompt "{\"session_id\":\"sf2\",\"cwd\":\"$OG\",\"prompt\":\"edit\"}")
@@ -930,9 +935,9 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD — Pair Architect, Co-Coder & QA]"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"auto-dispatch immediately"* && "$ctx" == *"Plan-Execute [on]"* \
+[[ "$ctx" == *"Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]"* && "$ctx" == *"Delegate implementation to Sr. SWE"* && "$ctx" == *"security/vulnerabilities"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* \
    && "$ctx" != *"1 Batch GO"* && "$ctx" != *"Dev Roster [UNSET — ASK USER]"* ]] \
-  && ok "role=lead injects Pair Architect/Co-Coder/QA + auto-dispatch directive (no GO stall, no unset dev-roster nag)" || bad "role lead" "$ctx"
+  && ok "role=lead injects Architecture/Planning/Ticketing/Orchestration/QA/SecOps + Sr. SWE delegation (no GO stall, no unset dev-roster nag)" || bad "role lead" "$ctx"
 
 # Turn 2 anchor on Lead stays compact without unset dev-roster nag; refreshes cleanly once optional solo or multi-dev roster is set
 out_rl2=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"break it down\"}")
