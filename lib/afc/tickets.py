@@ -171,6 +171,8 @@ TERMINAL_STATUSES = ("done", "cancelled")
 MAX_BOUNCES = 2
 MAX_GATE_RUNS = 3
 MAX_INLINE_FILES = 1
+BRIEF_MAX = 1500        # one collab message: collab.MSG_MAX, measured after collab joins lines with " ⏎ "
+BRIEF_TRIM_KEEP = 40    # a trimmed Accept/Repro/Note line keeps at least this many characters
 MAX_INLINE_LINES = 10
 DEFAULT_GATE_TIMEOUT = 180
 
@@ -3350,40 +3352,121 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     return "\n".join(lines)
 
 
-def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent="", note=""):
-    """Build one concise, bounded batch brief for Sr. SWE (or Lead) covering multiple planned tickets."""
+def _flat_len(text):
+    """Length of text after collab._flat joins its non-empty stripped lines with ' ⏎ ' (3 characters)."""
+    lines = [ln.strip() for ln in str(text).split("\n") if ln.strip()]
+    return sum(len(ln) for ln in lines) + 3 * max(0, len(lines) - 1)
+
+
+_BRIEF_TRIM_PREFIXES = ("Accept: ", "Repro/Fix: ", "Lead note: ", "Note: ")
+
+
+def _fit_brief(text, tid, limit=BRIEF_MAX):
+    """Trim a single-ticket brief to one collab message: longest Accept/Repro/Note line first, then the header."""
+    lines = str(text).split("\n")
+    tail = f" … (full: afc-ticket show {tid})"
+    for _ in range(len(lines)):     # each pass trims one line to its floor or fits; bounded by the line count
+        over = _flat_len("\n".join(lines)) - limit
+        if over <= 0:
+            break
+        cands = [i for i, ln in enumerate(lines)
+                 if ln.startswith(_BRIEF_TRIM_PREFIXES) and len(ln) > BRIEF_TRIM_KEEP + len(tail)]
+        if not cands:
+            break
+        i = max(cands, key=lambda k: len(lines[k]))
+        keep = max(BRIEF_TRIM_KEEP, len(lines[i]) - over - len(tail))
+        lines[i] = lines[i][:keep].rstrip() + tail
+    over = _flat_len("\n".join(lines)) - limit
+    if over > 0 and len(lines[0]) - over - 1 >= BRIEF_TRIM_KEEP:     # a very long title: cut the header line
+        lines[0] = lines[0][:len(lines[0]) - over - 1].rstrip() + "…"
+    out = "\n".join(lines)
+    if _flat_len(out) > limit:
+        raise TicketError(f"brief for #{tid} is {_flat_len(out)} characters after trimming; the limit is {limit}")
+    return out
+
+
+def _batch_line(t, mixed_groups, compact):
+    """One ticket row of a batch brief; compact drops Accept/Repro (the peer reads them with afc-ticket show)."""
+    gn = (t.get("group_name") or "").strip()
+    g_part = f" [{gn}]" if gn and mixed_groups else ""
+    sv = (t.get("severity") or "").strip()
+    s_part = f" sev={sv}" if sv else ""
+    if compact:
+        return f"- #{t['id']}{g_part} ({t['lane']}/{t['size']}){s_part} {t['title'][:70]}"
+    acc = (t.get("accept") or "").strip().replace("\n", " ")[:180]
+    acc_part = f" | Accept: {acc}" if acc else ""
+    rep = (t.get("repro") or "").strip().replace("\n", " ")[:120]
+    rep_part = f" | Repro: {rep}" if rep else ""
+    return f"- #{t['id']}{g_part} ({t['lane']}/{t['size']}){s_part} {t['title'][:120]}{acc_part}{rep_part}"
+
+
+def _batch_text(total, rows, grp_hdr, note, who, pane_id, compact, part=""):
+    """Render one batch message from (ticket, row) pairs; part is '' or 'k/n'."""
+    ids_lbl = ", ".join(f"#{t['id']}" for t, _ in rows)
+    part_lbl = f" · PART {part}" if part else ""
+    lines = [f"[BATCH {total} TICKETS · SR. SWE EXECUTE{part_lbl}]{grp_hdr} {ids_lbl}"]
+    if note:
+        lines.append(f"Lead note: {note[:300]}")
+    lines.extend(row for _, row in rows)
+    if compact:
+        lines.append("Accept/Repro per ticket: run `afc-ticket show <id>`.")
+    pane_flag = f" --pane {pane_id}" if pane_id else ""
+    lines.append(
+        f"Execute all {total} tickets fast: fan out independent tickets via subagents/swarm "
+        f"(waves of 3-4, disjoint file locks or isolated worktrees), merge cleanly, add/update unit tests green. "
+        f"For each ticket run `afc-ticket claim <id> --owner {who}{pane_flag}` and `afc-ticket ready-qa <id>` (hands back to Lead QA)."
+    )
+    return "\n".join(lines)
+
+
+def _ticket_brief_parts(tickets_list, target_role="swe", pane_id="", agent="", note="", limit=BRIEF_MAX):
+    """Briefs for 1..N tickets, each one collab message (<= limit after flattening).
+
+    Order of preference: the full batch in one message; the compact batch (no Accept/Repro) in one
+    message; the compact batch split at ticket boundaries into PART k/n. Every ID and group is kept.
+    """
+    if not tickets_list:
+        raise TicketError("at least one ticket is required for a brief")
     if len(tickets_list) == 1:
-        return _build_ticket_brief(tickets_list[0], target_role, pane_id=pane_id, agent=agent, note=note)
+        t = tickets_list[0]
+        return [_fit_brief(_build_ticket_brief(t, target_role, pane_id=pane_id, agent=agent, note=note), t["id"], limit)]
     who = f"@{agent}" if agent and not agent.startswith("@") else (agent or target_role)
-    ids_lbl = ", ".join(f"#{t['id']}" for t in tickets_list)
     uniq_groups = []
     for t in tickets_list:
         gn = (t.get("group_name") or "").strip()
         if gn and gn not in uniq_groups:
             uniq_groups.append(gn)
-    grp_hdr = f" [Group: {uniq_groups[0]}]" if len(uniq_groups) == 1 else ""
-    lines = [f"[BATCH {len(tickets_list)} TICKETS · SR. SWE EXECUTE]{grp_hdr} {ids_lbl}"]
-    if note:
-        lines.append(f"Lead note: {note[:300]}")
-    for t in tickets_list[:20]:
-        gn = (t.get("group_name") or "").strip()
-        g_part = f" [{gn}]" if gn and len(uniq_groups) != 1 else ""
-        acc = (t.get("accept") or "").strip().replace("\n", " ")[:180]
-        acc_part = f" | Accept: {acc}" if acc else ""
-        rep = (t.get("repro") or "").strip().replace("\n", " ")[:120]
-        rep_part = f" | Repro: {rep}" if rep else ""
-        sv = (t.get("severity") or "").strip()
-        s_part = f" sev={sv}" if sv else ""
-        lines.append(f"- #{t['id']}{g_part} ({t['lane']}/{t['size']}){s_part} {t['title'][:120]}{acc_part}{rep_part}")
-    if len(tickets_list) > 20:
-        lines.append(f"... (+{len(tickets_list) - 20} more; run `afc-ticket list`)")
-    pane_flag = f" --pane {pane_id}" if pane_id else ""
-    lines.append(
-        f"Execute all {len(tickets_list)} tickets fast: fan out independent tickets via subagents/swarm "
-        f"(waves of 3-4, disjoint file locks or isolated worktrees), merge cleanly, add/update unit tests green. "
-        f"For each ticket run `afc-ticket claim <id> --owner {who}{pane_flag}` and `afc-ticket ready-qa <id>` (hands back to Lead QA)."
-    )
-    return "\n".join(lines)
+    mixed = len(uniq_groups) != 1
+    grp_hdr = "" if mixed else f" [Group: {uniq_groups[0]}]"
+    total = len(tickets_list)
+
+    def render(rows, compact, first=True, part=""):
+        return _batch_text(total, rows, grp_hdr, note if first else "", who, pane_id, compact, part)
+
+    for compact in (False, True):
+        rows = [(t, _batch_line(t, mixed, compact)) for t in tickets_list]
+        one = render(rows, compact)
+        if _flat_len(one) <= limit:
+            return [one]
+    # Split the compact rows at ticket boundaries; measure with the widest part label.
+    probe = f"{total}/{total}"
+    chunks, cur = [], []
+    for row in rows:
+        if cur and _flat_len(render(cur + [row], True, first=not chunks, part=probe)) > limit:
+            chunks.append(cur)
+            cur = []
+        cur.append(row)
+    chunks.append(cur)
+    parts = [render(c, True, first=(k == 0), part=f"{k + 1}/{len(chunks)}") for k, c in enumerate(chunks)]
+    for k, txt in enumerate(parts):
+        if _flat_len(txt) > limit:
+            raise TicketError(f"brief part {k + 1}/{len(parts)} is {_flat_len(txt)} characters; the limit is {limit}")
+    return parts
+
+
+def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent="", note=""):
+    """All brief parts for display and tests, separated by a blank line (dispatch sends each part alone)."""
+    return "\n\n".join(_ticket_brief_parts(tickets_list, target_role, pane_id=pane_id, agent=agent, note=note))
 
 
 def _auto_handoff_notify(cwd, ticket, target_role, note="", from_pane="", db=None):
@@ -3550,13 +3633,19 @@ def dispatch_ticket(
     if not target_agent:
         target_agent = target["pane_id"]
 
-    brief = _build_batch_ticket_brief(tickets_list, tr, pane_id=target["pane_id"], agent=target_agent, note=note)
+    parts = _ticket_brief_parts(tickets_list, tr, pane_id=target["pane_id"], agent=target_agent, note=note)
     sender = collab_sender or _default_collab_send
     ids_disp = ", ".join(f"#{i}" for i in tids)
-    try:
-        delivery = sender(fp, target_agent, brief)
-    except Exception as e:
-        raise TicketError(f"failed to deliver ticket {ids_disp} to {tr} ({target_agent}): {e}") from e
+    delivery = None
+    for k, part in enumerate(parts):
+        try:
+            delivery = sender(fp, target_agent, part)
+        except Exception as e:
+            sent_lbl = f"; part {k + 1}/{len(parts)} failed after {k} delivered" if len(parts) > 1 else ""
+            raise TicketError(
+                f"failed to deliver ticket {ids_disp} to {tr} ({target_agent}){sent_lbl}: {e}. "
+                f"Nothing was logged; re-run the same dispatch to send the brief again"
+            ) from e
 
     # Show "waiting for SWE" badge + toast only if an explicit legacy QA split exists; clear once QA receives work.
     if tr == "swe":
@@ -3598,7 +3687,8 @@ def dispatch_ticket(
         "target_agent": f"@{target_agent.lstrip('@')}" if not target_agent.startswith("%") else target_agent,
         "spawned": spawned_info.get("spawned") if spawned_info else {},
         "delivery": str(delivery) if delivery is not None else "sent",
-        "brief": brief,
+        "brief": "\n\n".join(parts),
+        "parts": len(parts),
     }
 
 

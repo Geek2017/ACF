@@ -579,6 +579,7 @@ def main(argv):
             ids_lbl = ",".join(f"#{i}" for i in (res.get("ticket_ids") or [res["ticket_id"]]))
             _out(res, as_json, lambda d: print(
                 f"Dispatched {ids_lbl} -> {d['target_role'].upper()} {d['target_agent']} ({d['target_pane']})"
+                + (f" in {d['parts']} messages" if d.get("parts", 1) > 1 else "")
             ))
             if notify:
                 _notify_tmux(f"Dispatched {ids_lbl} -> {res['target_role'].upper()} {res['target_agent']}", 3000)

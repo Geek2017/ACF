@@ -1583,11 +1583,11 @@ env_own = dict(os.environ, AFC_TICKETS_NO_NOTIFY="1", TMUX_PANE="%9")
 p_own = subprocess.run([tk_bin, "--cwd", proj_u, "--db", ddb, "qa-pass", str(tu["id"])], capture_output=True, text=True, env=env_own)
 assert p_own.returncode == 1 and "self-QA refused" in p_own.stderr, f"expected pane self-QA refusal: rc={p_own.returncode} err={p_own.stderr}"
 
-# 4. Empty spec fallback defaults to claude:opus (not agy:carbon), >20 batch brief marks overflow, and CLI spawn --ticket accepts space-separated IDs
+# 4. Empty spec fallback defaults to claude:opus (not agy:carbon), a 23-ticket brief keeps every ID, and CLI spawn --ticket accepts space-separated IDs
 assert tickets.describe_role_model_spec("")["spec"] == "claude:opus"
 big_batch = [{"id": i, "lane": "auto", "size": "normal", "title": f"Task {i}", "accept": "ok"} for i in range(1, 24)]
 big_brief = tickets._build_batch_ticket_brief(big_batch, "swe", pane_id="%2", agent="swe")
-assert "+3 more; run `afc-ticket list`" in big_brief, big_brief
+assert all(f"- #{i} (" in big_brief for i in range(1, 24)) and "more; run" not in big_brief, big_brief
 import importlib.machinery, importlib.util
 _loader = importlib.machinery.SourceFileLoader("afc_ticket_cli", tk_bin)
 _spec = importlib.util.spec_from_loader("afc_ticket_cli", _loader)
@@ -1870,6 +1870,118 @@ PY
 )
 [[ "$sev_ok" == "OK" ]] \
   && ok "Ticket severity (add --severity, severity set/clear, list filter, briefs, Alt+B order + tags, v6->v7 migration) works" || bad "ticket severity" "$sev_ok"
+
+budget_ok=$(AFC_TICKETS_NO_NOTIFY=1 python3 -I - "$LIB" "$T" <<'PY' 2>&1
+import os, subprocess, sys
+lib, tmp = sys.argv[1:3]
+sys.path.insert(0, lib)
+import collab, tickets
+
+LIMIT = tickets.BRIEF_MAX
+assert LIMIT == collab.MSG_MAX, (LIMIT, collab.MSG_MAX)
+
+def mk(i, grp="QA-2026-12-15", title_len=43, acc_len=175, **kw):
+    t = {"id": i, "lane": "auto", "size": "normal", "severity": "high", "group_name": grp,
+         "title": (f"T{i} " + "x" * title_len)[:title_len], "accept": ("a" * acc_len), "repro": "", "status": "ready"}
+    t.update(kw)
+    return t
+
+def check_parts(parts, ids, grp=None):
+    rows = []
+    for p in parts:
+        flat = collab._flat(p)                       # the real collab limit check: raises when too long
+        assert len(flat) <= LIMIT and tickets._flat_len(p) == len(flat), (len(flat), tickets._flat_len(p))
+        if grp:
+            assert f"[Group: {grp}]" in p.split("\n")[0], p
+        rows += [ln for ln in p.split("\n") if ln.startswith("- #")]
+    got = [int(r[3:].split()[0]) for r in rows]
+    assert got == ids, (got, ids)               # every ID once, in order, split only between rows
+
+NOTE = "Main tree is live; own worktree per ticket. " * 6
+
+# 1. Reproduce: five 43-char titles with 175-char Accept text and a Lead note were over the limit in one message
+five = [mk(i) for i in range(1, 6)]
+p5 = tickets._ticket_brief_parts(five, "swe", pane_id="%31", agent="mole", note=NOTE)
+whole = tickets._batch_text(5, [(t, tickets._batch_line(t, False, False)) for t in five],
+                            " [Group: QA-2026-12-15]", NOTE, "@mole", "%31", False)
+assert tickets._flat_len(whole) > LIMIT, tickets._flat_len(whole)
+check_parts(p5, [1, 2, 3, 4, 5], "QA-2026-12-15")
+assert "Lead note:" in p5[0]
+
+# 2. Four tickets fit whole: one message, full rows with Accept text
+p4 = tickets._ticket_brief_parts([mk(i) for i in range(1, 5)], "swe", pane_id="%31", agent="mole")
+assert len(p4) == 1 and p4[0].count("| Accept: ") == 4 and "PART" not in p4[0], p4
+check_parts(p4, [1, 2, 3, 4], "QA-2026-12-15")
+
+# 3. Twenty-one tickets with a note: PART k/n messages, note only in part 1, compact rows, every ID kept
+p21 = tickets._ticket_brief_parts([mk(i, title_len=90) for i in range(1, 22)], "swe", pane_id="%31", agent="mole", note=NOTE)
+assert len(p21) >= 2, len(p21)
+check_parts(p21, list(range(1, 22)), "QA-2026-12-15")
+for k, p in enumerate(p21):
+    assert f"PART {k + 1}/{len(p21)}" in p.split("\n")[0] and "BATCH 21 TICKETS" in p, p.split("\n")[0]
+    assert ("Lead note:" in p) == (k == 0)
+    assert "afc-ticket show <id>" in p and "| Accept:" not in p
+    assert "afc-ticket claim <id> --owner @mole --pane %31" in p
+
+# 4. Mixed groups keep each row's group tag in every part
+mixed = [mk(i, grp=("Auth" if i % 2 else "Billing"), title_len=90) for i in range(1, 22)]
+pm = tickets._ticket_brief_parts(mixed, "swe", pane_id="%31", agent="mole")
+check_parts(pm, list(range(1, 22)))
+rows = [ln for p in pm for ln in p.split("\n") if ln.startswith("- #")]
+assert all(("[Auth]" in r) != ("[Billing]" in r) for r in rows), rows
+
+# 5. One long ticket for every role: trimmed to one message, points to afc-ticket show
+long_t = mk(7, title_len=400, acc_len=600, repro="r" * 400, status="qa")
+for role in ("swe", "qa", "lead"):
+    pl = tickets._ticket_brief_parts([long_t], role, pane_id="%31", agent="mole", note="n" * 400)
+    assert len(pl) == 1 and len(collab._flat(pl[0])) <= LIMIT, (role, tickets._flat_len(pl[0]))
+    assert "#7" in pl[0] and ("afc-ticket show 7" in pl[0] or tickets._flat_len(
+        tickets._build_ticket_brief(long_t, role, pane_id="%31", agent="mole", note="n" * 400)) <= LIMIT), (role, pl[0])
+    if role == "swe":     # accept 600 + repro 400 + note 300 + a 400-char title: must be trimmed
+        assert "afc-ticket show 7" in pl[0] and "Repro/Fix:" in pl[0] and "Lead note:" in pl[0], pl[0]
+short_t = mk(8, acc_len=50)
+assert tickets._ticket_brief_parts([short_t], "swe") == [tickets._build_ticket_brief(short_t, "swe")]
+
+# 6. Dispatch sends each part; a failed part raises, logs nothing, and the same dispatch can be re-run
+proj = os.path.join(tmp, "budget-proj")
+os.makedirs(proj, exist_ok=True)
+subprocess.run(["git", "-C", proj, "init", "-q"], check=True)
+ddb = os.path.join(tmp, "budget.db")
+tickets.set_enabled(proj, True, actor="user", db=ddb)
+tickets.assign_lead(proj, "@duck", pane="%26", actor="user", db=ddb)
+ids = [tickets.add_ticket(proj, f"Budget card {i} " + "y" * 60, size="normal", lane="auto", accept="z" * 175,
+                          actor="@duck", role="lead", group="QA", db=ddb)["id"] for i in range(21)]
+panes = [{"pane_id": "%26", "role": "lead", "agent": "duck"}, {"pane_id": "%31", "role": "swe", "agent": "mole"}]
+def fake_tmux(args, timeout=5):
+    if args[0] == "list-panes":
+        return 0, "\n".join(f"{p['pane_id']}\t@1\t1\t{p['role']}\t{p['agent']}\t{proj}" for p in panes), ""
+    return 0, "", ""
+sent = []
+def flaky(fp, tgt, body):
+    if len(sent) == 1:
+        raise RuntimeError("pane busy")
+    sent.append(body)
+    return "queued"
+try:
+    tickets.dispatch_ticket(proj, ids, target_role="swe", from_pane="%26", actor="@duck", role="lead",
+                            tmux_runner=fake_tmux, collab_sender=flaky, db=ddb)
+    raise AssertionError("dispatch should fail on part 2")
+except tickets.TicketError as e:
+    assert "part 2/" in str(e) and "after 1 delivered" in str(e) and "re-run the same dispatch" in str(e), str(e)
+def n_dispatch_events():
+    return sum(1 for i in ids for ev in tickets.list_events(proj, ticket_id=i, db=ddb) if ev["event"] == "dispatch")
+assert n_dispatch_events() == 0
+ok_sent = []
+res = tickets.dispatch_ticket(proj, ids, target_role="swe", from_pane="%26", actor="@duck", role="lead",
+                              tmux_runner=fake_tmux, collab_sender=lambda fp, tgt, body: ok_sent.append(body) or "queued", db=ddb)
+assert res["parts"] == len(ok_sent) >= 2 and res["count"] == 21, (res["parts"], len(ok_sent))
+check_parts(ok_sent, ids, "QA")
+assert n_dispatch_events() == 21
+print("OK")
+PY
+)
+[[ "$budget_ok" == "OK" ]] \
+  && ok "Ticket briefs fit one collab message (4/5/21 tickets, long single, mixed groups, failed part + re-run)" || bad "brief budget" "$budget_ok"
 
 echo
 echo "$pass passed, $fail failed"
