@@ -68,6 +68,33 @@ check "broken Python syntax blocks commit" \
   '[[ $py_rc -ne 0 && "$py_fail" == *"python syntax failed"* ]]' "rc=$py_rc $py_fail"
 git -C "$R" reset -q HEAD lib/afc/budget.py && git -C "$R" checkout -q -- lib/afc/budget.py
 
+# Each staged shell script gets its own bash -n, so a broken file in any position fails the gate.
+# Names hold spaces; git lists them a, b, c, so case k puts the broken file at position k.
+mkdir -p "$R/sh"
+sh_names=("a one.sh" "b two.sh" "c three.sh")
+sh_stage() {  # $1 = index of the broken file (0-2), or -1 for all valid
+  local i
+  for i in 0 1 2; do
+    if (( i == $1 )); then printf 'if then\n' > "$R/sh/${sh_names[$i]}"
+    else printf '#!/usr/bin/env bash\necho ok\n' > "$R/sh/${sh_names[$i]}"; fi
+  done
+  git -C "$R" add sh
+}
+sh_reset() { git -C "$R" rm -rq --cached sh >/dev/null 2>&1; rm -rf "$R/sh"; mkdir -p "$R/sh"; }
+sh_stage -1
+sh_ok=$(bash "$R/_tools/test-all.sh" --staged --fast 2>&1); sh_ok_rc=$?
+check "three valid shell scripts pass bash -n" \
+  '[[ $sh_ok_rc -eq 0 && "$sh_ok" == *"bash -n passed (3 file(s))"* ]]' "rc=$sh_ok_rc $sh_ok"
+sh_reset
+for k in 0 1 2; do
+  sh_stage "$k"
+  sh_out=$(bash "$R/_tools/test-all.sh" --staged --fast 2>&1); sh_rc=$?
+  check "broken shell script at position $((k + 1)) of 3 fails the gate and is named" \
+    '[[ $sh_rc -ne 0 && "$sh_out" == *"bash -n failed in 1 of 3 file(s): sh/${sh_names[$k]}"* ]]' "rc=$sh_rc $sh_out"
+  sh_reset
+done
+rm -rf "$R/sh"
+
 printf 'KEY = "ghp_1234567890abcdefghij123456"\n' >> "$R/lib/afc/budget.py"
 git -C "$R" add lib/afc/budget.py
 sec_fail=$(git -C "$R" commit -m "leaked token" 2>&1); sec_rc=$?

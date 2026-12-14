@@ -314,11 +314,18 @@ else
 fi
 
 if (( ${#sh_files[@]} > 0 )); then
-  sh_err=$(bash -n "${sh_files[@]}" 2>&1); sh_rc=$?
-  if (( sh_rc == 0 )); then
+  # One bash -n per file: with several paths, bash parses only the first and treats the rest as args.
+  sh_err=""; sh_bad=()
+  for f in "${sh_files[@]}"; do
+    if ! f_err=$(bash -n -- "$f" 2>&1); then
+      sh_bad+=("${f#"$HERE"/}")
+      sh_err+="$f_err"$'\n'
+    fi
+  done
+  if (( ${#sh_bad[@]} == 0 )); then
     ok "bash -n passed (${#sh_files[@]} file(s))"
   else
-    bad "bash -n failed" "$(echo "$sh_err" | head -n 4 | tr '\n' ' ')"
+    bad "bash -n failed in ${#sh_bad[@]} of ${#sh_files[@]} file(s): ${sh_bad[*]}" "$(echo "$sh_err" | head -n 4 | tr '\n' ' ')"
   fi
 else
   ok "bash -n skipped (0 shell files changed)"
