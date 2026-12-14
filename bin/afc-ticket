@@ -19,11 +19,14 @@ Usage:
   afc-ticket role-menu <client> <pane_id> <pane_pid> <cwd>         open Alt+R role popup menu
   afc-ticket board-menu <client> <pane_id> <cwd>                   open Alt+B ticket board / jump popup
   afc-ticket add "<title>" [--size trivial|normal|risky] [--lane ui|auto] [--group NAME]
-                 [--accept "..."] [--depends-on ID[,ID]] [--assignee DEV] [--actor A] [--role lead|user]
+                 [--severity critical|high|medium|low] [--accept "..."] [--depends-on ID[,ID]]
+                 [--assignee DEV] [--actor A] [--role lead|user]
+  afc-ticket severity <id...> <critical|high|medium|low> | <id...> --clear [--actor A] [--role lead|user]
+                                                                   set or clear ticket severity (aliases: P0-P3)
   afc-ticket group <id...> <name> | <id...> --to <name> | <id...> --clear [--actor A] [--role lead|user]
   afc-ticket groups [--all] [--json]                               show progress summary for named groups and individual tickets
   afc-ticket assign <id...> <dev> | <id...> --clear [--actor A] [--role lead|user]
-  afc-ticket list [--status S] [--assignee DEV] [--group NAME | --individual] [--json]
+  afc-ticket list [--status S] [--assignee DEV] [--group NAME | --individual] [--severity LEVEL|unset] [--json]
   afc-ticket show <id> [--json]
   afc-ticket status [--json]
   afc-ticket events [<id>] [--limit N] [--json]
@@ -93,8 +96,9 @@ def _fmt_ticket(t):
     own = t.get("owner") or "-"
     asg = t.get("assignee") or "-"
     grp = t.get("group_name") or "-"
+    sev = t.get("severity") or "-"
     return (
-        f"#{t['id']:<4} [{t['status']:<9}] {t['lane']:<4} {t['size']:<7} "
+        f"#{t['id']:<4} [{t['status']:<9}] {t['lane']:<4} {t['size']:<7} sev={sev:<8} "
         f"grp={grp:<12} to={asg:<10} owner={own:<10} b={t['bounces']}/2 g={t['gate_runs']}/3 deps={deps:<6} {t['title']}"
     )
 
@@ -284,6 +288,7 @@ def _build_parser():
     sp_add.add_argument("--size", default="normal")
     sp_add.add_argument("--lane", default="auto")
     sp_add.add_argument("--group", "--epic", dest="group", default="")
+    sp_add.add_argument("--severity", "--sev", dest="severity", default="")
     sp_add.add_argument("--accept", default="")
     sp_add.add_argument("--depends-on", action="append", default=[])
     sp_add.add_argument("--assignee", "--dev", dest="assignee", default="")
@@ -300,6 +305,12 @@ def _build_parser():
     sp_grps = sub.add_parser("groups", parents=[common])
     sp_grps.add_argument("--all", action="store_true", dest="include_cancelled")
 
+    sp_sev = sub.add_parser("severity", parents=[common])
+    sp_sev.add_argument("items", nargs="+")
+    sp_sev.add_argument("--clear", "--unset", action="store_true", dest="clear")
+    sp_sev.add_argument("--actor", default="")
+    sp_sev.add_argument("--role", default="lead")
+
     sp_asg = sub.add_parser("assign", parents=[common])
     sp_asg.add_argument("items", nargs="+")
     sp_asg.add_argument("--to", "--assignee", "--dev", dest="to_dev", default="")
@@ -312,6 +323,7 @@ def _build_parser():
     sp_list.add_argument("--assignee", "--dev", dest="assignee", default=None)
     sp_list.add_argument("--group", "--epic", dest="group", default=None)
     sp_list.add_argument("--individual", "--ungrouped", action="store_true", dest="individual")
+    sp_list.add_argument("--severity", "--sev", dest="severity", default=None)
 
     sp_show = sub.add_parser("show", parents=[common])
     sp_show.add_argument("id", type=int)
@@ -652,9 +664,33 @@ def main(argv):
             res = tickets.add_ticket(
                 cwd, ns.title, size=ns.size, lane=ns.lane, accept=ns.accept,
                 depends_on=_parse_deps(ns.depends_on), assignee=ns.assignee,
-                group=ns.group, actor=act, role=ns.role, db=db,
+                group=ns.group, severity=ns.severity, actor=act, role=ns.role, db=db,
             )
             _out(res, as_json, lambda d: print(_fmt_ticket(d)))
+        elif cmd == "severity":
+            act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
+            usage = "usage: afc-ticket severity <id...> <critical|high|medium|low> | <id...> --clear"
+            raw_items = list(ns.items or [])
+            if ns.clear:
+                sev_val = ""
+                id_tokens = raw_items
+            else:
+                if len(raw_items) < 2 or not raw_items[-1].strip():
+                    raise tickets.TicketError(f"severity requires <id...> <level> ({usage})")
+                sev_val = raw_items[-1]
+                id_tokens = raw_items[:-1]
+            tids = _parse_ticket_ids(id_tokens, usage)
+            results = [
+                tickets.set_ticket_severity(cwd, tid, severity=sev_val, actor=act, role=ns.role, db=db)
+                for tid in tids
+            ]
+            if len(results) == 1:
+                _out(results[0], as_json, lambda d: print(_fmt_ticket(d)))
+            else:
+                _out(results, as_json, lambda rs: print("\n".join(_fmt_ticket(d) for d in rs)))
+            if notify:
+                lbl = ", ".join(f"#{d['id']}" for d in results)
+                _notify_tmux(f"Severity {lbl} -> {results[0].get('severity') or '(unset)'}", 3000)
         elif cmd == "group":
             act = _infer_lead_actor(cwd, ns.actor, ns.role, db=db)
             usage = "usage: afc-ticket group <id...> <name> | --to <name> | --clear"
@@ -717,13 +753,13 @@ def main(argv):
         elif cmd == "list":
             rows = tickets.list_tickets(
                 cwd, status=ns.status, assignee=ns.assignee,
-                group=ns.group, individual=bool(ns.individual), db=db,
+                group=ns.group, individual=bool(ns.individual), severity=ns.severity, db=db,
             )
             def _fmt_list(rs):
                 if not rs:
                     print("(no tickets)")
                     return
-                if not ns.status and not ns.assignee and not ns.group and not ns.individual:
+                if not ns.status and not ns.assignee and not ns.group and not ns.individual and not ns.severity:
                     gdata = tickets.list_groups(cwd, db=db)
                     if gdata.get("groups"):
                         print(f"Groups: {_fmt_groups_line(gdata['groups'], gdata['individual'])}")
@@ -734,11 +770,12 @@ def main(argv):
             _out(res, as_json, lambda d: print(json.dumps(d, indent=2, ensure_ascii=False)))
             if notify:
                 grp = f" [{res['group_name']}]" if res.get("group_name") else ""
+                sev = f" sev={res['severity']}" if res.get("severity") else ""
                 asg = f" to={res['assignee']}" if res.get("assignee") else ""
                 own = f" owner={res['owner']}" if res.get("owner") else ""
                 deps = f" deps={','.join('#' + str(x) for x in res['depends_on'])}" if res.get("depends_on") else ""
                 _notify_tmux(
-                    f"#{res['id']} [{res['status']}]{grp}{asg} {res['lane']}/{res['size']}{own}{deps}: {res['title'][:64]}",
+                    f"#{res['id']} [{res['status']}]{sev}{grp}{asg} {res['lane']}/{res['size']}{own}{deps}: {res['title'][:64]}",
                     5000,
                 )
         elif cmd == "status":

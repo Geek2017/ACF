@@ -77,8 +77,8 @@ ver = c.execute('PRAGMA user_version').fetchone()[0]
 jm = c.execute('PRAGMA journal_mode').fetchone()[0]
 print(f'ok ver={ver} jm={jm}')
 ")
-[[ "$out" == *"ok ver=6 jm=wal"* ]] \
-  && ok "schema user_version=6, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
+[[ "$out" == *"ok ver=7 jm=wal"* ]] \
+  && ok "schema user_version=7, WAL mode active, and git worktree maps to main project root" || bad "schema/wt" "$out"
 
 echo "2. Project ON/OFF toggle"
 tk off >/dev/null
@@ -796,8 +796,9 @@ c.close()
 cfg = tickets.get_project_config('$REPO', db=p)
 assert cfg['sec_targets'] == [] and cfg['auto_approve'] is False
 c2 = sqlite3.connect(p)
-assert c2.execute('PRAGMA user_version').fetchone()[0] == 6
+assert c2.execute('PRAGMA user_version').fetchone()[0] == 7
 assert 'group_name' in [r[1] for r in c2.execute('PRAGMA table_info(tickets)').fetchall()]
+assert 'severity' in [r[1] for r in c2.execute('PRAGMA table_info(tickets)').fetchall()]
 print('OK')
 " 2>&1)
 [[ "$mig_ok" == "OK" ]] \
@@ -1749,7 +1750,7 @@ c5.close()
 legacy = tickets.list_tickets(proj, db=v5p)
 assert len(legacy) == 1 and legacy[0]["group_name"] == ""
 c6 = sqlite3.connect(v5p)
-assert c6.execute("PRAGMA user_version").fetchone()[0] == 6
+assert c6.execute("PRAGMA user_version").fetchone()[0] == tickets.SCHEMA_VERSION
 c6.close()
 
 print("OK")
@@ -1757,6 +1758,118 @@ PY
 )
 [[ "$grp_ok" == "OK" ]] \
   && ok "Ticket grouping (--group, group/groups, dispatch/spawn/move/cancel --group), individual ticketing, Alt+B badges/progress, and v5->v6 migration work" || bad "ticket grouping" "$grp_ok"
+
+# Regression: Ticket Severity (add --severity, severity command, list filter, briefs, Alt+B board order/tags, v6 -> v7 migration)
+sev_ok=$(AFC_TICKETS_NO_NOTIFY=1 python3 -I - "$LIB" "$TICKET" "$T" <<'PY' 2>&1
+import json, os, sqlite3, subprocess, sys
+lib, tk_bin, tmp = sys.argv[1:4]
+sys.path.insert(0, lib)
+import tickets
+
+proj = os.path.join(tmp, "sev-proj")
+os.makedirs(proj, exist_ok=True)
+ddb = os.path.join(tmp, "sev.db")
+subprocess.run(["git", "-C", proj, "init", "-q"], check=True)
+
+def cli(*args, expect_rc=0):
+    p = subprocess.run([tk_bin, "--cwd", proj, "--db", ddb, *args], capture_output=True, text=True)
+    assert p.returncode == expect_rc, f"args={args} rc={p.returncode} out={p.stdout} err={p.stderr}"
+    return p.stdout, p.stderr
+
+def sev_of(tid):
+    return tickets.get_ticket(proj, tid, db=ddb)["severity"]
+
+tickets.assign_lead(proj, "@lead", pane="%1", actor="user", db=ddb)
+
+# 1. add: level stored, P0-P3 alias and case normalized, omitted = unset, invalid level refused with nothing written
+t_hi = json.loads(cli("add", "Data loss on import", "--severity", "high", "--accept", "ok", "--actor", "@lead", "--json")[0])
+t_cr = json.loads(cli("add", "Auth bypass", "--severity", "P0", "--accept", "ok", "--actor", "@lead", "--json")[0])
+t_lo = json.loads(cli("add", "Typo", "--sev", "LOW", "--size", "trivial", "--actor", "@lead", "--json")[0])
+t_un = json.loads(cli("add", "Unrated", "--size", "trivial", "--actor", "@lead", "--json")[0])
+assert [t["severity"] for t in (t_hi, t_cr, t_lo, t_un)] == ["high", "critical", "low", ""]
+_, err_bad = cli("add", "Bad sev", "--severity", "urgent", "--size", "trivial", "--actor", "@lead", expect_rc=1)
+assert "invalid severity 'urgent'" in err_bad and "critical, high, medium, low" in err_bad, err_bad
+assert len(tickets.list_tickets(proj, db=ddb)) == 4
+assert any("severity=high" in e["detail"] for e in tickets.list_events(proj, ticket_id=t_hi["id"], db=ddb))
+
+# 2. list: text line shows the level, filter by level / alias / unset, invalid filter refused
+txt = cli("list")[0]
+assert "sev=high" in txt and "sev=critical" in txt and "sev=low" in txt and "sev=-" in txt, txt
+assert [r["id"] for r in json.loads(cli("list", "--severity", "high", "--json")[0])] == [t_hi["id"]]
+assert [r["id"] for r in json.loads(cli("list", "--severity", "p0", "--json")[0])] == [t_cr["id"]]
+assert [r["id"] for r in json.loads(cli("list", "--severity", "unset", "--json")[0])] == [t_un["id"]]
+_, err_flt = cli("list", "--severity", "nope", expect_rc=1)
+assert "invalid severity 'nope'" in err_flt, err_flt
+
+# 3. severity command: several ids at once, alias, clear, one event per change
+cli("severity", str(t_lo["id"]), str(t_un["id"]), "medium", "--actor", "@lead")
+assert sev_of(t_lo["id"]) == "medium" and sev_of(t_un["id"]) == "medium"
+cli("severity", str(t_un["id"]), "P1", "--actor", "@lead")
+assert sev_of(t_un["id"]) == "high"
+cli("severity", str(t_un["id"]), "--clear", "--actor", "@lead")
+assert sev_of(t_un["id"]) == ""
+sev_events = [e for e in tickets.list_events(proj, ticket_id=t_un["id"], db=ddb) if e["event"] == "severity"]
+assert [(e["from_status"], e["to_status"]) for e in sev_events] == [("", "medium"), ("medium", "high"), ("high", "")], sev_events
+
+# Failure paths: invalid level, level missing (1 id / 2 ids), unknown ticket, SWE role; none of them writes
+_, e_lvl = cli("severity", str(t_hi["id"]), "urgent", "--actor", "@lead", expect_rc=1)
+assert "invalid severity 'urgent'" in e_lvl, e_lvl
+_, e_one = cli("severity", str(t_hi["id"]), "--actor", "@lead", expect_rc=1)
+assert "severity requires <id...> <level>" in e_one, e_one
+_, e_two = cli("severity", str(t_hi["id"]), str(t_cr["id"]), "--actor", "@lead", expect_rc=1)
+assert "invalid severity" in e_two, e_two
+_, e_404 = cli("severity", "9999", "low", "--actor", "@lead", expect_rc=1)
+assert "ticket #9999 not found" in e_404, e_404
+_, e_swe = cli("severity", str(t_hi["id"]), "low", "--actor", "@swe", "--role", "swe", expect_rc=1)
+assert "not allowed" in e_swe, e_swe
+assert sev_of(t_hi["id"]) == "high" and sev_of(t_cr["id"]) == "critical"
+
+# 4. Briefs carry the level for every role (single + batch); an unset ticket adds no severity text
+t_un = tickets.get_ticket(proj, t_un["id"], db=ddb)
+assert "Severity: high" in tickets._build_ticket_brief(t_hi, "swe", pane_id="%2", agent="swe")
+assert "Severity: critical" in tickets._build_ticket_brief(t_cr, "qa", pane_id="%3", agent="qa")
+assert "Severity: critical" in tickets._build_ticket_brief(t_cr, "lead", pane_id="%1", agent="lead")
+assert "Severity" not in tickets._build_ticket_brief(t_un, "swe", pane_id="%2", agent="swe")
+bb = tickets._build_batch_ticket_brief([t_hi, t_cr, t_un], "swe", pane_id="%2", agent="swe")
+assert f"#{t_hi['id']} (auto/normal) sev=high Data loss" in bb, bb
+assert f"#{t_cr['id']} (auto/normal) sev=critical Auth bypass" in bb, bb
+assert f"#{t_un['id']} (auto/trivial) Unrated" in bb, bb
+
+# 5. Alt+B board: most severe first inside one status (unset last), one tag per rated card
+bm = tickets.build_board_menu_args("c1", "%1", proj, db=ddb)
+cards = [x for x in bm if "##" in x and "[ready]" in x]
+assert [int(x.split("##")[1].split()[0]) for x in cards] == [t_cr["id"], t_hi["id"], t_lo["id"], t_un["id"]], cards
+assert "[CRIT]" in cards[0] and "[HIGH]" in cards[1] and "[MED]" in cards[2], cards
+assert not any(tag in cards[3] for tag in ("[CRIT]", "[HIGH]", "[MED]", "[LOW]")), cards[3]
+
+# 6. In-place v6 -> v7 migration keeps existing tickets, leaves them unset, and accepts a level afterwards
+v6p = os.path.join(tmp, "v6.db")
+v6_stmts = [s.replace("        severity TEXT NOT NULL DEFAULT '',\n", "") for s in tickets._SCHEMA_STMTS]
+assert not any("severity" in s for s in v6_stmts)
+c6 = sqlite3.connect(v6p)
+for stmt in v6_stmts:
+    c6.execute(stmt)
+root = tickets.project_root(proj)
+c6.execute("INSERT INTO project_config (project, enabled, updated_at) VALUES (?, 1, 1)", (root,))
+c6.execute(
+    "INSERT INTO tickets (project, title, size, lane, status, group_name, created_at, updated_at) "
+    "VALUES (?, 'Legacy card', 'trivial', 'auto', 'ready', 'Old', 1, 1)", (root,),
+)
+c6.execute("PRAGMA user_version = 6")
+c6.commit()
+c6.close()
+legacy = tickets.list_tickets(proj, db=v6p)
+assert len(legacy) == 1 and legacy[0]["severity"] == "" and legacy[0]["group_name"] == "Old", legacy
+c7 = sqlite3.connect(v6p)
+assert c7.execute("PRAGMA user_version").fetchone()[0] == 7
+c7.close()
+assert tickets.set_ticket_severity(proj, legacy[0]["id"], severity="low", actor="user", role="user", db=v6p)["severity"] == "low"
+
+print("OK")
+PY
+)
+[[ "$sev_ok" == "OK" ]] \
+  && ok "Ticket severity (add --severity, severity set/clear, list filter, briefs, Alt+B order + tags, v6->v7 migration) works" || bad "ticket severity" "$sev_ok"
 
 echo
 echo "$pass passed, $fail failed"

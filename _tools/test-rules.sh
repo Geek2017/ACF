@@ -935,7 +935,7 @@ TKDB="$T/role-tickets.db"
 rules mode --global plan-execute on >/dev/null
 out=$(AFC_TICKETS_DB="$TKDB" AFC_PANE_ROLE=lead hook claude prompt "{\"session_id\":\"rl1\",\"cwd\":\"$OG\",\"prompt\":\"scope feature\"}")
 ctx=$(j '["hookSpecificOutput"]["additionalContext"]' "$out")
-[[ "$ctx" == *"Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]"* && "$ctx" == *"--group <name>"* && "$ctx" == *"standalone individual"* && "$ctx" == *"Ticket in bite-sized chunks"* && "$ctx" == *"numbered step-by-step list of small tickets"* && "$ctx" == *"never file 1 big catch-all ticket"* && "$ctx" == *"Delegate implementation to Sr. SWE"* && "$ctx" == *"security/vulnerabilities"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* \
+[[ "$ctx" == *"Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]"* && "$ctx" == *"--severity critical|high|medium|low"* && "$ctx" == *"--group <name>"* && "$ctx" == *"standalone individual"* && "$ctx" == *"Ticket in bite-sized chunks"* && "$ctx" == *"numbered step-by-step list of small tickets"* && "$ctx" == *"never file 1 big catch-all ticket"* && "$ctx" == *"Delegate implementation to Sr. SWE"* && "$ctx" == *"security/vulnerabilities"* && "$ctx" == *"afc-ticket spawn"* && "$ctx" == *"Plan-Execute [on]"* \
    && "$ctx" != *"1 Batch GO"* && "$ctx" != *"Dev Roster [UNSET — ASK USER]"* ]] \
   && ok "role=lead injects Architecture/Planning/Ticketing/Orchestration/QA/SecOps + grouping + Sr. SWE delegation (no GO stall, no unset dev-roster nag)" || bad "role lead" "$ctx"
 

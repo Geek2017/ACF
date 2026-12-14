@@ -176,7 +176,7 @@ ROLE_PROMPTS = {
     "lead": (
         "Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]: Partner with PO (user) + Sr. SWE "
         "(2-pane Pair Mode; no 3rd QA pane). Own architecture, planning, ticketing (`afc-ticket add` with disjoint file "
-        "scopes + --accept; optional `--group <name>` for grouped epics or omit `--group` for standalone individual "
+        "scopes + --accept + `--severity critical|high|medium|low`; optional `--group <name>` for grouped epics or omit `--group` for standalone individual "
         "tickets), fail-closed gate (`set-gate`), orchestration, QA, and security/vulnerability audits. "
         "Ticket in bite-sized chunks: split every request into a numbered step-by-step list of small tickets "
         "(1 concern + 1 verifiable outcome each, specific title, detailed `--accept`); never file 1 big catch-all "

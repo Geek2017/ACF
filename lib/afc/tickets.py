@@ -15,10 +15,13 @@ import sqlite3
 import subprocess
 import time
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 VALID_SIZES = ("trivial", "normal", "risky")
 VALID_LANES = ("ui", "auto")
+VALID_SEVERITIES = ("critical", "high", "medium", "low")   # most severe first; '' on a ticket means unset
+SEVERITY_ALIASES = {"p0": "critical", "p1": "high", "p2": "medium", "p3": "low"}
+SEVERITY_UNSET_ALIASES = frozenset(("unset", "none", "-"))
 VALID_STATUSES = ("ready", "doing", "qa", "passed", "wait_user", "blocked", "done", "cancelled")
 STATUS_ALIASES = {
     "open": "ready",
@@ -385,6 +388,7 @@ _SCHEMA_STMTS = (
         sec_notes TEXT NOT NULL DEFAULT '',
         assignee TEXT NOT NULL DEFAULT '',
         group_name TEXT NOT NULL DEFAULT '',
+        severity TEXT NOT NULL DEFAULT '',
         test_baseline TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
         created_at REAL NOT NULL,
@@ -439,6 +443,8 @@ def _init_schema(conn):
             if ver < 6:
                 conn.execute("ALTER TABLE tickets ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_proj_group ON tickets(project, group_name)")
+            if ver < 7:
+                conn.execute("ALTER TABLE tickets ADD COLUMN severity TEXT NOT NULL DEFAULT ''")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
@@ -1039,6 +1045,20 @@ def _clean_group_name(raw, required=False):
     return val
 
 
+def _clean_severity(raw, required=False):
+    """Normalize a ticket severity (critical|high|medium|low, or alias P0-P3); '' means unset."""
+    val = str(raw or "").strip().lower()
+    val = SEVERITY_ALIASES.get(val, val)
+    if val in VALID_SEVERITIES:
+        return val
+    valid_lbl = f"valid: {', '.join(VALID_SEVERITIES)}; aliases: P0-P3"
+    if not val:
+        if required:
+            raise TicketError(f"severity is required ({valid_lbl})")
+        return ""
+    raise TicketError(f"invalid severity '{raw}' ({valid_lbl})")
+
+
 def set_devs(cwd, devs=None, clear=False, actor="", role="lead", db=None):
     """Configure per-project dev roster (1 dev = solo auto-assign; multi-dev = explicit card assignees)."""
     proj = project_root(cwd)
@@ -1226,7 +1246,8 @@ def handoff_lead(cwd, to_agent, pane="", note="", actor="", db=None):
 
 # ---- Ticket CRUD & State Transitions ------------------------------------------------------------
 
-def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=None, assignee="", group="", actor="", role="lead", db=None):
+def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=None, assignee="", group="",
+               severity="", actor="", role="lead", db=None):
     proj = project_root(cwd)
     clean_title = (title or "").strip()
     if not clean_title:
@@ -1242,6 +1263,7 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
         raise TicketError(f"--accept criteria is required for {sz} tickets")
     clean_assignee = _clean_dev_name(assignee, required=False)
     clean_group = _clean_group_name(group, required=False)
+    clean_sev = _clean_severity(severity, required=False)
     r = _require_role(role, ("lead", "user"))
 
     deps = []
@@ -1280,14 +1302,18 @@ def add_ticket(cwd, title, size="normal", lane="auto", accept="", depends_on=Non
                 """
                 INSERT INTO tickets (
                     project, title, size, lane, status, accept, depends_on,
-                    assignee, group_name, created_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?)
+                    assignee, group_name, severity, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (proj, clean_title, sz, ln, acc, json.dumps(deps), clean_assignee, clean_group, actor or "", now, now),
+                (
+                    proj, clean_title, sz, ln, acc, json.dumps(deps), clean_assignee, clean_group, clean_sev,
+                    actor or "", now, now,
+                ),
             )
             tid = cur.lastrowid
             ev_detail = (
                 f"size={sz} lane={ln}"
+                + (f" severity={clean_sev}" if clean_sev else "")
                 + (f" group={clean_group}" if clean_group else "")
                 + (f" assignee={clean_assignee}" if clean_assignee else "")
             )
@@ -1339,6 +1365,42 @@ def set_ticket_group(cwd, ticket_id, group="", actor="", role="lead", db=None):
             raise
 
 
+def set_ticket_severity(cwd, ticket_id, severity="", actor="", role="lead", db=None):
+    """Set or clear ('' = unset) the severity of a ticket (lead or user; swe/qa refused)."""
+    proj = project_root(cwd)
+    r = _require_role(role, ("lead", "user"))
+    clean_sev = _clean_severity(severity, required=False)
+    now = time.time()
+    with _connect(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cfg = _ensure_project_row(conn, proj, now)
+            _require_enabled(cfg)
+            _require_lead_authority(cfg, r, actor)
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE id = ? AND project = ?", (int(ticket_id), proj)
+            ).fetchone()
+            if row is None:
+                raise TicketError(f"ticket #{ticket_id} not found")
+            prev_sev = row["severity"] or ""
+            conn.execute(
+                "UPDATE tickets SET severity = ?, updated_at = ? WHERE id = ? AND project = ?",
+                (clean_sev, now, int(ticket_id), proj),
+            )
+            _log_event(
+                conn, proj, int(ticket_id), "severity",
+                from_status=prev_sev, to_status=clean_sev,
+                actor=actor, role=r,
+                detail=f"severity={clean_sev or '(unset)'}", now=now,
+            )
+            updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+            conn.execute("COMMIT")
+            return _row_dict(updated)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
 def assign_ticket(cwd, ticket_id, assignee="", actor="", role="lead", db=None):
     """Set or clear the developer/owner assignee label on any ticket card (lead or user; swe/qa refused)."""
     proj = project_root(cwd)
@@ -1375,10 +1437,14 @@ def assign_ticket(cwd, ticket_id, assignee="", actor="", role="lead", db=None):
             raise
 
 
-def list_tickets(cwd, status=None, assignee=None, group=None, individual=False, db=None):
+def list_tickets(cwd, status=None, assignee=None, group=None, individual=False, severity=None, db=None):
     proj = project_root(cwd)
     where = ["project = ?"]
     params = [proj]
+    if severity is not None and str(severity).strip() != "":
+        sev_raw = str(severity).strip()
+        where.append("severity = ?")
+        params.append("" if sev_raw.lower() in SEVERITY_UNSET_ALIASES else _clean_severity(sev_raw, required=True))
     if status:
         st = _normalize_status(status)
         where.append("status = ?")
@@ -3211,10 +3277,14 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     asg_line = f"Assigned to: {asg}" if asg else ""
     grp = (ticket.get("group_name") or "").strip()
     grp_line = f"Group: {grp}" if grp else ""
+    sev = (ticket.get("severity") or "").strip()
+    sev_line = f"Severity: {sev}" if sev else ""
     if target_role == "swe":
         lines = [
             f"[TICKET #{tid} · SR. SWE EXECUTE] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
+        if sev_line:
+            lines.append(sev_line)
         if grp_line:
             lines.append(grp_line)
         if asg_line:
@@ -3236,6 +3306,8 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
         lines = [
             f"[TICKET #{tid} · QA/SEC VERIFY] ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
         ]
+        if sev_line:
+            lines.append(sev_line)
         if grp_line:
             lines.append(grp_line)
         if asg_line:
@@ -3251,6 +3323,8 @@ def _build_ticket_brief(ticket, target_role, pane_id="", agent="", note=""):
     lines = [
         f"[TICKET #{tid} · LEAD UPDATE] status={ticket['status']} ({ticket['lane']}/{ticket['size']}) {ticket['title']}",
     ]
+    if sev_line:
+        lines.append(sev_line)
     if grp_line:
         lines.append(grp_line)
     if asg_line:
@@ -3298,7 +3372,9 @@ def _build_batch_ticket_brief(tickets_list, target_role="swe", pane_id="", agent
         acc_part = f" | Accept: {acc}" if acc else ""
         rep = (t.get("repro") or "").strip().replace("\n", " ")[:120]
         rep_part = f" | Repro: {rep}" if rep else ""
-        lines.append(f"- #{t['id']}{g_part} ({t['lane']}/{t['size']}) {t['title'][:120]}{acc_part}{rep_part}")
+        sv = (t.get("severity") or "").strip()
+        s_part = f" sev={sv}" if sv else ""
+        lines.append(f"- #{t['id']}{g_part} ({t['lane']}/{t['size']}){s_part} {t['title'][:120]}{acc_part}{rep_part}")
     if len(tickets_list) > 20:
         lines.append(f"... (+{len(tickets_list) - 20} more; run `afc-ticket list`)")
     pane_flag = f" --pane {pane_id}" if pane_id else ""
@@ -3769,6 +3845,20 @@ _BOARD_STATUS_RANK = {
 }
 
 
+_BOARD_SEV_TAG = {
+    "critical": "#[fg=#f7768e,bold][CRIT]#[nobold,default]",
+    "high":     "#[fg=#ff9e64][HIGH]#[default]",
+    "medium":   "#[fg=#e0af68][MED]#[default]",
+    "low":      "#[fg=#565f89][LOW]#[default]",
+}
+
+
+def _severity_rank(ticket):
+    """Sort key: most severe first; a ticket without a severity sorts after 'low'."""
+    sev = (ticket.get("severity") or "").strip()
+    return VALID_SEVERITIES.index(sev) if sev in VALID_SEVERITIES else len(VALID_SEVERITIES)
+
+
 _BOARD_SECTIONS = (
     (("wait_user", "blocked"), "WAITING / BLOCKED", "#bb9af7"),
     (("doing",), "IN PROGRESS", "#7aa2f7"),
@@ -3841,7 +3931,7 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
 
     all_rows = list_tickets(cwd, db=db)
     open_rows = [t for t in all_rows if t["status"] not in TERMINAL_STATUSES]
-    open_rows.sort(key=lambda t: (_BOARD_STATUS_RANK.get(t["status"], 9), t["id"]))
+    open_rows.sort(key=lambda t: (_BOARD_STATUS_RANK.get(t["status"], 9), _severity_rank(t), t["id"]))
     done_rows = sorted(
         [t for t in all_rows if t["status"] == "done"],
         key=lambda t: (float(t.get("updated_at") or 0), t["id"]),
@@ -3860,7 +3950,11 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
             return ""
         return f" #[fg=#bb9af7][{_tmux_fmt_escape(grp[:16])}]#[default]"
 
-    waiting = [t for t in open_rows if t["status"] in ("wait_user", "blocked")]
+    def _sev_tag(ticket):
+        tag = _BOARD_SEV_TAG.get((ticket.get("severity") or "").strip())
+        return f" {tag}" if tag else ""
+
+    waiting =[t for t in open_rows if t["status"] in ("wait_user", "blocked")]
     if waiting:
         w0 = waiting[0]
         jump_pane = _pick_pane(w0.get("owner_pane") or "", st.get("lead_pane") or "", allow_lead=True)
@@ -3901,7 +3995,10 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
                 key_num += 1
                 ttitle = _tmux_fmt_escape(t["title"][:32])
                 badge = _BOARD_BADGE.get(t["status"], f"[{t['status']}]")
-                lbl = f"{badge} ##{t['id']} [{t['status']}]{_grp_tag(t)}{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
+                lbl = (
+                    f"{badge} ##{t['id']} [{t['status']}]{_sev_tag(t)}{_grp_tag(t)}{_asg_tag(t)} "
+                    f"{t['lane']}/{t['size']} {ttitle}"
+                )
                 allow_lead = t["status"] in ("wait_user", "blocked")
                 pref_owner = qa_pane if (t["status"] == "qa" and qa_pane) else (t.get("owner_pane") or "")
                 tpane = _pick_pane(pref_owner, lead_pane, allow_lead=allow_lead)
@@ -3912,7 +4009,10 @@ def build_board_menu_args(client, pane_id, cwd, db=None, live_panes=None):
             args += [f"-#[nodim,fg=#9ece6a,bold]── DONE ({len(done_rows)}) ──#[default]", "", ""]
             for t in done_rows[:3]:
                 ttitle = _tmux_fmt_escape(t["title"][:32])
-                lbl = f"{_BOARD_BADGE['done']} ##{t['id']} [done]{_grp_tag(t)}{_asg_tag(t)} {t['lane']}/{t['size']} {ttitle}"
+                lbl = (
+                    f"{_BOARD_BADGE['done']} ##{t['id']} [done]{_sev_tag(t)}{_grp_tag(t)}{_asg_tag(t)} "
+                    f"{t['lane']}/{t['size']} {ttitle}"
+                )
                 args += [lbl, "", _menu_run_shell(f"{base} show {int(t['id'])}")]
 
     aa_on = bool(st.get("auto_approve"))
