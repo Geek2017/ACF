@@ -484,8 +484,9 @@ r2q = tickets.spawn_workers('$REPO', lead_pane='%1', qa_tool='codex', with_qa=Tr
 assert r2q['spawned'] == {'qa': '%3'} and r2q['reused'] == ['swe'] and [p['role'] for p in panes] == ['lead', 'swe', 'qa']
 assert tickets._qa_handoff_target('%1', tmux_runner=fake_tmux) == 'qa'
 
-# Default Pair role models without overrides: Lead = agy:neon/xhigh, Sr. SWE = claude:opus/high
+# Default Pair role models without overrides: Lead = agy:neon/high, Sr. SWE = claude:opus/high
 assert tickets.DEFAULT_ROLE_MODELS['lead'] == 'agy:neon' and tickets.DEFAULT_ROLE_MODELS['swe'] == 'claude:opus'
+assert tickets.DEFAULT_ROLE_EFFORTS['lead'] == 'high' and tickets.DEFAULT_ROLE_EFFORTS['swe'] == 'high' and tickets.DEFAULT_ROLE_EFFORTS['qa'] == 'high'
 
 # Default per-project LEAD / SWE / QA models + AFC_PANE_MODEL + auto-dispatch on spawn/dispatch
 import json as _json, os as _os

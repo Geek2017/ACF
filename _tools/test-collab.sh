@@ -1095,13 +1095,13 @@ C_CLS_BOUNCE="$T/cls-bounce-b.jsonl"
 printf 'style-ste on\nrules off\n' > "$T/cls-on-settings"
 cat > "$C_CLS_BOUNCE" <<'EOF'
 {"type":"user","message":{"role":"user","content":"verify 17"}}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"```\n+--------------------------------------------------------------------------+\n| too wide                                                                 |\n+--------------------------------------------------------------------------+\n```\nDone."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Certainly! Here is what you asked for."}]}}
 EOF
 inpane "$A" collab send "@$nb" "post-cls-bounce-lark-msg" >/dev/null
 s1_cls=$(printf '{"session_id":"s-lark-sim","transcript_path":"%s","cwd":"%s","stop_hook_active":false}' "$C_CLS_BOUNCE" "$T/projA" | inpane "$B" env AGENTS_SETTINGS="$T/cls-on-settings" python3 -I "$HERE/bin/afc-rules" hook claude stop 2>"$T/err")
 s2_cls=$(printf '{"session_id":"s-lark-sim","transcript_path":"%s","cwd":"%s","stop_hook_active":true}' "$C_CLS_BOUNCE" "$T/projA" | inpane "$B" env AGENTS_SETTINGS="$T/cls-on-settings" python3 -I "$HERE/bin/afc-rules" hook claude stop 2>"$T/err")
-[[ "$(j '["decision"]' "$s1_cls")" == block && "$(j '["reason"]' "$s1_cls")" == *"limit <=70"* && "$(j '["decision"]' "$s2_cls")" == block && "$(j '["reason"]' "$s2_cls")" == *"post-cls-bounce-lark-msg"* ]] \
-  && ok "Stop #1 bounces wide CLS diagram and Stop #2 (stop_hook_active=true) drains waiting collab message instead of deadlocking" || bad "cls then collab drain" "s1=$s1_cls | s2=$s2_cls"
+[[ "$(j '["decision"]' "$s1_cls")" == block && "$(j '["reason"]' "$s1_cls")" == *"conversational filler"* && "$(j '["decision"]' "$s2_cls")" == block && "$(j '["reason"]' "$s2_cls")" == *"post-cls-bounce-lark-msg"* ]] \
+  && ok "Stop #1 bounces CLS filler preamble and Stop #2 (stop_hook_active=true) drains waiting collab message instead of deadlocking" || bad "cls then collab drain" "s1=$s1_cls | s2=$s2_cls"
 
 inpane "$A" collab send "@$nb" "agy-cont-active-msg" >/dev/null
 aout_act=$(printf '{"conversationId":"agy-cont-1","cwd":"%s","continuationActive":true,"terminationReason":"NO_TOOL_CALL"}' "$T/projA" | inpane "$B" python3 -I "$HERE/bin/afc-rules" hook agy stop 2>"$T/err")

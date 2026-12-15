@@ -436,23 +436,23 @@ with open(path, "w") as f:
 PY
 }
 
-# 1. CLS filler preamble -> blocked
+# 1. CLS filler preamble -> blocked once, let through on stop_hook_active=true
 C_FILL="$T/cls-filler.jsonl"
 mk_chat "$C_FILL" "Certainly! Here is what you asked for." "" ""
 out=$(hook claude stop "{\"session_id\":\"cls1\",\"transcript_path\":\"$C_FILL\",\"cwd\":\"$G\",\"stop_hook_active\":false}")
 [[ "$(j '["decision"]' "$out")" == block && "$out" == *"CLS response opens with conversational filler"* ]] \
   && ok "CLS hard gate: filler preamble is sent back on plain repo" || bad "cls-filler" "$out"
+out1b=$(hook claude stop "{\"session_id\":\"cls1\",\"transcript_path\":\"$C_FILL\",\"cwd\":\"$G\",\"stop_hook_active\":true}")
+nodec "$out1b" && [[ "$out1b" == *"still open"* ]] \
+  && ok "CLS hard gate: second stop (stop_hook_active) is let through once per turn" || bad "cls1 retry" "$out1b"
 
-# 2. CLS wide ASCII diagram (>70 chars) -> blocked once, let through on stop_hook_active=true
+# 2. CLS wide ASCII diagram (>70 chars) -> soft △ note without blocking
 C_WIDE="$T/cls-wide.jsonl"
 WIDE_DIAG=$(printf '```\n+--------------------------------------------------------------------------+\n| too wide                                                                 |\n+--------------------------------------------------------------------------+\n```\nDone.')
 mk_chat "$C_WIDE" "$WIDE_DIAG" "" ""
 out=$(hook claude stop "{\"session_id\":\"cls2\",\"transcript_path\":\"$C_WIDE\",\"cwd\":\"$G\",\"stop_hook_active\":false}")
-[[ "$(j '["decision"]' "$out")" == block && "$out" == *"limit <=70"* ]] \
-  && ok "CLS hard gate: ASCII diagram >70 chars is sent back" || bad "cls-diagram-width" "$out"
-out2=$(hook claude stop "{\"session_id\":\"cls2\",\"transcript_path\":\"$C_WIDE\",\"cwd\":\"$G\",\"stop_hook_active\":true}")
-nodec "$out2" && [[ "$out2" == *"still open"* ]] \
-  && ok "CLS hard gate: second stop (stop_hook_active) is let through once per turn" || bad "cls2 retry" "$out2"
+nodec "$out" && [[ "$out" == *"ACF rules △"* && "$out" == *"limit <=70"* ]] \
+  && ok "CLS soft gate: ASCII diagram >70 chars emits △ note without blocking" || bad "cls-diagram-width" "$out"
 
 # 3. CLS clean diagram (<=70 chars) + direct short sentences -> allowed with checkmark
 C_OK="$T/cls-ok.jsonl"

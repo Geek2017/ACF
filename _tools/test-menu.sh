@@ -747,7 +747,7 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             gqe_idx = ckeys.index("qa-effort")
             rm_def = (
                 citems[glm_idx]["default"] == "agy:neon" and citems[gsm_idx]["default"] == "claude:opus" and citems[gqm_idx]["default"] == "claude:opus"
-                and citems[gle_idx]["default"] == "xhigh" and citems[gse_idx]["default"] == "high" and citems[gqe_idx]["default"] == "high"
+                and citems[gle_idx]["default"] == "high" and citems[gse_idx]["default"] == "high" and citems[gqe_idx]["default"] == "high"
                 and all(citems[k]["default"] == "inherit" for k in (plm_idx, ple_idx, psm_idx, pse_idx, pqm_idx, pqe_idx))
                 and "agy:neon" in citems[psm_idx]["choices"] and "claude:opus" in citems[psm_idx]["choices"]
                 and "copilot:opus" in citems[psm_idx]["choices"] and "codex:astra" in citems[psm_idx]["choices"]

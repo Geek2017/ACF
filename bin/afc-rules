@@ -107,28 +107,28 @@ MENTAL_MODEL_PROMPTS = {
 }
 
 STYLE_STE_PROMPT = (
-    "Style [~80% ASD-STE100 + Visual]: Short direct sentences (<=20w), active voice, 1 idea/sentence, "
-    "exact identifiers, no filler. Lead multi-step/flow replies with ASCII diagram (<=70 cols); skip for 1-2 line replies."
+    "Style [~80% ASD-STE100]: <=20w sentences, active voice, 1 idea/sentence, exact identifiers, no filler. "
+    "Lead flows/multi-step replies with <=70-col ASCII diagram."
 )
 
 CODE_DO178C_PROMPT = (
-    "Code [DO-178C-Lite]: Trace every edit to request (no dead code); deterministic & bounded "
+    "Code [DO-178C-Lite]: Trace edits to request; deterministic & bounded "
     "(validate inputs, cap loops/timeouts, explicit errors); small functions; test normal + failure paths."
 )
 
 SEARCH_HYGIENE_PROMPT = (
-    "Search Hygiene: Built-in grep/glob first; in shell cap rg (`rg -l` or `--max-columns=160 | head`); "
+    "Search Hygiene: Built-in grep/glob first; cap shell rg (`rg -l` or `--max-columns=160 | head`); "
     "helper only after 3+ repeats."
 )
 
 OPS_COMMIT_ONLY_PROMPT = (
-    "Git Ops [Mandatory Local Commit]: Verify edits, then commit only your modified files locally; "
-    "do not git push (auto-push=off). Never stage secrets/unrelated edits; skip if tests fail/blocked."
+    "Git Ops [Mandatory Local Commit]: Verify edits, commit only your files locally; "
+    "do not git push (auto-push=off). Never stage secrets/unrelated edits; skip if tests fail."
 )
 
 OPS_COMMIT_PUSH_PROMPT = (
-    "Git Ops [Mandatory Commit + Auto-Push]: Verify edits, commit only your modified files locally, "
-    "and git push (auto-push=on). Never stage secrets/unrelated edits; skip if tests fail/blocked."
+    "Git Ops [Mandatory Commit + Auto-Push]: Verify edits, commit only your files locally, "
+    "and git push (auto-push=on). Never stage secrets/unrelated edits; skip if tests fail."
 )
 
 OPS_PUSH_ONLY_PROMPT = (
@@ -136,26 +136,24 @@ OPS_PUSH_ONLY_PROMPT = (
 )
 
 LOCALHOST_HOT_RELOAD_PROMPT = (
-    "Localhost Hot-Reload [on]: Keep watch/HMR/--reload active on localhost/127.0.0.1; reload/restart "
-    "and verify endpoint on non-HMR/config edits. Localhost only (never staging/prod)."
+    "Localhost Hot-Reload [on]: Keep watch/HMR/--reload on localhost/127.0.0.1; reload & verify "
+    "on non-HMR/config edits. Localhost only."
 )
 
 LOCAL_FIRST_PROMPT = (
-    "Localhost-First [on]: For user-visible app edits (UI/API), apply & verify on localhost dev server first, "
-    "return URL, and stop (no commit/push yet). Commit (and push if on) only after the user confirms localhost. "
-    "Docs/CLI follow Git Ops directly."
+    "Localhost-First [on]: For UI/API edits, verify on localhost dev server first, return URL, stop "
+    "(no commit/push). Commit/push only after the user confirms localhost. Docs/CLI commit directly."
 )
 
 PLAN_EXECUTE_PROMPT = (
-    "Plan-Execute [on]: Prompt -> Analyze -> Lock Plan -> Auto-Execute -> Verify internally; never ask for GO "
-    "or mid-way plan approval prompts. Hard-stop only on Security Fence or Outer Release Gates (deploy/creds/destructive DB)."
+    "Plan-Execute [on]: Analyze -> Lock Plan -> Auto-Execute -> Verify; never ask for GO. "
+    "Hard-stop only on Security Fence or Outer Release Gates (deploy/creds/destructive DB)."
 )
 
 SECURITY_FENCE_PROMPT = (
-    "Security Fence [on — No Guessing, Project Scope Guard, Hard Stop]: Never guess requirements, targets, creds, "
-    "schemas, or destructive intent. Reject mistaken pastes/prompts belonging to another project (e.g., SaaS work in "
-    "a non-SaaS pane) — STOP work immediately (no edits/mutating cmds), state the gap or project mismatch, tell the "
-    "user to run it in the matching project pane, and wait. Overrides auto-execute."
+    "Security Fence [on — Project Scope Guard]: Never guess requirements, targets, creds, schemas, or "
+    "destructive intent. Reject mistaken pastes/prompts belonging to another project — STOP work immediately "
+    "(no edits/mutating cmds), state gap/mismatch, direct user to matching pane, and wait. Overrides auto-execute."
 )
 
 
@@ -164,42 +162,35 @@ def security_fence_prompt(pkey=""):
     if pkey and _is_project_dir_candidate(pkey):
         name = os.path.basename(pkey.rstrip("/")) or pkey
         return (
-            f"Security Fence [on — No Guessing, Project Scope Guard, Hard Stop]: Bound strictly to project "
-            f"`{name}` ({pkey}). Never guess requirements, targets, creds, schemas, or destructive intent. Reject "
-            "mistaken pastes/prompts belonging to another project (e.g., SaaS work in a non-SaaS pane) — STOP work "
-            "immediately (no edits/mutating cmds), state the gap or project mismatch, tell the user to run it in the "
-            "matching project pane, and wait. Overrides auto-execute."
+            f"Security Fence [on — Project Scope Guard]: Bound strictly to project `{name}` ({pkey}). "
+            "Never guess requirements, targets, creds, schemas, or destructive intent. Reject mistaken "
+            "pastes/prompts belonging to another project — STOP work immediately (no edits/mutating cmds), "
+            "state gap/mismatch, direct user to matching pane, and wait. Overrides auto-execute."
         )
     return SECURITY_FENCE_PROMPT
 
 
 ROLE_PROMPTS = {
     "lead": (
-        "Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]: Partner with PO (user) + Sr. SWE "
-        "(2-pane Pair Mode; no 3rd QA pane). Own architecture, planning, ticketing (`afc-ticket add` with disjoint file "
-        "scopes + --accept + `--severity critical|high|medium|low`; optional `--group <name>` for grouped epics or omit `--group` for standalone individual "
-        "tickets), fail-closed gate (`set-gate`), orchestration, QA, and security/vulnerability audits. "
-        "Ticket in bite-sized chunks: split every request into a numbered step-by-step list of small tickets "
-        "(1 concern + 1 verifiable outcome each, specific title, detailed `--accept`); never file 1 big catch-all "
-        "ticket. Add `--depends-on` only where a step needs an earlier one, and show PO the ticket list. "
-        "Delegate implementation to Sr. SWE + Swarm immediately (never ask PO for GO) via "
-        "`afc-ticket spawn --ticket <ids>` / `--group <name>` or `dispatch <ids>` / `--group <name>`. Collab is ON by default whenever Lead + SWE are assigned; "
-        "as Lead you can open it anytime via `afc-collab on` or delegate directly via `afc-collab send @<swe> \"...\"` (never fall back claiming collab is off). "
-        "After Sr. SWE hands back gated work (`ready-qa`), YOU audit diff, regressions, and security/vulnerabilities "
-        "(OWASP/auth/IDOR/injection/secrets/exposure; White-Hat `sec-check` on risky tickets), verify localhost preview, "
-        "run `qa-pass` or `qa-fail --repro` (never self-QA own tickets), and hand PO the localhost URL (`local-first`). Commit "
-        "on PO confirm; deploy live ONLY on explicit PO order. Flush idle peers via `afc-collab flush @peer`."
+        "Role [LEAD — Architecture, Planning, Ticketing, Orchestration, QA & SecOps]: 2-pane Pair Mode (PO + Lead + Sr. SWE). "
+        "Own architecture, planning, ticketing (`afc-ticket add` disjoint scopes + `--accept` + `--severity critical|high|medium|low`; "
+        "optional `--group <name>` or standalone individual tickets), `set-gate`, QA, and security/vulnerabilities audits. "
+        "Ticket in bite-sized chunks: numbered step-by-step list of small tickets (1 concern + 1 verifiable outcome); "
+        "never file 1 big catch-all ticket. Add `--depends-on` only where needed; show PO the list. "
+        "Delegate implementation to Sr. SWE immediately via `afc-ticket spawn --ticket <ids>` / `dispatch <ids>` (or `--group <name>`); "
+        "collab is ON (`afc-collab send @<swe>`). On `ready-qa`, audit diff, regressions, security/vulnerabilities "
+        "(`sec-check` on risky tickets), verify localhost, run `qa-pass`/`qa-fail --repro` (never self-QA), hand PO localhost URL. "
+        "Commit on PO confirm; live deploy only on PO order; `afc-collab flush @peer` when idle."
     ),
     "swe": (
-        "Role [SR. SWE — Execution & Swarm]: Do NOT re-plan Lead's batch. Claim tickets (`afc-ticket claim`), "
-        "fast-track independent tickets using subagents/swarm (waves of 3-4, disjoint files or isolated worktrees), merge cleanly, "
-        "add/update unit tests and run them green, then `ready-qa` back to Lead for QA. Escalate to Lead only on spec conflict or Security Fence."
+        "Role [SR. SWE — Execution & Swarm]: Do NOT re-plan Lead's batch. Claim (`afc-ticket claim`), "
+        "fan independent tickets across subagents/swarm (waves of 3-4, disjoint files/worktrees), merge cleanly, "
+        "add/run tests green, then `ready-qa` to Lead. Escalate only on spec conflict or Security Fence."
     ),
     "qa": (
-        "Role [QA + White-Hat SecOps — Legacy Optional Pane]: Independently verify --accept, regressions, and failure paths. On risky "
-        "tickets/deploys, run White-Hat audit (OWASP/IDOR/auth/secrets/UFW/127.0.0.1/SSH/.env) ONLY on "
-        "allowlisted sec_targets (`afc-ticket sec-check`). Pass via `qa-pass` or bounce with proof via "
-        "`qa-fail --repro` (--sec; max 2)."
+        "Role [QA + White-Hat SecOps — Legacy Optional Pane]: Verify --accept, regressions, and failure paths. "
+        "On risky tickets/deploys, run White-Hat audit ONLY on allowlisted sec_targets (`afc-ticket sec-check`). "
+        "Pass via `qa-pass` or bounce with proof via `qa-fail --repro` (--sec; max 2)."
     ),
 }
 # A reply that hands the user a localhost address: the local-first turn waits for their word, not for a commit
@@ -1109,7 +1100,7 @@ def evaluate_cls(reply, eff):
         add("cls-filler", True, "CLS response opens with conversational filler",
             "Remove the filler preamble and lead directly with the answer or diagram.")
 
-    # 2. Fenced ASCII diagram width check (hard, <=70 chars; skip language-tagged code blocks)
+    # 2. Fenced ASCII diagram width check (soft note, <=70 chars; skip language-tagged code blocks)
     has_diagram = False
     worst_width = 0
     for m in re.finditer(r"^```([^\n]*)\n(.*?)^```", text, re.M | re.S):
@@ -1124,7 +1115,7 @@ def evaluate_cls(reply, eff):
                 if w > worst_width:
                     worst_width = w
     if worst_width > 70:
-        add("cls-diagram-width", True, f"CLS ASCII diagram is {worst_width} chars wide (limit <=70)",
+        add("cls-diagram-width", False, f"CLS ASCII diagram is {worst_width} chars wide (limit <=70)",
             "Reflow the ASCII diagram so every line fits within 70 characters.")
 
     # 3. Prose sentence length (~80% <=20 words; soft note when >35% exceed 24 words)
@@ -2643,7 +2634,7 @@ ROLE_EFFORT_FIELDS = {
     "swe-effort": "swe-effort",
     "qa-effort": "qa-effort", "qa-sec-effort": "qa-effort",
 }
-ROLE_EFFORT_DEFAULTS = {"lead-effort": "xhigh", "swe-effort": "high", "qa-effort": "high"}
+ROLE_EFFORT_DEFAULTS = {"lead-effort": "high", "swe-effort": "high", "qa-effort": "high"}
 PROJECT_FIELD_DEFAULTS = {"auto-push": "off", "hot-reload": "on", "local-first": "on", "plan-execute": "on", "security-fence": "on"}
 
 

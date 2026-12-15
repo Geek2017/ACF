@@ -549,7 +549,7 @@ def main(argv):
                 disp_ids = ",".join(f"#{i}" for i in (disp.get("ticket_ids") or [disp["ticket_id"]])) if disp else ""
                 disp_part = f"  dispatched={disp_ids}->{disp['target_agent']}" if disp else ""
                 print(
-                    f"Lead={d['lead_pane']} ({d.get('lead_spec', 'agy:neon')}/{d.get('lead_effort', 'xhigh')})  "
+                    f"Lead={d['lead_pane']} ({d.get('lead_spec', 'agy:neon')}/{d.get('lead_effort', 'high')})  "
                     f"Sr.SWE={d['swe_pane'] or '-'} ({d.get('swe_spec', 'claude:opus')}/{d.get('swe_effort', 'high')})"
                     + qa_part + disp_part + (" (dry-run)" if d.get("dry_run") else "")
                 )
