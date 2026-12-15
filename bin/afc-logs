@@ -41,7 +41,7 @@ Outside the projects it keeps only: ~/.config/agents/log-projects (the folders t
 and ~/.cache/acf-logs/ (which source files were read how far; no chat text). A run skips itself
 when the machine's CPU or RAM is at 85% or more, unless --force.
 """
-import datetime, fcntl, glob, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, time, urllib.parse
+import datetime, fcntl, glob, hashlib, json, math, os, re, shutil, sqlite3, stat, subprocess, sys, time, urllib.parse
 
 HOME = os.path.expanduser("~")
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -123,6 +123,18 @@ def iso(ts):
         return datetime.datetime.fromisoformat(s).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except (ValueError, OverflowError, OSError):
         return ""
+
+
+def num(v):
+    """A JSON number (or numeric text) -> float, or None when it is not a finite number. A bad
+    value is unknown, like a bad timestamp in iso(): it must not fail the rest of the record."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    try:
+        f = float(v)
+    except (ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def local(ts):
@@ -336,6 +348,8 @@ class Store:
         self.dry = dry
         self.db = None
         self.md_handles = {}
+        self.md_undo = {}       # Markdown file -> its size before this source wrote to it (None: new)
+        self.md_aside = []      # (file, copy) moved aside by clear(), put back on rollback
         self.added = 0
 
     def open(self, timeout=30):
@@ -445,8 +459,10 @@ class Store:
             f = self.md_handles.pop(tid, None)
             if f:
                 f.close()
-            try:
-                os.remove(os.path.join(self.dir, name[0]))
+            path = os.path.join(self.dir, name[0])
+            try:                # moved aside, not removed: a failed import puts it back
+                os.replace(path, path + ".undo")
+                self.md_aside.append((path, path + ".undo"))
             except OSError:
                 pass
             db.execute("UPDATE threads SET md_file=NULL WHERE id=?", (tid,))
@@ -475,7 +491,10 @@ class Store:
             new = True
         else:
             new = not os.path.exists(os.path.join(self.dir, name))
-        f = open(os.path.join(self.dir, name), "a", encoding="utf-8")
+        path = os.path.join(self.dir, name)
+        if path not in self.md_undo:
+            self.md_undo[path] = None if new else os.path.getsize(path)
+        f = open(path, "a", encoding="utf-8")
         if new and row:
             f.write(md_head(tid, row[1], row[2], row[3], row[4], row[5], row[6]))
         self.md_handles[tid] = f
@@ -520,15 +539,43 @@ class Store:
         self.db.execute("UPDATE threads SET md_file=? WHERE id=?", (name, tid))
 
     def rollback(self):
-        """Undo this store's uncommitted rows (a source whose read failed part-way)."""
+        """Undo this store's uncommitted work (a source whose import failed part-way): its rows,
+        search rows and source offset, and its Markdown lines (cut back, or the file put back)."""
+        for f in self.md_handles.values():
+            f.close()
+        self.md_handles = {}
+        for path, size in self.md_undo.items():
+            try:
+                if size is None:
+                    os.remove(path)
+                else:
+                    os.truncate(path, size)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                print(f"afc-logs: could not undo Markdown lines in {path}: {e}", file=sys.stderr)
+        for path, aside in reversed(self.md_aside):
+            try:
+                os.replace(aside, path)
+            except OSError as e:
+                print(f"afc-logs: could not put back {path} (kept as {aside}): {e}", file=sys.stderr)
+        self.md_undo, self.md_aside = {}, []
         if self.db is not None:
             self.db.rollback()
 
     def commit(self):
+        """Keep this source's work: rows, search rows, offset and Markdown together."""
         for f in self.md_handles.values():
-            f.flush()
+            f.close()
+        self.md_handles = {}
         if self.db is not None:
             self.db.commit()
+        for _, aside in self.md_aside:
+            try:
+                os.remove(aside)
+            except OSError:
+                pass
+        self.md_undo, self.md_aside = {}, []
 
     def close(self):
         for f in self.md_handles.values():
@@ -715,8 +762,8 @@ def claude_read(st, src, tid, offset):
         if t == "ai-title" and d.get("aiTitle"):
             st.thread(tid, title=d["aiTitle"])
             continue
-        if t == "cost-state" and d.get("totalCostUSD") is not None:
-            st.thread(tid, cost_usd=float(d["totalCostUSD"]))
+        if t == "cost-state":
+            st.thread(tid, cost_usd=num(d.get("totalCostUSD")))     # None (unknown) is skipped
             continue
         if t in ("launched", "started", "result") and path.endswith("/journal.jsonl"):
             # a workflow's journal: which sub-agent started, and what each returned
@@ -1165,27 +1212,39 @@ def run(dry=False, force=False):
         if st is None:
             st = stores[project] = Store(project, dry)
         tid = thread_id(src)
-        row = st.source(path)
-        offset = row[0] if row and tool in APPEND else 0
-        if tool in APPEND and row and stt.st_size < (row[1] or 0):
-            offset = 0           # file was rewritten smaller: read it again from the start
         before = st.added
-        st.thread(tid, tool=tool, account=acct, parent=parent, source=path)
+        # One source is one unit: its rows, search rows, Markdown lines and offset are kept
+        # together or not at all, so a failed import leaves the checkpoint and is retried whole.
         try:
+            row = st.source(path)
+            offset = row[0] if row and tool in APPEND else 0
+            if tool in APPEND and row and stt.st_size < (row[1] or 0):
+                offset = 0           # file was rewritten smaller: read it again from the start
+            st.thread(tid, tool=tool, account=acct, parent=parent, source=path)
             new_offset = READ[tool](st, src, tid, offset) if not dry else dry_count(src, offset)
-        except (OSError, ValueError, sqlite3.Error) as e:
+            if not dry:
+                st.set_source(path, tid, new_offset, stt.st_size, stt.st_mtime)
+                st.commit()
+        except Exception as e:
             st.rollback()
+            st.added = before
             failed += 1
-            print(f"afc-logs: could not read {path}: {e}; kept its saved thread, will retry next run",
-                  file=sys.stderr)
+            print(f"afc-logs: could not read {path}: {type(e).__name__}: {e}; kept its saved thread, "
+                  "will retry next run", file=sys.stderr)
             continue
+        except BaseException:
+            st.rollback()            # interrupted: leave no half-imported source behind
+            raise
         if dry:
             st.added += new_offset
         else:
-            st.set_source(path, tid, new_offset, stt.st_size, stt.st_mtime)
-            st.retitle(tid)
-            st.commit()
             state[path] = {"size": stt.st_size, "mtime": stt.st_mtime, "project": project}
+            try:
+                st.retitle(tid)      # names the Markdown file only: its failure loses no data
+                st.commit()
+            except Exception as e:
+                st.rollback()
+                print(f"afc-logs: could not rename the Markdown file of {tid}: {e}", file=sys.stderr)
         n = st.added - before
         per_tool[tool] = per_tool.get(tool, 0) + n
         per_project.setdefault(project, [0, 0])

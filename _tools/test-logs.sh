@@ -613,6 +613,181 @@ check "valid data afterwards imports normally and replaces the kept archive" \
   '[[ $ok_rc -eq 0 && "$ok_out" != *"failed"* && "$ok_snap" == *"fts sigma74=2"* && "$ok_snap" == *"fts lambda52=0"* && "$ok_snap" == *"entries=2 tok=120/30"* && "$ok_snap" == *"entries=2 tok=200/40"* && "$ok_snap" != *"no-md"* && "$ok_snap" != "$v_snap" ]]' \
   "rc=$ok_rc out=$ok_out snap=$ok_snap"
 
+# snap82 DIR STATE SRC...: one comparable text of what an import keeps per source
+# (entries, search rows, Markdown bytes, source offset, state.json size) plus leftover files
+snap82() {
+  python3 - "$@" <<'PY'
+import glob, hashlib, json, os, sqlite3, sys
+d, state_file, srcs = sys.argv[1], sys.argv[2], sys.argv[3:]
+db = sqlite3.connect(os.path.join(d, "acf.db"))
+try:
+    st = json.load(open(state_file))
+except (OSError, ValueError):
+    st = {}
+out = []
+for p in srcs:
+    base = os.path.basename(p)
+    tid = ("claude:" if p.endswith(".jsonl") else "gemini:") + base.rsplit(".", 1)[0]
+    t = db.execute("SELECT md_file, cost_usd FROM threads WHERE id=?", (tid,)).fetchone()
+    n = db.execute("SELECT count(*) FROM entries WHERE thread=?", (tid,)).fetchone()[0]
+    md = os.path.join(d, t[0]) if t and t[0] else ""
+    mdh = hashlib.sha1(open(md, "rb").read()).hexdigest()[:12] if md and os.path.isfile(md) else "no-md"
+    src = db.execute("SELECT offset, size FROM sources WHERE path=?", (p,)).fetchone()
+    out.append(f"{base} entries={n} cost={t[1] if t else None} md={mdh} src={src} state={st.get(p, {}).get('size')}")
+mds = [f for f in glob.glob(os.path.join(d, "*.md")) if not f.endswith("SUMMARY.md")]
+text = "".join(open(f, encoding="utf-8").read() for f in mds)
+out.append(f"md-files={len(mds)} undo-files={len(glob.glob(os.path.join(d, '*.undo')))}")
+for w in os.environ.get("SNAP_WORDS", "").split():
+    fts = db.execute("SELECT count(*) FROM entries_fts WHERE entries_fts MATCH ?", (w,)).fetchone()[0]
+    out.append(f"{w} fts={fts} md={text.count(w)}")
+print("\n".join(out))
+PY
+}
+
+echo "10. A nonnumeric totalCostUSD is unknown: the message imports once over three runs (#82)"
+for md10 in off on; do
+  H10="$T/home10$md10"; PROJ10="$T/proj10$md10"; CACHE10="$T/cache10$md10"
+  C10_DIR="$H10/.claude/projects/p10"
+  A10="$C10_DIR/a0a0a0a0-1111-1111-1111-111111111111.jsonl"
+  B10="$C10_DIR/b0b0b0b0-2222-2222-2222-222222222222.jsonl"
+  mkdir -p "$H10/.config/agents" "$C10_DIR" "$PROJ10" "$CACHE10"
+  printf 'proj10\n' > "$PROJ10/CLAUDE.md"
+  printf 'log-md %s\n' "$md10" > "$H10/.config/agents/settings"
+  run_logs10() {
+    env -u AFC_LOGS_CACHE -u AFC_LOGS_LIST -u AFC_LOGS_HOME -u AGENTS_SETTINGS \
+      HOME="$H10" AFC_LOGS_CACHE="$CACHE10" AFC_LOGS_LIST="$T/log-projects10$md10" AFC_LOGS_HOME="$PROJ10" \
+      AGENTS_SETTINGS="$H10/.config/agents/settings" python3 "$LOGS" run --force
+  }
+  # the ticket's repro: a valid user message, then a cost-state record whose total is not a number
+  cat > "$A10" <<EOF
+{"type":"user","timestamp":"2026-12-02T10:00:00Z","cwd":"$PROJ10","message":{"role":"user","content":"Ticket repro prompt nu17"}}
+{"type":"cost-state","timestamp":"2026-12-02T10:00:01Z","totalCostUSD":"not-a-number"}
+EOF
+  cat > "$B10" <<EOF
+{"type":"user","timestamp":"2026-12-02T10:01:00Z","cwd":"$PROJ10","message":{"role":"user","content":"Unaffected thread prompt xi29"}}
+EOF
+  outs10=""; rcs10=""
+  for i in 1 2 3; do
+    o=$(run_logs10 2>&1); rcs10+="$? "; outs10+="[$i] $o "
+  done
+  s10=$(SNAP_WORDS="nu17 xi29" snap82 "$PROJ10/logs/acf" "$CACHE10/state.json" "$A10" "$B10" 2>&1)
+  check "(log-md $md10) bad totalCostUSD: message appears once over 3 runs, cost unknown, exit 0" \
+    '[[ "$rcs10" == "0 0 0 " && "$s10" == *"$(basename "$A10") entries=1 cost=None"* && "$s10" == *"nu17 fts=1"* && "$outs10" != *"could not read"* ]]' \
+    "rcs=$rcs10 out=$outs10 snap=$s10"
+  check "(log-md $md10) retries add nothing: runs 2 and 3 report zero changed files" \
+    '[[ "$outs10" == *"[2] 0 changed source file(s), added 0 entries"* && "$outs10" == *"[3] 0 changed source file(s), added 0 entries"* ]]' \
+    "out=$outs10"
+  check "(log-md $md10) the second thread imports once beside it" \
+    '[[ "$s10" == *"$(basename "$B10") entries=1"* && "$s10" == *"xi29 fts=1"* ]]' "snap=$s10"
+  if [[ $md10 == on ]]; then
+    check "(log-md on) Markdown holds the message once and no extra or leftover file" \
+      '[[ "$s10" == *"nu17 fts=1 md=2"* && "$s10" == *"xi29 fts=1 md=2"* && "$s10" == *"md-files=2 undo-files=0"* ]]' "snap=$s10"
+  else
+    check "(log-md off) no Markdown file is written" '[[ "$s10" == *"md-files=0 undo-files=0"* ]]' "snap=$s10"
+  fi
+  # a later valid cost record (the repair) sets the cost; the message still appears once
+  printf '{"type":"cost-state","timestamp":"2026-12-02T10:02:00Z","totalCostUSD":1.25}\n' >> "$A10"
+  o=$(run_logs10 2>&1); rc=$?
+  s10b=$(SNAP_WORDS="nu17 xi29" snap82 "$PROJ10/logs/acf" "$CACHE10/state.json" "$A10" "$B10" 2>&1)
+  check "(log-md $md10) a later valid cost record sets the cost; message still once" \
+    '[[ $rc -eq 0 && "$s10b" == *"$(basename "$A10") entries=1 cost=1.25"* && "$s10b" == *"nu17 fts=1"* && "$s10b" == *"xi29 fts=1"* ]]' \
+    "rc=$rc out=$o snap=$s10b"
+done
+
+echo "11. A source whose import fails part-way is rolled back whole and retried (#82)"
+# afc-logs run with a fault: any entry whose text holds BOOM raises after earlier rows (and
+# Markdown lines) of the same source were written. "ok" runs the real code unchanged.
+cat > "$T/run82.py" <<'PY'
+import importlib.machinery, importlib.util, sys
+logs_bin, mode = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("afc_logs_82", logs_bin)
+spec = importlib.util.spec_from_loader("afc_logs_82", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+if mode == "boom":
+    real_add = m.Store.add
+    def add(self, tid, ts, kind, who, model, text, dedupe=False):
+        if text and "BOOM" in text:
+            raise RuntimeError("injected fault after rows were written")
+        return real_add(self, tid, ts, kind, who, model, text, dedupe)
+    m.Store.add = add
+sys.exit(m.main(["run", "--force"]))
+PY
+for md11 in off on; do
+  H11="$T/home11$md11"; PROJ11="$T/proj11$md11"; CACHE11="$T/cache11$md11"
+  C11_DIR="$H11/.claude/projects/p11"
+  G11_DIR="$H11/.gemini/tmp/ph11/chats"
+  A11="$C11_DIR/a1a1a1a1-1111-1111-1111-111111111111.jsonl"
+  D11="$C11_DIR/d1d1d1d1-4444-4444-4444-444444444444.jsonl"
+  G11="$G11_DIR/session-2026-12-03T10-00-77777777.json"
+  mkdir -p "$H11/.config/agents" "$C11_DIR" "$G11_DIR" "$PROJ11" "$CACHE11"
+  printf 'proj11\n' > "$PROJ11/CLAUDE.md"
+  printf '%s\n' "$PROJ11" > "$H11/.gemini/tmp/ph11/.project_root"
+  printf 'log-md %s\n' "$md11" > "$H11/.config/agents/settings"
+  run82() {
+    env -u AFC_LOGS_CACHE -u AFC_LOGS_LIST -u AFC_LOGS_HOME -u AGENTS_SETTINGS \
+      HOME="$H11" AFC_LOGS_CACHE="$CACHE11" AFC_LOGS_LIST="$T/log-projects11$md11" AFC_LOGS_HOME="$PROJ11" \
+      AGENTS_SETTINGS="$H11/.config/agents/settings" python3 "$T/run82.py" "$LOGS" "$1"
+  }
+  write_g11() {
+    cat > "$G11" <<EOF
+{"sessionId":"77777777-7777-7777-7777-777777777777","startTime":"2026-12-03T10:00:00.000Z","messages":[
+ {"id":"g1","type":"user","timestamp":"2026-12-03T10:00:01.000Z","content":"$1"},
+ {"id":"g2","type":"gemini","timestamp":"2026-12-03T10:00:05.000Z","model":"gemini-x","content":"$2"}]}
+EOF
+  }
+  snap11() { SNAP_WORDS="tau11 phi44 psi55 chi33 omega88 upsilon66" snap82 "$PROJ11/logs/acf" "$CACHE11/state.json" "$A11" "$G11" "$D11"; }
+  # without the second thread's lines: what a failed import must leave exactly as it was
+  keep11() { grep -v -e upsilon66 -e "^$(basename "$D11")" -e "^md-files=" <<<"$1"; }
+  # 1. a clean first import of an append-only Claude file and a rewritten Gemini file
+  cat > "$A11" <<EOF
+{"type":"user","timestamp":"2026-12-03T09:00:00Z","cwd":"$PROJ11","message":{"role":"user","content":"Seed prompt tau11"}}
+EOF
+  write_g11 "Gemini seed chi33" "Gemini seed reply"
+  o=$(run82 ok 2>&1); rc=$?
+  s0=$(snap11 2>&1)
+  check "(log-md $md11) clean first import of the Claude and Gemini sources" \
+    '[[ $rc -eq 0 && "$s0" == *"tau11 fts=1"* && "$s0" == *"chi33 fts=1"* && "$s0" == *"psi55 fts=0"* ]]' "rc=$rc out=$o snap=$s0"
+  # 2. new lines in both, each ending in a record that fails after rows were written; a new thread beside them
+  cat >> "$A11" <<EOF
+{"type":"user","timestamp":"2026-12-03T09:01:00Z","cwd":"$PROJ11","message":{"role":"user","content":"Appended prompt phi44"}}
+{"type":"assistant","timestamp":"2026-12-03T09:01:05Z","cwd":"$PROJ11","message":{"role":"assistant","model":"claude-x","content":[{"type":"text","text":"BOOM reply psi55"}]}}
+EOF
+  write_g11 "Gemini new prompt omega88" "BOOM gemini reply"
+  cat > "$D11" <<EOF
+{"type":"user","timestamp":"2026-12-03T09:02:00Z","cwd":"$PROJ11","message":{"role":"user","content":"Second thread prompt upsilon66"}}
+EOF
+  outs=""; rcs=""; same=1
+  for i in 1 2; do
+    o=$(run82 boom 2>&1); rcs+="$? "; outs+="[$i] $o "
+    s=$(snap11 2>&1)
+    [[ "$(keep11 "$s")" == "$(keep11 "$s0")" ]] || same=0
+  done
+  check "(log-md $md11) two failed retries exit non-zero and name both files with the error" \
+    '[[ "$rcs" == "1 1 " && "$outs" == *"could not read $A11: RuntimeError"* && "$outs" == *"could not read $G11: RuntimeError"* && "$outs" == *"[2]"*"2 source file(s) failed to read"* ]]' \
+    "rcs=$rcs out=$outs"
+  check "(log-md $md11) failed sources keep rows, search rows, Markdown bytes, offset and state.json unchanged" \
+    '[[ $same -eq 1 && "$s" == *"phi44 fts=0 md=0"* && "$s" == *"omega88 fts=0 md=0"* && "$s" == *"undo-files=0"* ]]' \
+    "before=$s0 after=$s"
+  check "(log-md $md11) the unaffected second thread imports once despite the failures" \
+    '[[ "$s" == *"$(basename "$D11") entries=1"* && "$s" == *"upsilon66 fts=1"* ]]' "snap=$s"
+  # 3. the fault is gone (the repair): everything imports exactly once
+  o=$(run82 ok 2>&1); rc=$?
+  s=$(snap11 2>&1)
+  check "(log-md $md11) after the repair each message appears once" \
+    '[[ $rc -eq 0 && "$s" == *"$(basename "$A11") entries=3"* && "$s" == *"tau11 fts=1"* && "$s" == *"phi44 fts=1"* && "$s" == *"psi55 fts=1"* && "$s" == *"omega88 fts=1"* && "$s" == *"chi33 fts=0"* && "$s" == *"upsilon66 fts=1"* && "$s" == *"undo-files=0"* ]]' \
+    "rc=$rc out=$o snap=$s"
+  if [[ $md11 == on ]]; then
+    # md counts: a first prompt is also the file's title line (tau11, upsilon66: 2); a rewritten
+    # Gemini chat keeps its first title, so chi33 stays in the head line only
+    check "(log-md on) Markdown holds each line once after the repair, one file per thread" \
+      '[[ "$s" == *"tau11 fts=1 md=2"* && "$s" == *"phi44 fts=1 md=1"* && "$s" == *"psi55 fts=1 md=1"* && "$s" == *"omega88 fts=1 md=1"* && "$s" == *"chi33 fts=0 md=1"* && "$s" == *"upsilon66 fts=1 md=2"* && "$s" == *"md-files=3 undo-files=0"* ]]' \
+      "snap=$s"
+  else
+    check "(log-md off) no Markdown file is written" '[[ "$s" == *"md-files=0 undo-files=0"* ]]' "snap=$s"
+  fi
+done
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))
