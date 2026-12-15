@@ -1052,6 +1052,45 @@ m_out2=$(rules mode --cwd "$OG" 2>&1)
 [[ "$m_out2" == *"SWE model:"*"claude:opus / effort=high -> "*"(model=inherit/claude:opus, effort=inherit/high)"* ]] \
   && ok "deleting project swe-model & swe-effort restores global Pair default (claude:opus/high)" || bad "role model/effort delete" "$m_out2"
 
+# 10s. Unreadable project-modes.json is never overwritten (#93): missing starts empty, bad JSON / wrong type fail loudly
+PMX="$T/pm-93.json"; PMX_SAVED="$T/pm-93.saved"
+pmx() { AGENTS_PROJECT_MODES="$PMX" rules "$@"; }
+printf '{\n  "/other/proj": {\n    "auto-push": "on"' > "$PMX"; cp "$PMX" "$PMX_SAVED"   # truncated mid-file
+pmx_out=$(pmx mode --cwd "$OG" --project hot-reload off 2>&1); rc=$?
+(( rc == 1 )) && cmp -s "$PMX" "$PMX_SAVED" && [[ "$pmx_out" == *"$PMX"*"invalid JSON"*"left unchanged"* && "$pmx_out" != *Traceback* ]] \
+  && ok "truncated project-modes.json: save exits 1, names the file and reason, bytes unchanged" || bad "truncated project-modes.json" "rc=$rc $pmx_out"
+printf '["/other/proj"]\n' > "$PMX"; cp "$PMX" "$PMX_SAVED"
+pmx_out=$(pmx mode --cwd "$OG" --project delete hot-reload 2>&1); rc=$?
+(( rc == 1 )) && cmp -s "$PMX" "$PMX_SAVED" && [[ "$pmx_out" == *"$PMX"*"top level is a JSON list"* && "$pmx_out" != *Traceback* ]] \
+  && ok "list at top of project-modes.json: save exits 1, names the file and reason, bytes unchanged" || bad "list project-modes.json" "rc=$rc $pmx_out"
+rm -f "$PMX"
+pmx_out=$(pmx mode --cwd "$OG" --project hot-reload off 2>&1); rc=$?
+pmx_got=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])))' "$PMX" 2>&1)
+(( rc == 0 )) && [[ "$pmx_got" == "{'$OG': {'hot-reload': 'off'}}" ]] \
+  && ok "missing project-modes.json: save creates it with only the new entry" || bad "missing project-modes.json" "rc=$rc $pmx_out $pmx_got"
+printf '{"/other/proj": {"auto-push": "on"}}\n' > "$PMX"
+pmx_out=$(pmx mode --cwd "$OG" --project hot-reload off 2>&1); rc=$?
+pmx_got=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sorted(d), d.get("/other/proj"), d.get(sys.argv[2]))' "$PMX" "$OG" 2>&1)
+(( rc == 0 )) && [[ "$pmx_got" == "['/other/proj', '$OG'] {'auto-push': 'on'} {'hot-reload': 'off'}" ]] \
+  && ok "valid project-modes.json: save merges and keeps the other project" || bad "valid project-modes.json merge" "rc=$rc $pmx_out $pmx_got"
+printf '{"/other/proj": {"auto-push": "on"}' > "$PMX"; cp "$PMX" "$PMX_SAVED"
+pmx_api=$(python3 -I - "$HERE/lib/afc" "$PMX" <<'PY' 2>&1
+import sys
+sys.path.insert(0, sys.argv[1])
+import state
+for name, call in (("save", lambda: state.save_project_mode("/x", "auto-push", "on", sys.argv[2])),
+                   ("clear", lambda: state.clear_project_modes("/other/proj", sys.argv[2]))):
+    try:
+        call()
+        print(f"{name}: no error")
+    except state.ProjectModesError as e:
+        print(f"{name}: ProjectModesError {e}")
+print("load:", state.load_project_modes(sys.argv[2]))
+PY
+)
+cmp -s "$PMX" "$PMX_SAVED" && [[ "$pmx_api" == *"save: ProjectModesError $PMX: invalid JSON"* && "$pmx_api" == *"clear: ProjectModesError $PMX: invalid JSON"* && "$pmx_api" == *"load: {}"* ]] \
+  && ok "state.save_project_mode / clear_project_modes raise ProjectModesError on bad JSON; reader stays tolerant" || bad "state API on bad JSON" "$pmx_api"
+
 echo
 echo "$pass passed, $fail failed"
 (( KEEP )) && echo "kept: $T"

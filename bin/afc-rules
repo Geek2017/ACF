@@ -3001,7 +3001,11 @@ def main(argv):
     if argv[0] not in commands:
         print(f"afc-rules: unknown command {argv[0]} (afc-rules --help)", file=sys.stderr)
         return 2
-    return commands[argv[0]](argv[1:])
+    try:
+        return commands[argv[0]](argv[1:])
+    except afc_state.ProjectModesError as e:
+        print(f"afc-rules: not saved: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

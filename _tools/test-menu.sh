@@ -696,6 +696,26 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
             check("Config tab has Plan-Execute (global on, project inherit), x disables, Del inherits, clear-modes preserves it",
                   pe_def and pe_off and pe_kept and pe_inh)
 
+            # Unreadable project-modes.json (#93): a save keeps the file byte-identical and shows why in the status line
+            pm_before = open(cfg_pm_path, "rb").read() if os.path.exists(cfg_pm_path) else None
+            bad_pm = b'{\n  "/other/proj": {\n    "auto-push": "on"'
+            with open(cfg_pm_path, "wb") as f:
+                f.write(bad_pm)
+            modes_before = dict(cfg_app.proj_modes)
+            cfg_app.sel[mod.TAB_CONFIG] = ppe_idx
+            cfg_app.handle_key("x")
+            with open(cfg_pm_path, "rb") as f:
+                kept_bytes = f.read() == bad_pm
+            check("Config save on a truncated project-modes.json keeps the file, keeps the menu up, and shows the reason",
+                  kept_bytes and cfg_app.running and cfg_app.proj_modes == modes_before
+                  and cfg_app.status_msg.startswith("Not saved: ") and cfg_pm_path in cfg_app.status_msg
+                  and "invalid JSON" in cfg_app.status_msg, f"status={cfg_app.status_msg!r}")
+            if pm_before is None:
+                os.remove(cfg_pm_path)
+            else:
+                with open(cfg_pm_path, "wb") as f:
+                    f.write(pm_before)
+
             # Security-Fence: global default on, project override inherit; x disables for project, Del inherits, clear-modes preserves it
             psf_idx = ckeys.index("proj-security-fence")
             gsf_idx = ckeys.index("security-fence")

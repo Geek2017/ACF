@@ -118,7 +118,12 @@ def project_key_for(cwd):
         cur = up
 
 
+class ProjectModesError(Exception):
+    """project-modes.json exists but cannot be read as a JSON object, so a write would destroy it."""
+
+
 def load_project_modes(path=None):
+    """Tolerant reader for display and resolution: any unreadable or invalid file reads as {}."""
     p = project_modes_path(path)
     if not os.path.isfile(p):
         return {}
@@ -128,6 +133,33 @@ def load_project_modes(path=None):
             return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _load_project_modes_for_write(path=None):
+    """Strict reader for the write path: a missing file is {}; anything else unusable raises.
+
+    Raises ProjectModesError naming the file and the reason, so the caller never replaces
+    a file it could not parse (the old bytes stay as they are).
+    """
+    p = project_modes_path(path)
+    try:
+        with open(p, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise ProjectModesError(f"{p}: cannot read ({e.strerror or e}); file left unchanged") from e
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as e:
+        raise ProjectModesError(f"{p}: not valid UTF-8 ({e.reason}); file left unchanged") from e
+    except json.JSONDecodeError as e:
+        raise ProjectModesError(
+            f"{p}: invalid JSON ({e.msg} at line {e.lineno} column {e.colno}); file left unchanged") from e
+    if not isinstance(data, dict):
+        raise ProjectModesError(
+            f"{p}: top level is a JSON {type(data).__name__}, expected an object; file left unchanged")
+    return data
 
 
 def _write_project_modes(data, path=None):
@@ -143,9 +175,10 @@ def _write_project_modes(data, path=None):
 
 
 def save_project_mode(proj_key, field, value, path=None):
+    """Set or drop one field for proj_key. Raises ProjectModesError if the file is unusable."""
     if not proj_key:
         return
-    data = load_project_modes(path)
+    data = _load_project_modes_for_write(path)
     entry = dict(data.get(proj_key) or {})
     if not value or value == "inherit":
         entry.pop(field, None)
@@ -159,9 +192,10 @@ def save_project_mode(proj_key, field, value, path=None):
 
 
 def clear_project_modes(proj_key, path=None):
+    """Drop every field for proj_key. Raises ProjectModesError if the file is unusable."""
     if not proj_key:
         return
-    data = load_project_modes(path)
+    data = _load_project_modes_for_write(path)
     if proj_key not in data:
         return
     data.pop(proj_key, None)

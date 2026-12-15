@@ -4767,6 +4767,13 @@ class MenuApp:
                 self.activate_current()
 
     def handle_key(self, data):
+        """Handle one input token; a project-modes save that fails shows in the status line."""
+        try:
+            return self._handle_key(data)
+        except afc_state.ProjectModesError as e:
+            self.status_msg = f"Not saved: {e}"
+
+    def _handle_key(self, data):
         if not data:
             return
         # SGR mouse sequence: ESC [ < btn ; col ; row M/m
