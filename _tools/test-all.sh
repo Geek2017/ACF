@@ -7,6 +7,7 @@
 #
 #   _tools/test-all.sh [--changed]       hygiene + suites for working-tree changes (default)
 #   _tools/test-all.sh --staged          hygiene + suites for git staged files (pre-commit hook)
+#   _tools/test-all.sh --head            hygiene + suites for the HEAD commit's files, tested from HEAD
 #   _tools/test-all.sh --all             hygiene + every sandboxed _tools/test-*.sh suite
 #   _tools/test-all.sh --fast            hygiene checks only (no test suites)
 #   _tools/test-all.sh --list            print mapped suites without running them
@@ -23,7 +24,7 @@ FLEET_TIMEOUT="${AFC_FLEET_TIMEOUT:-420}"
 MAX_FILE_BYTES=$((5 * 1024 * 1024))
 
 usage() {
-  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-2}"
 }
 
@@ -31,6 +32,7 @@ while (( $# )); do
   case "$1" in
     --changed) MODE="changed" ;;
     --staged) MODE="staged" ;;
+    --head) MODE="head" ;;
     --all) MODE="all" ;;
     --fast) FAST=1 ;;
     --list) LIST_ONLY=1 ;;
@@ -64,8 +66,21 @@ pass=0; fail=0
 ok()   { echo "  ok:   $1"; pass=$((pass + 1)); }
 bad()  { echo "  FAIL: $1${2:+ ($2)}"; fail=$((fail + 1)); }
 
+# --head compares HEAD with its first parent (the empty tree for a root commit). It reads only git objects.
+HEAD_BASE=""
+if [[ "$MODE" == "head" ]]; then
+  if ! git -C "$HERE" rev-parse -q --verify HEAD >/dev/null; then
+    echo "test-all.sh: --head needs a commit (HEAD does not exist)" >&2
+    exit 2
+  fi
+  HEAD_BASE=$(git -C "$HERE" rev-parse -q --verify 'HEAD^1' 2>/dev/null) \
+    || HEAD_BASE=$(git -C "$HERE" hash-object -t tree /dev/null)
+fi
+
 collect_files() {
-  if [[ "$MODE" == "staged" ]]; then
+  if [[ "$MODE" == "head" ]]; then
+    git -C "$HERE" diff --name-only --no-renames --diff-filter=ACM "$HEAD_BASE" HEAD 2>/dev/null || true
+  elif [[ "$MODE" == "staged" ]]; then
     git -C "$HERE" diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true
   elif [[ "$MODE" == "changed" ]]; then
     {
@@ -79,6 +94,11 @@ collect_files() {
 }
 
 mapfile -t FILES < <(collect_files)
+# Files the HEAD commit deletes: no hygiene to run on them, but their suites still run.
+DELETED=()
+if [[ "$MODE" == "head" ]]; then
+  mapfile -t DELETED < <(git -C "$HERE" diff --name-only --no-renames --diff-filter=D "$HEAD_BASE" HEAD 2>/dev/null || true)
+fi
 
 # ---- 1. Deterministic file -> suite routing --------------------------------------------------
 declare -A SEEN_SUITES=()
@@ -87,6 +107,8 @@ add_suite() {
   local s="$1"
   if [[ "$MODE" == "staged" ]]; then     # the suite must be in the index: that copy is the one that runs
     git -C "$HERE" ls-files --error-unmatch -- "_tools/$s" >/dev/null 2>&1 || return 0
+  elif [[ "$MODE" == "head" ]]; then     # the suite must be in HEAD: that copy is the one that runs
+    git -C "$HERE" cat-file -e "HEAD:_tools/$s" 2>/dev/null || return 0
   else
     [[ -f "$HERE/_tools/$s" ]] || return 0
   fi
@@ -103,7 +125,7 @@ if [[ "$MODE" == "all" ]]; then
     add_suite "$base"
   done
 else
-  for f in "${FILES[@]}"; do
+  for f in "${FILES[@]}" "${DELETED[@]}"; do
     [[ -z "$f" ]] && continue
     case "$f" in
       bin/afc-budget|lib/afc/budget.py|_tools/test-budget.sh)
@@ -199,6 +221,14 @@ if [[ "$MODE" == "staged" ]]; then
     exit 2
   fi
   SRC="$SNAP"
+elif [[ "$MODE" == "head" ]]; then     # export HEAD with git archive: the index and working tree stay as they are
+  SNAP="$(mktemp -d "${TMPDIR:-/tmp}/acf-gate-head.XXXXXX")" || { echo "test-all.sh: cannot create a temp folder" >&2; exit 2; }
+  trap 'rm -rf "$SNAP"' EXIT
+  if ! git -C "$HERE" archive --format=tar HEAD | tar -xf - -C "$SNAP"; then
+    echo "test-all.sh: cannot export HEAD (git archive failed)" >&2
+    exit 2
+  fi
+  SRC="$SNAP"
 fi
 
 echo "== Unified Gate ($MODE: ${#FILES[@]} file(s), ${#SUITES[@]} suite(s)) =="
@@ -234,6 +264,8 @@ fi
 
 if [[ "$MODE" == "staged" ]]; then
   dchk=$(git -C "$HERE" diff --cached --check 2>&1); drc=$?
+elif [[ "$MODE" == "head" ]]; then
+  dchk=$(git -C "$HERE" diff --check "$HEAD_BASE" HEAD 2>&1); drc=$?
 else
   dchk=$(git -C "$HERE" diff --check 2>&1); drc=$?
 fi
@@ -244,9 +276,9 @@ else
 fi
 
 # Secret scan on added diff lines + untracked files (skip synthetic redaction fixtures under _tools/test-*.sh)
-secret_hits=$(python3 -I - "$HERE" "$MODE" <<'PY'
+secret_hits=$(python3 -I - "$HERE" "$MODE" "$HEAD_BASE" <<'PY'
 import os, re, subprocess, sys
-here, mode = sys.argv[1], sys.argv[2]
+here, mode, head_base = sys.argv[1], sys.argv[2], sys.argv[3]
 pat = re.compile(
     r"(?:sk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{28,}|"
     r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -269,6 +301,8 @@ def scan_diff(args):
 
 if mode == "staged":
     scan_diff(["diff", "--cached", "--unified=0"])
+elif mode == "head":
+    scan_diff(["diff", "--unified=0", head_base, "HEAD"])
 else:
     scan_diff(["diff", "--cached", "--unified=0"])
     scan_diff(["diff", "--unified=0"])

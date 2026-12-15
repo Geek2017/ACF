@@ -188,6 +188,79 @@ suite_fail=$(git -C "$R" commit -m "failing test" 2>&1); suite_rc=$?
 check "failing mapped test suite blocks commit" \
   '[[ $suite_rc -ne 0 && "$suite_fail" == *"FAIL: _tools/test-budget.sh"* ]]' "rc=$suite_rc $suite_fail"
 
+echo "6. --head checks the HEAD commit and leaves the index and working tree alone"
+git -C "$R" reset -q --hard HEAD
+nc() { git -C "$R" -c core.hooksPath=/dev/null commit -q "$@"; }     # commit without the gate hook
+head_gate() { TMPDIR="$GT" bash "$R/_tools/test-all.sh" --head "$@" 2>&1; }
+
+# Normal commit: its files map to suites; a dirty index and working copy are neither read nor changed
+printf 'w = 4\n' >> "$R/lib/afc/budget.py"
+git -C "$R" add lib/afc/budget.py && nc -m "normal commit"
+printf '# staged only\n' >> "$R/README.md" && git -C "$R" add README.md
+printf 'def broken(:\n' >> "$R/lib/afc/budget.py"
+before=$(git -C "$R" diff; git -C "$R" diff --cached; git -C "$R" status --porcelain)
+hl=$(head_gate --list)
+check "normal commit maps its file to the suite" '[[ "$hl" == "_tools/test-budget.sh" ]]' "$hl"
+out=$(head_gate); rc=$?
+check "normal commit passes from HEAD though the working copy is broken" \
+  '[[ $rc -eq 0 && "$out" == *"head: 1 file(s), 1 suite(s)"* && "$out" == *"ok:   _tools/test-budget.sh"* ]]' "rc=$rc $out"
+after=$(git -C "$R" diff; git -C "$R" diff --cached; git -C "$R" status --porcelain)
+check "--head leaves the index and working tree unchanged" '[[ "$before" == "$after" ]]'
+git -C "$R" reset -q --hard HEAD
+
+# A broken file in HEAD fails though the working copy is fixed
+printf 'def broken(:\n' >> "$R/lib/afc/budget.py"
+git -C "$R" add lib/afc/budget.py && nc -m "broken python"
+printf 'x = 1\n' > "$R/lib/afc/budget.py"
+out=$(head_gate --fast); rc=$?
+check "broken Python in HEAD fails though the working copy is fixed" \
+  '[[ $rc -ne 0 && "$out" == *"python syntax failed"* ]]' "rc=$rc $out"
+git -C "$R" add lib/afc/budget.py && nc -m "fix python"
+
+# Path with spaces
+mkdir -p "$R/sp dir"
+printf '#!/usr/bin/env bash\nif then\n' > "$R/sp dir/x y.sh"
+git -C "$R" add -- "sp dir/x y.sh" && nc -m "broken shell with spaces"
+out=$(head_gate --fast); rc=$?
+check "broken shell in a path with spaces in HEAD fails and is named" \
+  '[[ $rc -ne 0 && "$out" == *"bash -n failed in 1 of 1 file(s): sp dir/x y.sh"* ]]' "rc=$rc $out"
+
+# Deleted file: no hygiene error, its suite still runs
+git -C "$R" rm -rq -- "sp dir" lib/afc/budget.py && nc -m "delete files"
+hl=$(head_gate --list)
+out=$(head_gate); rc=$?
+check "deleted file still maps to its suite and passes" \
+  '[[ "$hl" == "_tools/test-budget.sh" && $rc -eq 0 && "$out" == *"head: 0 file(s), 1 suite(s)"* ]]' "rc=$rc list=$hl $out"
+git -C "$R" checkout -q HEAD~1 -- lib/afc/budget.py && nc -m "restore budget"
+
+# Merge commit: the files the merge brings in (diff against the first parent)
+git -C "$R" checkout -q -b side
+printf '# side bind\n' >> "$R/tmux/tmux.conf"
+git -C "$R" add tmux/tmux.conf && nc -m "side change"
+git -C "$R" checkout -q -
+printf '# main doc\n' >> "$R/README.md"
+git -C "$R" add README.md && nc -m "main change"
+git -C "$R" -c core.hooksPath=/dev/null merge -q --no-ff -m "merge side" side
+hl=$(head_gate --list)
+check "merge commit maps the merged-in tmux.conf to its suites" \
+  '[[ "$(git -C "$R" rev-list --parents -n 1 HEAD | wc -w)" -eq 3 && "$hl" == *"test-collab.sh"* && "$hl" == *"test-fleet.sh"* ]]' "$hl"
+
+# Root commit, in a fresh repo
+R2="$T/root-repo"
+mkdir -p "$R2/_tools" "$R2/lib/afc"
+cp "$HERE/_tools/test-all.sh" "$R2/_tools/test-all.sh"
+printf '#!/usr/bin/env bash\necho "1 passed, 0 failed"\n' > "$R2/_tools/test-budget.sh"
+printf 'x = 1\n' > "$R2/lib/afc/budget.py"
+git -C "$R2" init -q && git -C "$R2" add -A
+git -C "$R2" -c user.email=t@e.com -c user.name=T commit -q -m root
+out=$(TMPDIR="$GT" bash "$R2/_tools/test-all.sh" --head 2>&1); rc=$?
+check "root commit checks every file and runs its suites" \
+  '[[ $rc -eq 0 && "$out" == *"head: 3 file(s), 1 suite(s)"* && "$out" == *"ok:   _tools/test-budget.sh"* ]]' "rc=$rc $out"
+mkdir -p "$T/empty-repo/_tools" && git -C "$T/empty-repo" init -q && cp "$HERE/_tools/test-all.sh" "$T/empty-repo/_tools/"
+out=$(bash "$T/empty-repo/_tools/test-all.sh" --head 2>&1); rc=$?
+check "--head with no commit exits 2 with a reason" '[[ $rc -eq 2 && "$out" == *"needs a commit"* ]]' "rc=$rc $out"
+check "every --head run removed its export" '[[ -z "$(ls -A "$GT")" ]]' "$(ls -A "$GT")"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))
