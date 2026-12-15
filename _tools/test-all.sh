@@ -21,6 +21,8 @@ LIST_ONLY=0
 INSTALL_HOOK=0
 SUITE_TIMEOUT="${AFC_TEST_TIMEOUT:-180}"
 FLEET_TIMEOUT="${AFC_FLEET_TIMEOUT:-420}"
+ISOLATION_TIMEOUT="${AFC_ISOLATION_TIMEOUT:-420}"   # test-isolation.sh re-runs 5 suites (167 s seen under load)
+[[ "$ISOLATION_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || { echo "test-all.sh: AFC_ISOLATION_TIMEOUT must be a positive number of seconds" >&2; exit 2; }
 MAX_FILE_BYTES=$((5 * 1024 * 1024))
 
 usage() {
@@ -199,6 +201,11 @@ else
     case "$f" in
       bin/afc-ticket|bin/afc-budget|bin/afc-collab|bin/afc-handoff|bin/afc-logs|bin/afc-menu|bin/afc-resume|bin/afc-rules|bin/afc-sleep|bin/afc-splash|bin/afc-agent-info|bin/afc-procfs|_tools/test-libpath.sh)
         add_suite test-libpath.sh ;;
+    esac
+    # Third table: the live-fleet leak guard (#363) covers itself and every suite in its default list.
+    case "$f" in
+      _tools/test-isolation.sh|_tools/test-ticket.sh|_tools/test-autohandoff.sh|_tools/test-compat.sh|_tools/test-turn.sh|_tools/test-chat.sh)
+        add_suite test-isolation.sh ;;
     esac
   done
 fi
@@ -388,13 +395,16 @@ if (( FAST )); then
 elif (( ${#SUITES[@]} == 0 )); then
   echo "2. Suites (0 mapped suites for these files)"
 else
-  echo "2. Mapped test suites (timeout=${SUITE_TIMEOUT}s; test-fleet.sh=${FLEET_TIMEOUT}s)"
+  echo "2. Mapped test suites (timeout=${SUITE_TIMEOUT}s; test-fleet.sh=${FLEET_TIMEOUT}s; test-isolation.sh=${ISOLATION_TIMEOUT}s)"
   for s in "${SUITES[@]}"; do
     log="$(mktemp /tmp/acf-gate-suite.XXXXXX)"
     t0=$SECONDS
     s_cap="$SUITE_TIMEOUT"
     if [[ "$s" == "test-fleet.sh" && -z "${AFC_TEST_TIMEOUT:-}" ]] && (( FLEET_TIMEOUT > s_cap )); then
       s_cap="$FLEET_TIMEOUT"
+    fi
+    if [[ "$s" == "test-isolation.sh" && -z "${AFC_TEST_TIMEOUT:-}" ]]; then
+      s_cap="$ISOLATION_TIMEOUT"     # its own limit; AFC_TEST_TIMEOUT still overrides every suite
     fi
     if command -v timeout >/dev/null 2>&1; then
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \

@@ -261,6 +261,29 @@ out=$(bash "$T/empty-repo/_tools/test-all.sh" --head 2>&1); rc=$?
 check "--head with no commit exits 2 with a reason" '[[ $rc -eq 2 && "$out" == *"needs a commit"* ]]' "rc=$rc $out"
 check "every --head run removed its export" '[[ -z "$(ls -A "$GT")" ]]' "$(ls -A "$GT")"
 
+echo "7. The live-fleet leak guard (test-isolation.sh) runs in the gate with its own time limit"
+git -C "$R" reset -q --hard HEAD
+for s in test-isolation.sh test-ticket.sh test-chat.sh; do
+  printf '#!/usr/bin/env bash\necho "1 passed, 0 failed"\n' > "$R/_tools/$s"
+done
+git -C "$R" add _tools && nc -m "isolation stubs"
+printf '# edit\n' >> "$R/_tools/test-ticket.sh"
+il=$(bash "$R/_tools/test-all.sh" --changed --list)
+check "a change to a guarded suite maps to that suite and test-isolation.sh" \
+  '[[ "$il" == *"_tools/test-ticket.sh"* && "$il" == *"_tools/test-isolation.sh"* ]]' "$il"
+git -C "$R" checkout -q -- _tools/test-ticket.sh
+printf '# edit\n' >> "$R/_tools/test-isolation.sh"
+il=$(bash "$R/_tools/test-all.sh" --changed --list)
+check "a change to test-isolation.sh maps to itself" '[[ "$il" == "_tools/test-isolation.sh" ]]' "$il"
+printf '#!/usr/bin/env bash\nsleep 3\necho "1 passed, 0 failed"\n' > "$R/_tools/test-isolation.sh"
+out=$(AFC_ISOLATION_TIMEOUT=1 TMPDIR="$GT" bash "$R/_tools/test-all.sh" --changed 2>&1); rc=$?
+check "test-isolation.sh gets its own limit (AFC_ISOLATION_TIMEOUT)" \
+  '[[ $rc -ne 0 && "$out" == *"test-isolation.sh=1s"* && "$out" == *"_tools/test-isolation.sh timed out after 1s"* ]]' "rc=$rc $out"
+out=$(TMPDIR="$GT" bash "$R/_tools/test-all.sh" --changed 2>&1); rc=$?
+check "the default isolation limit (420 s) lets a slow run finish" \
+  '[[ $rc -eq 0 && "$out" == *"test-isolation.sh=420s"* && "$out" == *"ok:   _tools/test-isolation.sh"* ]]' "rc=$rc $out"
+git -C "$R" checkout -q -- _tools/test-isolation.sh
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))
