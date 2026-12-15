@@ -284,6 +284,28 @@ check "the default isolation limit (420 s) lets a slow run finish" \
   '[[ $rc -eq 0 && "$out" == *"test-isolation.sh=420s"* && "$out" == *"ok:   _tools/test-isolation.sh"* ]]' "rc=$rc $out"
 git -C "$R" checkout -q -- _tools/test-isolation.sh
 
+echo "8. test-isolation.sh re-runs only the guarded suites that changed (#373)"
+printf '#!/usr/bin/env bash\necho "iso-args:[$*]"\necho "1 passed, 0 failed"\n' > "$R/_tools/test-isolation.sh"
+git -C "$R" add _tools && nc -m "isolation arg stub"
+iso_args() { grep -o 'iso-args:\[[^]]*\]' <<<"$1" | head -n 1; }
+printf '# edit\n' >> "$R/_tools/test-ticket.sh"
+git -C "$R" add _tools && nc -m "edit one guarded suite"
+out=$(TMPDIR="$GT" bash "$R/_tools/test-all.sh" --head 2>&1); rc=$?
+check "--head: one changed guarded suite is the only one passed to test-isolation.sh" \
+  '[[ $rc -eq 0 && "$out" == *"ok:   _tools/test-isolation.sh test-ticket.sh ("* ]]' "rc=$rc $out"
+printf '# edit\n' >> "$R/_tools/test-chat.sh"; printf '# edit\n' >> "$R/_tools/test-ticket.sh"
+out=$(TMPDIR="$GT" bash "$R/_tools/test-all.sh" --changed 2>&1); rc=$?
+check "two changed guarded suites are passed in the default order" \
+  '[[ $rc -eq 0 && "$out" == *"ok:   _tools/test-isolation.sh test-ticket.sh test-chat.sh ("* ]]' "rc=$rc $out"
+printf '# edit\n' >> "$R/_tools/test-isolation.sh"
+out=$(TMPDIR="$GT" bash "$R/_tools/test-all.sh" --changed 2>&1); rc=$?
+check "a change to test-isolation.sh itself runs it with no args (all default suites)" \
+  '[[ $rc -eq 0 && "$out" == *"ok:   _tools/test-isolation.sh ("* ]]' "rc=$rc $out"
+git -C "$R" checkout -q -- _tools
+out=$(TMPDIR="$GT" bash "$R/_tools/test-all.sh" --all 2>&1); rc=$?
+check "--all runs test-isolation.sh with no args" \
+  '[[ $rc -eq 0 && "$out" == *"ok:   _tools/test-isolation.sh ("* ]]' "rc=$rc $out"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

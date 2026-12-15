@@ -105,6 +105,12 @@ fi
 # ---- 1. Deterministic file -> suite routing --------------------------------------------------
 declare -A SEEN_SUITES=()
 SUITES=()
+# test-isolation.sh re-runs the suites it guards (#373): all of them when it changes or on --all,
+# else only the guarded suites that changed, so a one-suite change stays under ready-qa's 180 s.
+ISO_GUARDED=(test-ticket.sh test-autohandoff.sh test-compat.sh test-turn.sh test-chat.sh)   # its default list
+ISO_FULL=0
+declare -A ISO_PICK=()
+ISO_ARGS=()
 add_suite() {
   local s="$1"
   if [[ "$MODE" == "staged" ]]; then     # the suite must be in the index: that copy is the one that runs
@@ -204,10 +210,20 @@ else
     esac
     # Third table: the live-fleet leak guard (#363) covers itself and every suite in its default list.
     case "$f" in
-      _tools/test-isolation.sh|_tools/test-ticket.sh|_tools/test-autohandoff.sh|_tools/test-compat.sh|_tools/test-turn.sh|_tools/test-chat.sh)
+      _tools/test-isolation.sh)
+        ISO_FULL=1
+        add_suite test-isolation.sh ;;
+      _tools/test-ticket.sh|_tools/test-autohandoff.sh|_tools/test-compat.sh|_tools/test-turn.sh|_tools/test-chat.sh)
+        ISO_PICK[${f#_tools/}]=1
         add_suite test-isolation.sh ;;
     esac
   done
+  [[ "$MODE" == "all" ]] && ISO_FULL=1
+  if (( ! ISO_FULL )); then        # no args = its full default list, so pass names only for a partial run
+    for s in "${ISO_GUARDED[@]}"; do
+      [[ -n "${ISO_PICK[$s]+x}" ]] && ISO_ARGS+=("$s")
+    done
+  fi
 fi
 
 if (( LIST_ONLY )); then
@@ -400,6 +416,8 @@ else
     log="$(mktemp /tmp/acf-gate-suite.XXXXXX)"
     t0=$SECONDS
     s_cap="$SUITE_TIMEOUT"
+    s_args=()
+    [[ "$s" == "test-isolation.sh" ]] && s_args=("${ISO_ARGS[@]}")
     if [[ "$s" == "test-fleet.sh" && -z "${AFC_TEST_TIMEOUT:-}" ]] && (( FLEET_TIMEOUT > s_cap )); then
       s_cap="$FLEET_TIMEOUT"
     fi
@@ -408,22 +426,23 @@ else
     fi
     if command -v timeout >/dev/null 2>&1; then
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
-        timeout "$s_cap" bash "$SRC/_tools/$s" >"$log" 2>&1
+        timeout "$s_cap" bash "$SRC/_tools/$s" "${s_args[@]}" >"$log" 2>&1
       rc=$?
     else
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
-        bash "$SRC/_tools/$s" >"$log" 2>&1
+        bash "$SRC/_tools/$s" "${s_args[@]}" >"$log" 2>&1
       rc=$?
     fi
     dt=$((SECONDS - t0))
     summary="$(tail -n 3 "$log" | grep -E 'passed|failed' | tail -n 1 | xargs 2>/dev/null || true)"
+    label="_tools/$s${s_args[*]:+ ${s_args[*]}}"
     if (( rc == 0 )); then
-      ok "_tools/$s (${dt}s${summary:+ · $summary})"
+      ok "$label (${dt}s${summary:+ · $summary})"
     elif (( rc == 124 )); then
-      bad "_tools/$s timed out after ${s_cap}s"
+      bad "$label timed out after ${s_cap}s"
     else
       tail_err="$(tail -n 6 "$log" | tr '\n' ' ')"
-      bad "_tools/$s (exit $rc, ${dt}s)" "$tail_err"
+      bad "$label (exit $rc, ${dt}s)" "$tail_err"
     fi
     rm -f "$log"
   done
