@@ -498,6 +498,121 @@ check "epochs lists #0 baseline + chunks, threads --epoch slices #2/#0 only, and
   '[[ "$ep5_out" == *"#0   baseline"* && "$t2_out" == *"BATCH_L2_WORK"* && "$t2_out" != *"BATCH_L5_WORK"* && "$t0_out" == *"BATCH_L0_BASELINE"* && "$t0_out" != *"BATCH_L2_WORK"* && $rc_t -eq 2 && $rc_r1 -eq 2 && $rc_r2 -eq 1 && $rc_r3 -eq 2 ]]' \
   "rc=$rc_t/$rc_r1/$rc_r2/$rc_r3 ep=$ep5_out t2=$t2_out t0=$t0_out"
 
+echo "9. Gemini JSON and Agy database: a failed read keeps the last valid archive (#81)"
+H9="$T/home9"; PROJ9="$T/proj9"; CACHE9="$T/cache9"; LIST9="$T/log-projects9"
+G9_DIR="$H9/.gemini/tmp/ph9/chats"
+G9_SRC="$G9_DIR/session-2026-12-01T10-00-55555555.json"
+A9_DIR="$H9/.gemini/antigravity-cli/conversations"
+A9_SRC="$A9_DIR/66666666-6666-6666-6666-666666666666.db"
+mkdir -p "$H9/.config/agents" "$G9_DIR" "$A9_DIR" "$PROJ9" "$CACHE9"
+printf 'proj9\n' > "$PROJ9/CLAUDE.md"
+printf '%s\n' "$PROJ9" > "$H9/.gemini/tmp/ph9/.project_root"
+printf 'log-md on\n' > "$H9/.config/agents/settings"
+
+run_logs9() {
+  env -u AFC_LOGS_CACHE -u AFC_LOGS_LIST -u AFC_LOGS_HOME -u AGENTS_SETTINGS \
+    HOME="$H9" AFC_LOGS_CACHE="$CACHE9" AFC_LOGS_LIST="$LIST9" AFC_LOGS_HOME="$PROJ9" \
+    AGENTS_SETTINGS="$H9/.config/agents/settings" python3 "$LOGS" "$@"
+}
+
+# write_g9 MARKER: a valid Gemini JSON chat whose reply carries MARKER
+write_g9() {
+  cat > "$G9_SRC" <<EOF
+{"sessionId":"55555555-5555-5555-5555-555555555555","startTime":"2026-12-01T10:00:00.000Z",
+ "lastUpdated":"2026-12-01T10:00:09.000Z","messages":[
+ {"id":"g1","type":"user","timestamp":"2026-12-01T10:00:01.000Z","content":"Gemini json prompt kappa41"},
+ {"id":"g2","type":"gemini","timestamp":"2026-12-01T10:00:05.000Z","model":"gemini-x","content":"Gemini reply $1",
+  "tokens":{"input":120,"output":30}}]}
+EOF
+}
+
+# write_a9 MARKER: a valid Agy conversation database (steps 14 = prompt, 15 = reply; usage in gen_metadata)
+write_a9() {
+  python3 - "$A9_SRC" "$1" <<'PY'
+import os, sqlite3, sys
+path, marker = sys.argv[1:]
+def vint(n):
+    out = b""
+    while True:
+        b = n & 127; n >>= 7
+        if n: out += bytes([b | 128])
+        else: return out + bytes([b])
+def fld(num, val):
+    if isinstance(val, int):
+        return vint(num << 3) + vint(val)
+    val = val.encode() if isinstance(val, str) else val
+    return vint((num << 3) | 2) + vint(len(val)) + val
+if os.path.exists(path):
+    os.remove(path)
+db = sqlite3.connect(path)
+db.execute("CREATE TABLE steps (idx INTEGER, step_type INTEGER, step_payload BLOB, metadata BLOB)")
+db.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+meta = lambda t: fld(1, fld(1, t))
+db.execute("INSERT INTO steps VALUES (0, 14, ?, ?)", (fld(19, fld(2, "Agy prompt omega63")), meta(1764583200)))
+db.execute("INSERT INTO steps VALUES (1, 15, ?, ?)", (fld(20, fld(1, f"Agy reply {marker}")), meta(1764583205)))
+db.execute("INSERT INTO gen_metadata VALUES (0, ?)", (fld(1, fld(21, "agy-model") + fld(4, fld(2, 200) + fld(3, 40))),))
+db.commit(); db.close()
+PY
+}
+
+# snap9: everything a failed read must leave alone, as one comparable text
+snap9() {
+  python3 - "$PROJ9/logs/acf" "$CACHE9/state.json" "$G9_SRC" "$A9_SRC" <<'PY'
+import hashlib, json, os, sqlite3, sys
+d, state_file, gsrc, asrc = sys.argv[1:]
+db = sqlite3.connect(os.path.join(d, "acf.db"))
+out = []
+for tid in ("gemini:session-2026-12-01T10-00-55555555", "agy:66666666-6666-6666-6666-666666666666"):
+    t = db.execute("SELECT tokens_in, tokens_out, md_file FROM threads WHERE id=?", (tid,)).fetchone()
+    n = db.execute("SELECT count(*) FROM entries WHERE thread=?", (tid,)).fetchone()[0]
+    md = os.path.join(d, t[2]) if t and t[2] else ""
+    mdh = hashlib.sha1(open(md, "rb").read()).hexdigest()[:12] if md and os.path.isfile(md) else "no-md"
+    out.append(f"{tid} entries={n} tok={t[0] if t else None}/{t[1] if t else None} md={mdh}")
+for w in ("kappa41", "omega63", "lambda52", "sigma74"):
+    out.append(f"fts {w}={db.execute('SELECT count(*) FROM entries_fts WHERE entries_fts MATCH ?', (w,)).fetchone()[0]}")
+for p in (gsrc, asrc):
+    out.append(f"src {os.path.basename(p)}={db.execute('SELECT offset, size, mtime FROM sources WHERE path=?', (p,)).fetchone()}")
+st = json.load(open(state_file))
+for p in (gsrc, asrc):
+    out.append(f"state {os.path.basename(p)}={st.get(p, {}).get('size')}")
+print("\n".join(out))
+PY
+}
+
+write_g9 lambda52; write_a9 lambda52
+v_out=$(run_logs9 run --force 2>&1); v_rc=$?
+v_snap=$(snap9 2>&1)
+check "valid Gemini JSON and Agy database import with entries, tokens, search rows and Markdown" \
+  '[[ $v_rc -eq 0 && "$v_snap" == *"gemini:session-2026-12-01T10-00-55555555 entries=2 tok=120/30 md="* && "$v_snap" == *"agy:66666666-6666-6666-6666-666666666666 entries=2 tok=200/40 md="* && "$v_snap" != *"no-md"* && "$v_snap" == *"fts kappa41=1"* && "$v_snap" == *"fts omega63=1"* && "$v_snap" == *"fts lambda52=2"* ]]' \
+  "rc=$v_rc out=$v_out snap=$v_snap"
+
+# Break both sources: cut the Gemini JSON in half, replace the Agy database with unreadable bytes
+head -c 150 "$G9_SRC" > "$G9_SRC.cut" && mv "$G9_SRC.cut" "$G9_SRC"
+printf 'this is not a sqlite database, just junk bytes for the test\n' > "$A9_SRC"
+f_out=$(run_logs9 run --force 2>&1); f_rc=$?
+f_snap=$(snap9 2>&1)
+check "truncated Gemini JSON keeps the saved thread and reports the file (non-zero exit)" \
+  '[[ $f_rc -ne 0 && "$f_out" == *"$G9_SRC"* && "$f_snap" == *"gemini:session-2026-12-01T10-00-55555555 entries=2 tok=120/30"* && "$f_snap" == *"fts kappa41=1"* ]]' \
+  "rc=$f_rc out=$f_out snap=$f_snap"
+check "unreadable Agy database keeps the saved thread and reports the file (non-zero exit)" \
+  '[[ $f_rc -ne 0 && "$f_out" == *"$A9_SRC"* && "$f_snap" == *"agy:66666666-6666-6666-6666-666666666666 entries=2 tok=200/40"* && "$f_snap" == *"fts omega63=1"* ]]' \
+  "rc=$f_rc out=$f_out snap=$f_snap"
+check "failed reads leave entries, tokens, search rows, Markdown, sources and state.json unchanged" \
+  '[[ "$f_snap" == "$v_snap" ]]' "before=$v_snap after=$f_snap"
+
+r_out=$(run_logs9 run --force 2>&1); r_rc=$?
+r_snap=$(snap9 2>&1)
+check "unchanged broken inputs are retried next run (checkpoint not advanced) and still reported" \
+  '[[ $r_rc -ne 0 && "$r_out" == *"$G9_SRC"* && "$r_out" == *"$A9_SRC"* && "$r_out" == *"2 source file(s) failed to read"* && "$r_snap" == "$v_snap" ]]' \
+  "rc=$r_rc out=$r_out snap=$r_snap"
+
+write_g9 sigma74; write_a9 sigma74
+ok_out=$(run_logs9 run --force 2>&1); ok_rc=$?
+ok_snap=$(snap9 2>&1)
+check "valid data afterwards imports normally and replaces the kept archive" \
+  '[[ $ok_rc -eq 0 && "$ok_out" != *"failed"* && "$ok_snap" == *"fts sigma74=2"* && "$ok_snap" == *"fts lambda52=0"* && "$ok_snap" == *"entries=2 tok=120/30"* && "$ok_snap" == *"entries=2 tok=200/40"* && "$ok_snap" != *"no-md"* && "$ok_snap" != "$v_snap" ]]' \
+  "rc=$ok_rc out=$ok_out snap=$ok_snap"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

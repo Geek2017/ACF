@@ -519,6 +519,11 @@ class Store:
             os.remove(old)
         self.db.execute("UPDATE threads SET md_file=? WHERE id=?", (name, tid))
 
+    def rollback(self):
+        """Undo this store's uncommitted rows (a source whose read failed part-way)."""
+        if self.db is not None:
+            self.db.rollback()
+
     def commit(self):
         for f in self.md_handles.values():
             f.flush()
@@ -840,24 +845,37 @@ def codex_read(st, src, tid, offset):
     return box[0]
 
 
-def gemini_messages(path):
-    """A Gemini chat file -> (header dict, ordered list of messages), with its $patch edits applied."""
-    header, msgs, order, notes = {}, {}, [], []
+def gemini_json(raw):
+    """A whole-file Gemini chat (.json) -> (header, messages). ValueError when it is not one
+    complete chat object (cut short mid-write, say), so the saved thread is not replaced by it."""
     try:
-        raw = open(path, encoding="utf-8", errors="replace").read()
-    except OSError:
-        return header, []
+        d = json.loads(raw)
+    except ValueError as e:
+        raise ValueError(f"not a complete Gemini chat file ({e})") from None
+    if not isinstance(d, dict):
+        raise ValueError("not a Gemini chat object")
+    msgs = d.get("messages") or []
+    if not isinstance(msgs, list) or not all(isinstance(m, dict) for m in msgs):
+        raise ValueError("Gemini chat has no valid list of messages")
+    return {k: v for k, v in d.items() if k != "messages"}, msgs
+
+
+def gemini_messages(path):
+    """A Gemini chat file -> (header dict, ordered list of messages), with its $patch edits applied.
+    Raises OSError or ValueError when the file cannot be read or holds no Gemini record at all."""
+    header, msgs, order, notes = {}, {}, [], []
+    raw = open(path, encoding="utf-8", errors="replace").read()
     if path.endswith(".json"):
-        try:
-            d = json.loads(raw)
-        except ValueError:
-            return header, []
-        return {k: v for k, v in d.items() if k != "messages"}, d.get("messages") or []
+        return gemini_json(raw)
+    seen = 0
     for line in raw.splitlines():
         try:
             d = json.loads(line)
         except ValueError:
+            continue        # one line cut short mid-write: the rest still counts
+        if not isinstance(d, dict):
             continue
+        seen += 1
         if "$set" in d:
             header.update(d["$set"] if isinstance(d["$set"], dict) else {})
         elif "$patch" in d:
@@ -876,6 +894,8 @@ def gemini_messages(path):
                 msgs[d["id"]].update(d)
             else:
                 msgs[d["id"]] = d; order.append(d["id"])
+    if raw.strip() and not seen:
+        raise ValueError("no readable Gemini record in the file")
     return header, [msgs[i] for i in order]
 
 
@@ -974,15 +994,9 @@ def agy_read(st, src, tid, _offset):
                 cwd = uris[0].replace("file://", "")
     except (sqlite3.Error, ValueError):
         pass
+    steps, gens = agy_rows(path)       # before clear(): a failed read must keep the saved thread
     st.clear(tid)
     st.thread(tid, title=title, cwd=cwd)
-    try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-        steps = db.execute("SELECT idx, step_type, step_payload, metadata FROM steps ORDER BY idx").fetchall()
-        gens = db.execute("SELECT data FROM gen_metadata ORDER BY idx").fetchall()
-        db.close()
-    except sqlite3.Error:
-        return os.path.getsize(path)
     model = None
     tin = tout = 0
     for (data,) in gens:
@@ -1027,6 +1041,18 @@ def agy_read(st, src, tid, _offset):
                 st.add(tid, ts, "system", f"step {stype}", None, txt)
     span.save(st, tid)
     return os.path.getsize(path)
+
+
+def agy_rows(path):
+    """(steps, gen_metadata rows) of one Antigravity conversation database. sqlite3.Error when the
+    file is not a readable database with those tables (replaced, cut short or still being made)."""
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        steps = db.execute("SELECT idx, step_type, step_payload, metadata FROM steps ORDER BY idx").fetchall()
+        gens = db.execute("SELECT data FROM gen_metadata ORDER BY idx").fetchall()
+    finally:
+        db.close()
+    return steps, gens
 
 
 READ = {"claude": claude_read, "codex": codex_read, "gemini": gemini_read, "agy": agy_read}
@@ -1131,7 +1157,7 @@ def run(dry=False, force=False):
             continue
         todo.append((src, stt, prev))
     todo.sort(key=lambda x: x[1].st_mtime)
-    done = 0
+    done = failed = 0
     for src, stt, prev in todo:
         tool, acct, path, parent = src
         project = (prev or {}).get("project") or project_for(src_cwd(src))
@@ -1148,7 +1174,10 @@ def run(dry=False, force=False):
         try:
             new_offset = READ[tool](st, src, tid, offset) if not dry else dry_count(src, offset)
         except (OSError, ValueError, sqlite3.Error) as e:
-            print(f"  skipped {path}: {e}", file=sys.stderr)
+            st.rollback()
+            failed += 1
+            print(f"afc-logs: could not read {path}: {e}; kept its saved thread, will retry next run",
+                  file=sys.stderr)
             continue
         if dry:
             st.added += new_offset
@@ -1191,6 +1220,9 @@ def run(dry=False, force=False):
         print(f"  {t:7s} {n} entries")
     for p, (files, n) in sorted(per_project.items(), key=lambda x: -x[1][1]):
         print(f"  -> {os.path.join(p, SUB)}  ({files} file(s), {n} entries)")
+    if failed:
+        print(f"{failed} source file(s) failed to read (see above); they are retried next run", file=sys.stderr)
+        return 1
     return 0
 
 
