@@ -1197,6 +1197,96 @@ finally:
     collab._deliver = orig_deliver
 PY
 
+# Hookless (OpenCode) queue packing (#92): whole messages only, ack only what was typed, rest stays queued in order.
+# Fully mocked: no tmux, own collab.db per case; _deliver records the payload instead of typing it.
+cat > "$T/hookless-pack.py" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import collab
+case = sys.argv[2]
+LIM = collab.HOOKLESS_INLINE_MAX
+pane = {"pane": "%92", "pid": "1", "agent": "oc", "busy": "", "project": "P92"}
+collab.list_panes = lambda: [pane]
+collab.group_key = lambda p: "P92"
+collab.asleep_spec = lambda pid: False
+collab.agent_tool = lambda pid: "OpenCode"
+collab._pane_tail = lambda pid, lines=30: ""
+typed, ok_box = [], [True]
+def fake_deliver(p, wake, screen, pointer):
+    assert pointer is False, "hookless delivery must never be a pointer"
+    if ok_box[0]:
+        typed.append(wake)
+    return ok_box[0]
+collab._deliver = fake_deliver
+def q(*bodies):
+    return [collab.enqueue("P92", "lead", "%1", "oc", "%92", b, status="unread") for b in bodies]
+def flush():
+    return collab.flush_unread(min_age=0.0, target_pane="%92", project="P92")
+def unread():
+    return [m["id"] for m in collab.peek_inbox("%92", project="P92")]
+def part(b):
+    return f"[collab from @lead] {b}"
+if case == "batch":
+    ids = q("first-92", "second-92", "third-92")
+    res = flush()
+    assert res == [("%92", "oc", ids)], res
+    assert typed == [" | ".join(part(b) for b in ("first-92", "second-92", "third-92"))], typed
+    assert unread() == [], unread()
+elif case == "retry":   # the ticket repro: 2 x 1,250 chars + sentinel
+    one, two = "ONE_START" + "a" * 1232 + "ONE_END!", "TWO_START" + "b" * 1232 + "TWO_END!"
+    ids = q(one, two, "SENTINEL-92")
+    r1 = flush()
+    assert r1 == [("%92", "oc", ids[:1])] and typed == [part(one)], (r1, [len(t) for t in typed])
+    assert unread() == ids[1:], unread()
+    r2 = flush()
+    assert r2 == [("%92", "oc", ids[1:])], r2
+    assert typed[1] == part(two) + " | " + part("SENTINEL-92"), typed[1][-80:]
+    assert unread() == [] and all(len(t) <= LIM for t in typed), unread()
+elif case == "exact":
+    base = len(part("")) * 2 + len(" | ")
+    a = "A" * ((LIM - base) // 2)
+    b = "B" * (LIM - base - len(a))
+    ids = q(a, b)
+    payload, got = collab._pack_hookless(collab.peek_inbox("%92", project="P92"))
+    assert len(payload) == LIM and got == ids, (len(payload), got)
+    p2, got2 = collab._pack_hookless([{"id": 1, "from_agent": "lead", "body": a},
+                                      {"id": 2, "from_agent": "lead", "body": b + "x"}])
+    assert got2 == [1] and p2 == part(a), (got2, len(p2))
+    assert flush() == [("%92", "oc", ids)] and len(typed[0]) == LIM and unread() == [], typed
+elif case == "fail":
+    ids = q("keep-1", "keep-2")
+    ok_box[0] = False
+    assert flush() == [] and unread() == ids, unread()
+    assert flush() == [] and unread() == ids, unread()
+    ok_box[0] = True
+    assert flush() == [("%92", "oc", ids)] and unread() == [], unread()
+    assert typed == [part("keep-1") + " | " + part("keep-2")], typed
+elif case == "oversized":
+    big = "BIG_START\x1b[31m\n" + "z" * 2500 + "BIG_END"   # a handoff dossier: > MSG_MAX, screen bytes
+    ids = q(big, "after-big")
+    r1 = flush()
+    assert r1 == [("%92", "oc", ids[:1])], r1
+    w = typed[0]
+    assert len(w) <= LIM and w.startswith(f"[collab #{ids[0]} from @lead] BIG_START [31m ⏎ zzz"), w[:60]
+    assert not collab.CONTROL_RE.search(w), "control characters must never be typed into a pane"
+    assert "BIG_END" not in w and w.endswith(f"`afc-collab log 100` and read #{ids[0]})"), w[-120:]
+    assert unread() == ids[1:], unread()
+    assert flush() == [("%92", "oc", ids[1:])] and typed[1] == part("after-big") and unread() == []
+    row = [r for r in collab.recent_log("P92", limit=5) if r["id"] == ids[0]][0]
+    assert row["body"] == big, "full body must stay in collab.db for afc-collab log"
+else:
+    sys.exit(f"unknown case {case}")
+PY
+for _hk in "batch:full batch of short messages goes in one payload, in order, all acked" \
+           "retry:2x1,250-char msgs + sentinel: call 1 types msg 1 whole and acks only it; call 2 brings msg 2 + sentinel in order" \
+           "exact:payload of exactly HOOKLESS_INLINE_MAX chars is sent whole; one char more leaves the last message queued" \
+           "fail:failed delivery acks nothing; the next good delivery brings the queue in order" \
+           "oversized:one message over the bound is cut with #id + afc-collab log pointer, acked, full body kept; next msg waits"; do
+  _case=${_hk%%:*}; _desc=${_hk#*:}
+  _out=$(AGENTS_COLLAB_DB="$T/hk92-$_case/collab.db" python3 -I -B "$T/hookless-pack.py" "$HERE/lib/afc" "$_case" 2>&1) \
+    && ok "hookless pack: $_desc" || bad "hookless pack $_case" "$_out"
+done
+
 echo "Lead+SWE Pair auto-collab and Lead auto-open authority"
 # Start clean: collab off and neither @collab nor @collab_stopped set on ProjA
 inpane "$A" collab stop >/dev/null

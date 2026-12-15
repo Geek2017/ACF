@@ -1259,15 +1259,51 @@ def _has_prompt_hook(pane):
     return agent_tool(pane.get("pid", "")) != "OpenCode"
 
 
-def _format_hookless_inline(msgs):
-    """Format full bounded inline text for hookless CLIs (OpenCode) that cannot drain #id pointers."""
-    parts = []
+HOOKLESS_SEP = " | "
+
+
+def _flat_stored(body):
+    """A stored collab.db body as one safe line to type: like _flat, but never raises. Handoff dossiers
+    are longer than MSG_MAX and may hold control characters copied from a screen; those become spaces."""
+    text = str(body or "").replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    text = CONTROL_RE.sub(" ", text)
+    return " ⏎ ".join(ln.strip() for ln in text.split("\n") if ln.strip())
+
+
+def _hookless_part(m):
+    return f"[collab from @{m['from_agent']}] {_flat_stored(m['body'])}"
+
+
+def _hookless_cut(m, limit):
+    """One message longer than `limit` on its own: cut it and say where its full body is (#id in collab.db)."""
+    head = f"[collab #{m['id']} from @{m['from_agent']}] "
+    tail = f"… (cut to fit {limit} chars; full text: run `afc-collab log 100` and read #{m['id']})"
+    room = max(0, limit - len(head) - len(tail))
+    return head + _flat_stored(m["body"])[:room].rstrip() + tail
+
+
+def _pack_hookless(msgs, limit=HOOKLESS_INLINE_MAX):
+    """Pack whole messages, in queue order, into one payload of at most `limit` chars for hookless CLIs
+    (OpenCode), which cannot drain #id pointers.
+
+    Returns (payload, ids): ids are only the messages the payload carries. Packing stops before the
+    first message that does not fit; it and the rest stay queued, in order, for the next delivery.
+    A first message longer than `limit` on its own is cut with a pointer to its #id, so the queue moves.
+    """
+    parts, ids, size = [], [], 0
     for m in msgs:
-        parts.append(f"[collab from @{m['from_agent']}] {_flat(m['body'])}")
-    combined = " | ".join(parts)
-    if len(combined) > HOOKLESS_INLINE_MAX:
-        combined = combined[:HOOKLESS_INLINE_MAX].rstrip() + "… (run `afc-collab log` for full text)"
-    return combined
+        part = _hookless_part(m)
+        add = len(part) + (len(HOOKLESS_SEP) if parts else 0)
+        if size + add > limit:
+            break
+        parts.append(part)
+        ids.append(m["id"])
+        size += add
+    if parts:
+        return HOOKLESS_SEP.join(parts), ids
+    if msgs:
+        return _hookless_cut(msgs[0], limit), [msgs[0]["id"]]
+    return "", []
 
 
 def _flush_state_path():
@@ -1400,11 +1436,12 @@ def flush_unread(min_age=3.0, target_pane="", project=""):
             if age > 0.0 and (now - last_ts) < FLUSH_COOLDOWN:
                 continue
             screen = _pane_tail(p["pane"])
-            flat_first = _flat(lead_msg["body"])
+            flat_first = _flat_stored(lead_msg["body"])
             hookless = not _has_prompt_hook(p)
             inline = hookless or (len(msgs) == 1 and len(flat_first) <= WAKE_INLINE_MAX)
+            ids = [m["id"] for m in msgs]
             if hookless:
-                wake = _format_hookless_inline(msgs)
+                wake, ids = _pack_hookless(msgs)      # only whole messages; the rest wait for the next call
             elif inline:
                 wake = f"[collab from @{lead_msg['from_agent']}] {flat_first}"
             else:
@@ -1412,12 +1449,12 @@ def flush_unread(min_age=3.0, target_pane="", project=""):
                 wake = f"[collab #{lead_msg['id']} from @{lead_msg['from_agent']}]{extra} {flat_first[:110].rstrip()}…"
             if _deliver(p, wake, screen, pointer=not inline):
                 if inline:
-                    mark_delivered([m["id"] for m in msgs] if hookless else [lead_msg["id"]])
+                    mark_delivered(ids)
                     fst.pop(key, None)
                 else:
                     fst[key] = {"n": attempts + 1, "ts": now}
                 fst_dirty = True
-                delivered.append((p["pane"], p.get("agent") or p["pane"], [m["id"] for m in msgs]))
+                delivered.append((p["pane"], p.get("agent") or p["pane"], ids))
         if fst_dirty:
             _save_flush_state(fst)
     return delivered
@@ -1464,7 +1501,7 @@ def send(from_pane, target, text, auto_on=False, one_shot=False, skipped=None):
             hookless = not _has_prompt_hook(p)
             inline = short_inline or hookless
             if hookless and not short_inline:
-                wake = _format_hookless_inline([{"from_agent": me["agent"], "body": raw_body}])
+                wake, _ = _pack_hookless([{"id": msg_id, "from_agent": me["agent"], "body": raw_body}])
             elif inline:
                 wake = f"[collab from @{me['agent']}] {flat_text}"
             else:
