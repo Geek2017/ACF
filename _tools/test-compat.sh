@@ -31,6 +31,11 @@ cleanup() {
   (( KEEP )) && echo "kept: $T" || rm -rf "$T"
 }
 trap cleanup EXIT
+# Never reach the live fleet (#363): no inherited tmux server, pane or collab store for the whole suite.
+# Default TMUX_TMPDIR: some checks run tmux under env -i, which drops it. Every server here has its own -L name.
+unset TMUX TMUX_PANE TMUX_TMPDIR AGENTS_SOCK AGENTS_COLLAB_DB
+export XDG_RUNTIME_DIR="$T/run"
+mkdir -p "$XDG_RUNTIME_DIR"
 
 pass=0; fail=0
 ok()  { echo "  ok:   $1"; pass=$((pass + 1)); }

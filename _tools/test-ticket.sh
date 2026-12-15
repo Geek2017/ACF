@@ -23,6 +23,10 @@ TICKET="$HERE/bin/afc-ticket"
 LIB="$HERE/lib/afc"
 T=$(mktemp -d "${TMPDIR:-/tmp}/afc-ticket-test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
+# Never reach the live fleet (#363): no inherited tmux server, pane or collab store for the whole suite.
+unset TMUX TMUX_PANE AGENTS_SOCK AGENTS_COLLAB_DB
+export TMUX_TMPDIR="$T/tx" XDG_RUNTIME_DIR="$T/run"
+mkdir -p "$TMUX_TMPDIR" "$XDG_RUNTIME_DIR"
 
 pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }

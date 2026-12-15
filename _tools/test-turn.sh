@@ -35,6 +35,10 @@ cleanup() {
   (( KEEP )) || rm -rf "$T"
 }
 trap cleanup EXIT
+# Never reach the live fleet (#363): no inherited tmux server, pane or collab store for the whole suite.
+unset TMUX TMUX_PANE AGENTS_SOCK AGENTS_COLLAB_DB
+export TMUX_TMPDIR="$T/tx" XDG_RUNTIME_DIR="$T/run"
+mkdir -p "$TMUX_TMPDIR" "$XDG_RUNTIME_DIR"
 pass=0; fail=0
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2" | head -c 900; }

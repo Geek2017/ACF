@@ -11,6 +11,10 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 [[ $# -eq 0 ]] || { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 T="$(mktemp -d /tmp/acf-test-handoff.XXXXXX)"
 trap 'rm -rf "$T"' EXIT
+# Never reach the live fleet (#363): no inherited tmux server, pane or collab store for the whole suite.
+unset TMUX TMUX_PANE AGENTS_SOCK AGENTS_COLLAB_DB
+export TMUX_TMPDIR="$T/tx" XDG_RUNTIME_DIR="$T/run"
+mkdir -p "$TMUX_TMPDIR" "$XDG_RUNTIME_DIR"
 pass=0; fail=0
 ok()  { echo "  ok:   $1"; pass=$((pass + 1)); }
 bad() { echo "  FAIL: $1${2:+ ($2)}"; fail=$((fail + 1)); }
@@ -432,6 +436,7 @@ check "agents --switch supports non-Claude account handoff and handoff-continue"
 check "settings file documents auto-handoff" 'grep -q "^#auto-handoff 95" "$HERE/config/agents/settings"'
 
 echo "4. This machine (read-only dry run)"
+# The suite runs with no live tmux server (#363), so this runs only against a fleet the suite starts.
 if tmux -L "${AGENTS_SOCK:-agents}" has-session 2>/dev/null; then
   out=$(python3 -I "$HERE/bin/afc-handoff" tick --dry-run 2>&1); rc=$?
   check "dry run over the live fleet exits 0" '[[ $rc -eq 0 ]]' "rc=$rc $out"
@@ -439,7 +444,7 @@ if tmux -L "${AGENTS_SOCK:-agents}" has-session 2>/dev/null; then
   moved=$(awk '$3 == "switch" || $3 == "peer" || $3 == "ask"' <<< "$out")
   check "dry run moves nothing" '[[ -z "$moved" ]]' "$out"
 else
-  echo "  skip  no fleet running"
+  echo "  skip  no fleet running (by design: suites never reach the live fleet)"
 fi
 
 echo "5. End-to-end sandboxed tmux test (real afc-handoff -> agents --switch agy:company)"
