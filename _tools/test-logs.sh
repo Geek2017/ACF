@@ -788,6 +788,125 @@ EOF
   fi
 done
 
+echo "12. Each chat gets its own handover and handoff file, also for matching ID prefixes (#83)"
+H12="$T/home12"; PROJ12="$T/proj12"; CACHE12="$T/cache12"; LIST12="$T/log-projects12"
+G12_DIR="$H12/.gemini/tmp/ph12/chats"
+G12_A="$G12_DIR/session-2026-11-30T09-00-aaaaaaaa.json"
+G12_B="$G12_DIR/session-2026-12-01T09-00-bbbbbbbb.json"
+TID_A="gemini:session-2026-11-30T09-00-aaaaaaaa"; TID_B="gemini:session-2026-12-01T09-00-bbbbbbbb"
+D12="$PROJ12/logs/acf"
+mkdir -p "$H12/.config/agents" "$G12_DIR" "$PROJ12" "$CACHE12"
+printf 'proj12\n' > "$PROJ12/CLAUDE.md"
+printf '%s\n' "$PROJ12" > "$H12/.gemini/tmp/ph12/.project_root"
+printf 'log-md off\n' > "$H12/.config/agents/settings"
+run_logs12() {
+  env -u AFC_LOGS_CACHE -u AFC_LOGS_LIST -u AFC_LOGS_HOME -u AGENTS_SETTINGS \
+    HOME="$H12" AFC_LOGS_CACHE="$CACHE12" AFC_LOGS_LIST="$LIST12" AFC_LOGS_HOME="$PROJ12" \
+    AGENTS_SETTINGS="$H12/.config/agents/settings" python3 "$LOGS" "$@"
+}
+# write_g12 FILE ID MARKER: a valid Gemini JSON chat whose prompt and reply carry MARKER
+write_g12() {
+  cat > "$1" <<EOF
+{"sessionId":"$2","startTime":"2026-12-01T09:00:00.000Z","lastUpdated":"2026-12-01T09:00:09.000Z","messages":[
+ {"id":"q1","type":"user","timestamp":"2026-12-01T09:00:01.000Z","content":"Prompt $3"},
+ {"id":"q2","type":"gemini","timestamp":"2026-12-01T09:00:05.000Z","model":"gemini-x","content":"Reply $3"}]}
+EOF
+}
+# same12 FILE REF: FILE holds exactly what the serial reference export REF holds
+same12() { [[ -f "$1" ]] && cmp -s "$1" "$2"; }
+# ref12 TID DIR: the expected handover (show) and handoff (--stdout) text of one chat
+ref12() {
+  (cd "$PROJ12" && run_logs12 show "$1") > "$2/show" 2>&1
+  (cd "$PROJ12" && run_logs12 handoff "$1" --stdout) > "$2/brief" 2>&1
+}
+leftover12() { find "$D12" -name '*.tmp' | wc -l; }
+
+write_g12 "$G12_A" aaaaaaaa-0000 alpha12; write_g12 "$G12_B" bbbbbbbb-0000 bravo12
+i_out=$(run_logs12 run --force 2>&1); i_rc=$?
+mkdir -p "$T/ref12a" "$T/ref12b"; ref12 "$TID_A" "$T/ref12a"; ref12 "$TID_B" "$T/ref12b"
+fa=$(cd "$PROJ12" && run_logs12 file "$TID_A" 2>&1); fb=$(cd "$PROJ12" && run_logs12 file "$TID_B" 2>&1)
+ha=$(cd "$PROJ12" && run_logs12 handoff "$TID_A" 2>&1); hb=$(cd "$PROJ12" && run_logs12 handoff "$TID_B" 2>&1)
+check "two Gemini chats with matching prefixes import and the references hold their own chat" \
+  '[[ $i_rc -eq 0 && "$(cat "$T/ref12a/show")" == *alpha12* && "$(cat "$T/ref12a/show")" != *bravo12* && "$(cat "$T/ref12b/brief")" == *bravo12* && "$(cat "$T/ref12b/brief")" != *alpha12* ]]' \
+  "rc=$i_rc out=$i_out"
+check "matching prefixes: two different handover files, each holding its own chat" \
+  '[[ "$fa" != "$fb" && "$fa" == "$D12"/handover-*.md && "$fb" == "$D12"/handover-*.md ]] && same12 "$fa" "$T/ref12a/show" && same12 "$fb" "$T/ref12b/show"' \
+  "a=$fa b=$fb"
+check "matching prefixes: two different handoff briefs, each holding its own chat" \
+  '[[ "$ha" != "$hb" && "$ha" == "$D12"/handoff-*.md && "$hb" == "$D12"/handoff-*.md ]] && same12 "$ha" "$T/ref12a/brief" && same12 "$hb" "$T/ref12b/brief"' \
+  "a=$ha b=$hb"
+
+# repeat export: same chat, same path; after the chat grows the file holds the current text
+write_g12 "$G12_A" aaaaaaaa-0000 charlie12
+run_logs12 run --force >/dev/null 2>&1
+ref12 "$TID_A" "$T/ref12a"
+fa2=$(cd "$PROJ12" && run_logs12 file "$TID_A" 2>&1); ha2=$(cd "$PROJ12" && run_logs12 handoff "$TID_A" 2>&1)
+check "repeat export reuses the same handover and handoff path with the current chat" \
+  '[[ "$fa2" == "$fa" && "$ha2" == "$ha" && "$(cat "$fa2")" == *charlie12* && "$(cat "$ha2")" == *charlie12* ]] && same12 "$fa2" "$T/ref12a/show" && same12 "$ha2" "$T/ref12a/brief" && same12 "$fb" "$T/ref12b/show"' \
+  "a=$fa2 ha=$ha2"
+n12=$(find "$D12" -name 'handover-*.md' -o -name 'handoff-*.md' | wc -l)
+check "repeat export leaves one file per chat and command (4) and no temp files" \
+  '[[ $n12 -eq 4 && $(leftover12) -eq 0 ]]' "files=$n12 tmp=$(leftover12) ls=$(ls -A "$D12")"
+
+# simultaneous exports: 4 rounds of file + handoff for both chats at once (16 writers)
+mkdir -p "$T/par12"; pids=()
+for r in 1 2 3 4; do
+  for c in a b; do
+    tid=$TID_A; [[ $c == b ]] && tid=$TID_B
+    (cd "$PROJ12" && run_logs12 file "$tid" > "$T/par12/file-$c-$r" 2>&1; echo $? >> "$T/par12/file-$c-$r") &
+    pids+=($!)
+    (cd "$PROJ12" && run_logs12 handoff "$tid" > "$T/par12/brief-$c-$r" 2>&1; echo $? >> "$T/par12/brief-$c-$r") &
+    pids+=($!)
+  done
+done
+wait "${pids[@]}"
+par_bad=""
+for r in 1 2 3 4; do
+  for c in a b; do
+    want_f=$fa; want_h=$ha; [[ $c == b ]] && { want_f=$fb; want_h=$hb; }
+    [[ "$(cat "$T/par12/file-$c-$r")" == "$want_f"$'\n'0 ]] || par_bad+=" file-$c-$r=$(tr '\n' ' ' < "$T/par12/file-$c-$r")"
+    [[ "$(cat "$T/par12/brief-$c-$r")" == "$want_h"$'\n'0 ]] || par_bad+=" brief-$c-$r=$(tr '\n' ' ' < "$T/par12/brief-$c-$r")"
+  done
+done
+check "16 simultaneous exports all succeed and print their own chat's path" '[[ -z "$par_bad" ]]' "$par_bad"
+check "after simultaneous exports each file is complete with its own chat and no temp file is left" \
+  'same12 "$fa" "$T/ref12a/show" && same12 "$fb" "$T/ref12b/show" && same12 "$ha" "$T/ref12a/brief" && same12 "$hb" "$T/ref12b/brief" && [[ $(leftover12) -eq 0 ]]' \
+  "tmp=$(leftover12) ls=$(ls -A "$D12")"
+
+# a writer that fails part-way leaves the old file whole, removes its temp file and raises
+fail_out=$(HOME="$H12" AGENTS_SETTINGS="$H12/.config/agents/settings" python3 - "$LOGS" "$D12" <<'PY' 2>&1
+import importlib.machinery, importlib.util, os, sys
+logs, d = sys.argv[1:]
+spec = importlib.util.spec_from_loader("afc_logs", importlib.machinery.SourceFileLoader("afc_logs", logs))
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+name = m.chat_file_name("handover", "gemini:session-2026-11-30T09-00-aaaaaaaa")
+assert name == m.chat_file_name("handover", "gemini:session-2026-11-30T09-00-aaaaaaaa"), "not stable"
+assert name != m.chat_file_name("handover", "gemini:session-2026-12-01T09-00-bbbbbbbb"), "collides"
+assert name != m.chat_file_name("handover", "claude:session-2026-11-30T09-00-aaaaaaaa"), "provider ignored"
+assert m.chat_file_name("handoff", ":::").startswith("handoff-thread-"), "empty id"
+path = os.path.join(d, name)
+before = open(path, "rb").read()
+def boom(f):
+    f.write("half a file")
+    raise RuntimeError("disk gone")
+try:
+    m.write_whole(path, boom)
+    print("no error raised")
+except RuntimeError as e:
+    left = [f for f in os.listdir(d) if f.endswith(".tmp")]
+    print(f"raised={e} same={open(path, 'rb').read() == before} tmp={len(left)} name={name}")
+PY
+)
+check "chat_file_name is stable and unique; a failed write raises, keeps the old file, leaves no temp" \
+  '[[ "$fail_out" == "raised=disk gone same=True tmp=0 name=handover-session20261-"*.md ]]' "$fail_out"
+
+# a run still removes handover/handoff files (and stray temp files) older than a day, and keeps new ones
+stale_tmp="$D12/.handover-x.md.stale.tmp"; : > "$stale_tmp"
+touch -d '2 days ago' "$fa" "$hb" "$stale_tmp"
+run_logs12 run --force >/dev/null 2>&1
+check "a run prunes day-old handover, handoff and temp files and keeps the fresh ones" \
+  '[[ ! -e "$fa" && ! -e "$hb" && ! -e "$stale_tmp" && -f "$fb" && -f "$ha" ]]' "ls=$(ls -A "$D12")"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

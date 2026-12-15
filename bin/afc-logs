@@ -23,7 +23,8 @@ Where it goes, per project:   <project>/logs/acf/acf.db     one file: the search
 With "log-md on" in ~/.config/agents/settings a readable <date>_<tool>_<words>.md is written beside
 it for every thread as well. Off by default: every sub-agent is a thread of its own, so one chat
 that starts 200 sub-agents left 200 files. `afc-logs show` prints any thread from the database.
-`afc-logs file` (used when a chat is handed to another tool) writes logs/acf/handover-<id>.md; a
+`afc-logs file` (used when a chat is handed to another tool) writes logs/acf/handover-<id>-<hash>.md
+(handoff: handoff-<id>-<hash>.md; <hash> is of the full thread ID, so each chat has its own file); a
 run removes those again after a day. prune-md deletes only files the database lists as its own,
 and only after the database passed a check: their text stays in acf.db.
 "Project" is the fleet project the agent ran in (~/.config/agents/projects), else the nearest
@@ -41,7 +42,7 @@ Outside the projects it keeps only: ~/.config/agents/log-projects (the folders t
 and ~/.cache/acf-logs/ (which source files were read how far; no chat text). A run skips itself
 when the machine's CPU or RAM is at 85% or more, unless --force.
 """
-import datetime, fcntl, glob, hashlib, json, math, os, re, shutil, sqlite3, stat, subprocess, sys, time, urllib.parse
+import datetime, fcntl, glob, hashlib, json, math, os, re, shutil, sqlite3, stat, subprocess, sys, tempfile, time, urllib.parse
 
 HOME = os.path.expanduser("~")
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -1265,7 +1266,7 @@ def run(dry=False, force=False):
             except (OSError, sqlite3.Error):
                 pass
         for p in all_projects():
-            for pat in ("handover-*.md", "handoff-*.md"):
+            for pat in ("handover-*.md", "handoff-*.md", ".handover-*.tmp", ".handoff-*.tmp"):
                 for f in glob.glob(os.path.join(glob.escape(os.path.join(p, SUB)), pat)):
                     try:
                         if time.time() - os.path.getmtime(f) > KEEP_HANDOVER:
@@ -1556,12 +1557,40 @@ def cmd_file(args):
         return 1
     p, db, tid, md = found
     if not md:
-        md = os.path.join(p, SUB, f"handover-{re.sub(r'[^A-Za-z0-9]', '', tid.split(':')[-1])[:12] or 'thread'}.md")
-        with open(md + ".tmp", "w", encoding="utf-8") as f:
-            write_thread(db, tid, f)
-        os.replace(md + ".tmp", md)
+        md = os.path.join(p, SUB, chat_file_name("handover", tid))
+        write_whole(md, lambda f: write_thread(db, tid, f))
     print(md)
     return 0
+
+
+def chat_file_name(kind, tid):
+    """A stable file name of its own for one chat: "<kind>-<readable part>-<hash of the full ID>.md".
+
+    The readable part alone is not unique (gemini:session-2026-11… and gemini:session-2026-12… both
+    give session20261), so 12 hex digits of SHA-256 over the whole "<provider>:<thread id>" follow it."""
+    readable = re.sub(r"[^A-Za-z0-9]", "", tid.split(":")[-1])[:12] or "thread"
+    digest = hashlib.sha256(tid.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return f"{kind}-{readable}-{digest}.md"
+
+
+def write_whole(path, fill):
+    """Write PATH through a temp file of this writer's own in the same folder, then swap it in.
+
+    Writers at the same time never share a temp file, and a reader sees the old or the new file
+    whole. The temp file is removed when fill or the swap fails; the error is raised."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fill(f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _extract_touched_files(rows, limit=20):
@@ -1716,12 +1745,8 @@ def cmd_handoff(args):
     if "--stdout" in args:
         write_handoff_brief(p, db, tid, sys.stdout)
         return 0
-    slug_id = re.sub(r"[^A-Za-z0-9]", "", tid.split(":")[-1])[:12] or "thread"
-    brief_path = os.path.join(p, SUB, f"handoff-{slug_id}.md")
-    os.makedirs(os.path.join(p, SUB), exist_ok=True)
-    with open(brief_path + ".tmp", "w", encoding="utf-8") as f:
-        write_handoff_brief(p, db, tid, f)
-    os.replace(brief_path + ".tmp", brief_path)
+    brief_path = os.path.join(p, SUB, chat_file_name("handoff", tid))
+    write_whole(brief_path, lambda f: write_handoff_brief(p, db, tid, f))
     print(brief_path)
     return 0
 
