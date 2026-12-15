@@ -1968,10 +1968,12 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
             cfg_now = _ensure_project_row(conn, proj, now2)
             auto_app = _effective_auto_approve(cfg_now)
             target_status = _next_status_after_gate(size, lane, auto_approve=auto_app)
+            # A newly gated revision needs its own security review: an earlier one covered other code.
             conn.execute(
                 """
                 UPDATE tickets
-                SET status = ?, gate_runs = ?, commit_sha = ?, tree_fp = ?, updated_at = ?
+                SET status = ?, gate_runs = ?, commit_sha = ?, tree_fp = ?,
+                    sec_checked = 0, sec_notes = '', updated_at = ?
                 WHERE id = ? AND project = ?
                 """,
                 (target_status, new_runs, commit_sha, tree_fp, now2, int(ticket_id), proj),
@@ -1980,7 +1982,8 @@ def ready_qa(cwd, ticket_id, actor="", role="swe", workdir=None, gate_runner=Non
                 conn, proj, int(ticket_id), "ready_qa",
                 from_status="doing", to_status=target_status,
                 actor=actor, role=r,
-                detail=f"gate=pass run={new_runs}/{MAX_GATE_RUNS} fp={tree_fp[:12] if tree_fp else commit_sha[:12]}",
+                detail=f"gate=pass run={new_runs}/{MAX_GATE_RUNS} fp={tree_fp[:12] if tree_fp else commit_sha[:12]}"
+                       + _review_cleared_note(row),
                 now=now2,
             )
             if target_status == "done" and lane == "ui" and auto_app:
@@ -2164,6 +2167,13 @@ def set_sec_targets(cwd, targets, clear=False, actor="user", db=None):
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+
+def _review_cleared_note(row):
+    """Event text that keeps a cleared security review in the history ('' when there was none)."""
+    if not row["sec_checked"]:
+        return ""
+    return f" | previous security review cleared: {row['sec_notes'] or '(no note)'}"
 
 
 def sec_check(cwd, ticket_id, target, note, actor="", role="lead", db=None):
@@ -2429,7 +2439,7 @@ def reject_ticket(cwd, ticket_id, note, actor="", role="lead", db=None):
                 """
                 UPDATE tickets
                 SET status = 'ready', owner = '', owner_pane = '', claimed_at = 0,
-                    gate_runs = 0, repro = ?, updated_at = ?
+                    gate_runs = 0, repro = ?, sec_checked = 0, sec_notes = '', updated_at = ?
                 WHERE id = ? AND project = ?
                 """,
                 (clean_note, now, int(ticket_id), proj),
@@ -2437,7 +2447,7 @@ def reject_ticket(cwd, ticket_id, note, actor="", role="lead", db=None):
             _log_event(
                 conn, proj, int(ticket_id), "reject",
                 from_status="wait_user", to_status="ready",
-                actor=actor, role=r, detail=clean_note, now=now,
+                actor=actor, role=r, detail=clean_note + _review_cleared_note(row), now=now,
             )
             updated = conn.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
             conn.execute("COMMIT")

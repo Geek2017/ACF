@@ -2056,6 +2056,80 @@ PY
 [[ "$gate_ok" == "OK" ]] \
   && ok "run_gate stops its whole process group on timeout (delayed write, pipe holder, SIGTERM-ignoring child; unrelated process kept)" || bad "gate process group" "$gate_ok"
 
+review_ok=$(AFC_TICKETS_NO_NOTIFY=1 python3 -I - "$LIB" "$T" <<'PY' 2>&1
+import os, sqlite3, subprocess, sys
+lib, tmp = sys.argv[1:3]
+sys.path.insert(0, lib)
+import tickets
+
+proj = os.path.join(tmp, "review-proj")
+os.makedirs(proj, exist_ok=True)
+ddb = os.path.join(tmp, "review.db")
+def git(*a):
+    subprocess.run(["git", "-C", proj, *a], check=True, capture_output=True, text=True)
+git("init", "-q"); git("config", "user.email", "t@e.com"); git("config", "user.name", "t")
+open(os.path.join(proj, "app.py"), "w").write("x = 1\n")
+git("add", "."); git("commit", "-q", "-m", "init")
+tickets.set_enabled(proj, True, actor="user", db=ddb)
+tickets.set_gate(proj, "true", actor="user", db=ddb)
+tickets.set_sec_targets(proj, ["localhost"], actor="user", db=ddb)
+tickets.assign_lead(proj, "@lead", pane="%1", actor="user", db=ddb)
+
+def revision(tid, name):
+    """Claim, commit one revision with a test file, and gate it -> qa."""
+    tickets.claim_ticket(proj, tid, owner="@swe", pane="%2", role="swe", db=ddb)
+    open(os.path.join(proj, f"test_{name}.py"), "w").write(f"def test_{name}(): assert True\n")
+    git("add", "."); git("commit", "-q", "-m", f"revision {name}")
+    return tickets.ready_qa(proj, tid, actor="@swe", role="swe", workdir=proj, db=ddb)
+
+def events(tid, kind):
+    return [e for e in tickets.list_events(proj, ticket_id=tid, db=ddb) if e["event"] == kind]
+
+tr = tickets.add_ticket(proj, "Risky token change", size="risky", lane="auto", accept="tests green",
+                        actor="@lead", role="lead", db=ddb)
+tid = tr["id"]
+
+# Revision A: reviewed, passed, then rejected at wait_user
+assert revision(tid, "rev_a")["status"] == "qa"
+tickets.sec_check(proj, tid, "localhost", "rev A reviewed", actor="@lead", role="lead", db=ddb)
+assert tickets.qa_pass(proj, tid, actor="@lead", role="lead", workdir=proj, db=ddb)["status"] == "wait_user"
+rj = tickets.reject_ticket(proj, tid, "token leaks in logs", actor="@lead", role="lead", db=ddb)
+assert rj["status"] == "ready" and not rj["sec_checked"] and rj["sec_notes"] == "", rj
+assert "previous security review cleared: [localhost] rev A reviewed" in events(tid, "reject")[-1]["detail"]
+assert any("rev A reviewed" in e["detail"] for e in events(tid, "sec_check")), "review history lost"
+
+# Revision B: gated on a different commit; qa-pass without a fresh review is refused
+rb = revision(tid, "rev_b")
+assert rb["status"] == "qa" and not rb["sec_checked"], rb
+try:
+    tickets.qa_pass(proj, tid, actor="@lead", role="lead", workdir=proj, db=ddb)
+    raise AssertionError("qa-pass passed a risky revision with no fresh review")
+except tickets.TicketError as e:
+    assert "requires White-Hat security check" in str(e), str(e)
+
+# A fresh review of revision B lets it pass
+tickets.sec_check(proj, tid, "localhost", "rev B reviewed", actor="@lead", role="lead", db=ddb)
+ok = tickets.qa_pass(proj, tid, actor="@lead", role="lead", workdir=proj, db=ddb)
+assert ok["status"] == "wait_user" and ok["sec_notes"] == "[localhost] rev B reviewed", ok
+
+# A review left on a doing ticket (rejected before this fix) is cleared when the next revision is gated
+t2 = tickets.add_ticket(proj, "Legacy rejected risky", size="risky", lane="auto", accept="ok",
+                        actor="@lead", role="lead", db=ddb)["id"]
+tickets.claim_ticket(proj, t2, owner="@swe", pane="%2", role="swe", db=ddb)
+c = sqlite3.connect(ddb)
+c.execute("UPDATE tickets SET sec_checked = 1, sec_notes = '[localhost] stale' WHERE id = ?", (t2,))
+c.commit(); c.close()
+open(os.path.join(proj, "test_legacy.py"), "w").write("def test_legacy(): assert True\n")
+git("add", "."); git("commit", "-q", "-m", "legacy revision")
+rl = tickets.ready_qa(proj, t2, actor="@swe", role="swe", workdir=proj, db=ddb)
+assert rl["status"] == "qa" and not rl["sec_checked"] and rl["sec_notes"] == "", rl
+assert "previous security review cleared: [localhost] stale" in events(t2, "ready_qa")[-1]["detail"]
+print("OK")
+PY
+)
+[[ "$review_ok" == "OK" ]] \
+  && ok "Risky review is cleared on reject and on each new gated revision; a fresh review is required and accepted" || bad "risky review reset" "$review_ok"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))
