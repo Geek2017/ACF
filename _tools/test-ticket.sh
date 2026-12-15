@@ -1987,6 +1987,75 @@ PY
 [[ "$budget_ok" == "OK" ]] \
   && ok "Ticket briefs fit one collab message (4/5/21 tickets, long single, mixed groups, failed part + re-run)" || bad "brief budget" "$budget_ok"
 
+gate_ok=$(python3 -I - "$LIB" "$T" <<'PY' 2>&1
+import os, subprocess, sys, time
+lib, tmp = sys.argv[1:3]
+sys.path.insert(0, lib)
+import tickets
+
+wd = os.path.join(tmp, "gate-proc")
+os.makedirs(wd, exist_ok=True)
+
+def gone(pid, wait=2.0):
+    """True once pid no longer runs (absent or a zombie), polled up to wait seconds."""
+    end = time.monotonic() + wait
+    while True:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+        except FileNotFoundError:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+unrelated = subprocess.Popen(["sleep", "60"], start_new_session=True)
+try:
+    # 1. Ordinary exit: exit code and output tail come back unchanged
+    rc, tail = tickets.run_gate("echo gate-out; echo gate-err >&2; exit 3", wd, timeout=10)
+    assert rc == 3 and "gate-out" in tail and "gate-err" in tail, (rc, tail)
+
+    # 2. Repro: a background child writes a marker after 1.1 s; a 0.4 s timeout must stop it first
+    marker = os.path.join(wd, "late-marker")
+    t0 = time.monotonic()
+    rc, tail = tickets.run_gate(f"( sleep 1.1; touch '{marker}' ) & sleep 30", wd, timeout=0.4)
+    dt = time.monotonic() - t0
+    assert rc == 124 and "timed out after 0.4s" in tail, (rc, tail)
+    assert dt < 0.4 + 2 * tickets.GATE_STOP_GRACE + 1.5, dt
+    time.sleep(1.5)
+    assert not os.path.exists(marker), "gate child wrote its marker after run_gate returned"
+
+    # 3. A child that holds the pipes after the shell exits is stopped too
+    pidf = os.path.join(wd, "pipe-holder.pid")
+    rc, tail = tickets.run_gate(f"sleep 60 & echo $! > '{pidf}'; exit 0", wd, timeout=0.5)
+    assert rc == 124, (rc, tail)
+    holder = int(open(pidf).read().strip())
+    assert gone(holder), f"pipe-holding child {holder} still runs"
+
+    # 4. A child that ignores SIGTERM is killed with SIGKILL, still within the bound
+    pidf2 = os.path.join(wd, "stubborn.pid")
+    marker2 = os.path.join(wd, "stubborn-marker")
+    t0 = time.monotonic()
+    rc, tail = tickets.run_gate(
+        f"trap '' TERM; ( sleep 3; touch '{marker2}' ) & echo $! > '{pidf2}'; wait", wd, timeout=0.4)
+    dt = time.monotonic() - t0
+    assert rc == 124 and dt < 0.4 + 2 * tickets.GATE_STOP_GRACE + 1.5, (rc, dt, tail)
+    assert gone(int(open(pidf2).read().strip())), "SIGTERM-ignoring child survived"
+    time.sleep(3.2)
+    assert not os.path.exists(marker2), "SIGTERM-ignoring child wrote its marker"
+
+    # 5. An unrelated process (its own group) and this test process stay alive
+    assert unrelated.poll() is None, "unrelated process was killed"
+finally:
+    unrelated.kill()
+    unrelated.wait()
+print("OK")
+PY
+)
+[[ "$gate_ok" == "OK" ]] \
+  && ok "run_gate stops its whole process group on timeout (delayed write, pipe holder, SIGTERM-ignoring child; unrelated process kept)" || bad "gate process group" "$gate_ok"
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))

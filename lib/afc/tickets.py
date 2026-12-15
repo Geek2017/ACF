@@ -11,6 +11,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -175,6 +176,7 @@ BRIEF_MAX = 1500        # one collab message: collab.MSG_MAX, measured after col
 BRIEF_TRIM_KEEP = 40    # a trimmed Accept/Repro/Note line keeps at least this many characters
 MAX_INLINE_LINES = 10
 DEFAULT_GATE_TIMEOUT = 180
+GATE_STOP_GRACE = 2.0      # seconds per step (SIGTERM, then SIGKILL) to stop a timed-out gate's processes
 
 RISKY_PATH_RE = re.compile(
     r"(^|/)("
@@ -899,26 +901,87 @@ def _working_tree_diff_stats(cwd):
     return sorted(files), total_lines
 
 
+def _group_gone(pgid, proc, grace):
+    """Poll (bounded by grace seconds) until no process is left in group pgid; reap the leader meanwhile."""
+    deadline = time.monotonic() + grace
+    while True:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _stop_gate_group(proc, grace=GATE_STOP_GRACE):
+    """Stop every process of a timed-out gate: SIGTERM its own group, then SIGKILL. Returns a note or ''."""
+    pgid = proc.pid
+    try:
+        if os.getpgid(pgid) != pgid or pgid == os.getpgrp():
+            proc.kill()     # not a group of its own: never signal anyone else's group
+            proc.wait(timeout=grace)
+            return " (gate was not in its own process group; only its shell was stopped)"
+    except ProcessLookupError:
+        return ""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            break
+        if _group_gone(pgid, proc, grace):
+            break
+    else:
+        return f" (process group {pgid} still has members after SIGKILL)"
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        return f" (gate shell {pgid} not reaped)"
+    return ""
+
+
+def _close_gate_pipes(proc):
+    """Drain what is left on the pipes for a moment, then close them: a process outside the group may hold them."""
+    try:
+        proc.communicate(timeout=1)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        for f in (proc.stdout, proc.stderr):
+            try:
+                if f:
+                    f.close()
+            except OSError:
+                pass
+
+
 def run_gate(gate_cmd, cwd, timeout=DEFAULT_GATE_TIMEOUT):
-    """Execute configured gate command in cwd with bounded timeout. Returns (rc, tail_output)."""
+    """Execute configured gate command in cwd with bounded timeout. Returns (rc, tail_output).
+
+    The gate runs in its own process group. On timeout the whole group is stopped (SIGTERM, then
+    SIGKILL, each bounded by GATE_STOP_GRACE) and reaped before 124 is returned, so no gate child
+    keeps running after the call.
+    """
     cmd = (gate_cmd or "").strip()
     if not cmd:
         raise TicketError("fail-closed: no gate command configured (run 'afc-ticket set-gate \"<cmd>\"')")
     try:
-        r = subprocess.run(
-            ["bash", "-lc", cmd],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+        proc = subprocess.Popen(
+            ["bash", "-lc", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
         )
-        out = ((r.stdout or "") + ("\n" + r.stderr if r.stderr else "")).strip()
-        tail = "\n".join(out.splitlines()[-12:])[-800:]
-        return r.returncode, tail
-    except subprocess.TimeoutExpired:
-        return 124, f"gate timed out after {timeout}s"
     except OSError as e:
         return 127, f"gate execution error: {e}"
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        note = _stop_gate_group(proc)
+        _close_gate_pipes(proc)
+        return 124, f"gate timed out after {timeout}s{note}"
+    out = ((stdout or "") + ("\n" + stderr if stderr else "")).strip()
+    tail = "\n".join(out.splitlines()[-12:])[-800:]
+    return proc.returncode, tail
 
 
 def _list_live_panes():
