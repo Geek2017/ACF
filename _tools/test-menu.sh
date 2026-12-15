@@ -982,6 +982,38 @@ with tempfile.TemporaryDirectory(prefix="afc-menu-hist-") as tmp:
                   and s_after.get("start-gap") == "1" and s_after.get("new-key") == "yes",
                   f"before={s_vals} after={s_after}")
 
+            # Duplicate keys: every active line is updated, so lib/afc/state.py and bin/agents agree (#99)
+            agents_bin = os.path.join(os.path.dirname(os.path.realpath(mod.__file__)), "agents")
+            def agents_setting(path, name):
+                prog = ('eval "$(sed -n \'/^setting() {/,/^}/p\' "$1")"; SETTINGS="$2"; setting "$3" unset')
+                r = subprocess.run(["bash", "-c", prog, "x", agents_bin, path, name],
+                                   capture_output=True, text=True, timeout=10)
+                return r.stdout.strip()
+            dup = os.path.join(tmp, "dup-settings")
+            cases = {
+                "repeated": ("hot-reload on\n# note\nhot-reload off # second\nsplash on\n", "hot-reload", "on",
+                             ["hot-reload on", "# note", "hot-reload on # second", "splash on"]),
+                "commented": ("# hot-reload on\nsplash on\n", "hot-reload", "off",
+                              ["hot-reload off", "splash on"]),
+                "no final newline": ("splash on\nhot-reload on", "hot-reload", "off",
+                                     ["splash on", "hot-reload off"]),
+                "ordinary": ("splash on\nstart-gap 2\n", "start-gap", "5", ["splash on", "start-gap 5"]),
+            }
+            bad = []
+            for label, (text, key, val, want_lines) in cases.items():
+                with open(dup, "w", encoding="utf-8") as f:
+                    f.write(text)
+                before_py = st.setting(key, "unset", dup)
+                before_sh = agents_setting(dup, key)
+                st.save_setting(key, val, dup)
+                got = open(dup, encoding="utf-8").read()
+                py_val, sh_val = st.setting(key, "unset", dup), agents_setting(dup, key)
+                # (before the save, bin/agents' `while read` misses an unterminated last line; the save adds the newline)
+                if got.splitlines() != want_lines or not got.endswith("\n") or py_val != val or sh_val != val:
+                    bad.append(f"{label}: file={got!r} py={py_val} sh={sh_val} before py={before_py} sh={before_sh}")
+            check("duplicate, commented, unterminated and ordinary settings read back the saved value in Python and bin/agents",
+                  not bad, "; ".join(bad))
+
             git_repo = os.path.join(tmp, "git-proj")
             git_sub = os.path.join(git_repo, "sub", "deep")
             os.makedirs(os.path.join(git_repo, ".git"), exist_ok=True)

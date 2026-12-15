@@ -30,7 +30,10 @@ def project_modes_path(path=None):
 
 
 def load_settings(path=None):
-    """Parse key/value pairs from the fleet settings file (stripping inline '#' comments)."""
+    """Parse key/value pairs from the fleet settings file (stripping inline '#' comments).
+
+    A key set twice reads as its first value, as bin/agents' setting() reads it.
+    """
     p = settings_path(path)
     values = {}
     if not os.path.isfile(p):
@@ -42,7 +45,7 @@ def load_settings(path=None):
                 if not line:
                     continue
                 parts = line.split(None, 1)
-                if len(parts) == 2:
+                if len(parts) == 2 and parts[0] not in values:
                     values[parts[0]] = parts[1].strip()
     except OSError:
         pass
@@ -60,7 +63,8 @@ def setting(name, default, path=None):
 
 
 def save_setting(key, value, path=None):
-    """Update an active line, uncomment a commented line, or append `<key> <value>` atomically."""
+    """Update every active line of key, else uncomment its first commented line, else append
+    `<key> <value>`; written atomically. Updating every duplicate keeps all readers in step."""
     p = settings_path(path)
     parent = os.path.dirname(p)
     if parent:
@@ -79,7 +83,6 @@ def save_setting(key, value, path=None):
         if m:
             lines[idx] = f"{m.group(1)}{key}{m.group(2)}{value}{m.group(3)}\n"
             replaced = True
-            break
 
     if not replaced:
         for idx, raw in enumerate(lines):
