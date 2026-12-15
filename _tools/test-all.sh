@@ -85,7 +85,11 @@ declare -A SEEN_SUITES=()
 SUITES=()
 add_suite() {
   local s="$1"
-  [[ -f "$HERE/_tools/$s" ]] || return 0
+  if [[ "$MODE" == "staged" ]]; then     # the suite must be in the index: that copy is the one that runs
+    git -C "$HERE" ls-files --error-unmatch -- "_tools/$s" >/dev/null 2>&1 || return 0
+  else
+    [[ -f "$HERE/_tools/$s" ]] || return 0
+  fi
   if [[ -z "${SEEN_SUITES[$s]+x}" ]]; then
     SEEN_SUITES[$s]=1
     SUITES+=("$s")
@@ -184,6 +188,19 @@ if (( LIST_ONLY )); then
   exit 0
 fi
 
+# SRC is the tree that is checked and tested. --staged exports the index to a temp folder, so
+# size, syntax and suites see exactly what will be committed; unstaged edits are never read or touched.
+SRC="$HERE"
+if [[ "$MODE" == "staged" ]]; then
+  SNAP="$(mktemp -d "${TMPDIR:-/tmp}/acf-gate-index.XXXXXX")" || { echo "test-all.sh: cannot create a temp folder" >&2; exit 2; }
+  trap 'rm -rf "$SNAP"' EXIT
+  if ! git -C "$HERE" checkout-index -a -f --prefix="$SNAP/" 2>/dev/null; then
+    echo "test-all.sh: cannot export the staged files (git checkout-index failed)" >&2
+    exit 2
+  fi
+  SRC="$SNAP"
+fi
+
 echo "== Unified Gate ($MODE: ${#FILES[@]} file(s), ${#SUITES[@]} suite(s)) =="
 
 # ---- 2. Hygiene checks -----------------------------------------------------------------------
@@ -196,7 +213,7 @@ for f in "${FILES[@]}"; do
   if [[ "$f" =~ (^logs/acf/|^dist/|^desktop/src-tauri/target/|^desktop/src-tauri/gen/|__pycache__/|\.pyc$|\.bak-|(^|/)\.env($|\.)|\.(pem|key)$) ]]; then
     blocked_hits+=("$f")
   fi
-  full="$HERE/$f"
+  full="$SRC/$f"
   if [[ -f "$full" && ! -L "$full" && "$f" != "logo.png" ]]; then
     sz=$(wc -c < "$full" 2>/dev/null || echo 0)
     if (( sz > MAX_FILE_BYTES )); then
@@ -286,7 +303,7 @@ fi
 py_files=()
 sh_files=()
 for f in "${FILES[@]}"; do
-  full="$HERE/$f"
+  full="$SRC/$f"
   [[ -f "$full" && ! -L "$full" ]] || continue
   first_line=$(head -n 1 "$full" 2>/dev/null || true)
   if [[ "$f" == *.py || "$first_line" == *python3* ]]; then
@@ -318,7 +335,7 @@ if (( ${#sh_files[@]} > 0 )); then
   sh_err=""; sh_bad=()
   for f in "${sh_files[@]}"; do
     if ! f_err=$(bash -n -- "$f" 2>&1); then
-      sh_bad+=("${f#"$HERE"/}")
+      sh_bad+=("${f#"$SRC"/}")
       sh_err+="$f_err"$'\n'
     fi
   done
@@ -347,11 +364,11 @@ else
     fi
     if command -v timeout >/dev/null 2>&1; then
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
-        timeout "$s_cap" bash "$HERE/_tools/$s" >"$log" 2>&1
+        timeout "$s_cap" bash "$SRC/_tools/$s" >"$log" 2>&1
       rc=$?
     else
       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
-        bash "$HERE/_tools/$s" >"$log" 2>&1
+        bash "$SRC/_tools/$s" >"$log" 2>&1
       rc=$?
     fi
     dt=$((SECONDS - t0))

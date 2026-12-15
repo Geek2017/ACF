@@ -95,6 +95,77 @@ for k in 0 1 2; do
 done
 rm -rf "$R/sh"
 
+echo "4. --staged checks the index snapshot, not the working copy"
+# The gate's temp folders go here, so the test can see that each run removes its snapshot.
+GT="$T/gate-tmp"; mkdir -p "$GT"
+gate_staged() { TMPDIR="$GT" bash "$R/_tools/test-all.sh" --staged "$@" 2>&1; }
+idx_reset() {  # $1 = path: drop it from the index and the disk, back to HEAD if HEAD has it
+  git -C "$R" reset -q HEAD -- "$1" >/dev/null 2>&1
+  if git -C "$R" cat-file -e "HEAD:$1" 2>/dev/null; then git -C "$R" checkout -q -- "$1"; else rm -f "$R/$1"; fi
+}
+
+# Python: a broken index is caught even when the working copy is fixed, and the reverse passes
+printf 'def broken(:\n' >> "$R/lib/afc/budget.py"
+git -C "$R" add lib/afc/budget.py
+printf 'x = 1\n' > "$R/lib/afc/budget.py"
+out=$(gate_staged --fast); rc=$?
+check "staged broken Python fails though the working copy is fixed" \
+  '[[ $rc -ne 0 && "$out" == *"python syntax failed"* ]]' "rc=$rc $out"
+check "the unstaged fix is kept" '[[ "$(cat "$R/lib/afc/budget.py")" == "x = 1" ]] && ! git -C "$R" diff --quiet -- lib/afc/budget.py'
+idx_reset lib/afc/budget.py
+printf 'y = 2\n' >> "$R/lib/afc/budget.py"
+git -C "$R" add lib/afc/budget.py
+printf 'def broken(:\n' >> "$R/lib/afc/budget.py"
+out=$(gate_staged --fast); rc=$?
+check "staged good Python passes though the working copy is broken" \
+  '[[ $rc -eq 0 && "$out" == *"python syntax passed"* ]]' "rc=$rc $out"
+check "the unstaged break is kept" '[[ "$(tail -n 1 "$R/lib/afc/budget.py")" == "def broken(:" ]]'
+idx_reset lib/afc/budget.py
+
+# Shell, in a path with spaces: both directions
+mkdir -p "$R/my dir"
+sp="my dir/run me.sh"
+printf '#!/usr/bin/env bash\nif then\n' > "$R/$sp"
+git -C "$R" add -- "$sp"
+printf '#!/usr/bin/env bash\necho ok\n' > "$R/$sp"
+out=$(gate_staged --fast); rc=$?
+check "staged broken shell in a path with spaces fails though the working copy is fixed" \
+  '[[ $rc -ne 0 && "$out" == *"bash -n failed in 1 of 1 file(s): $sp"* ]]' "rc=$rc $out"
+git -C "$R" add -- "$sp"
+printf '#!/usr/bin/env bash\nif then\n' > "$R/$sp"
+out=$(gate_staged --fast); rc=$?
+check "staged good shell in a path with spaces passes though the working copy is broken" \
+  '[[ $rc -eq 0 && "$out" == *"bash -n passed (1 file(s))"* ]]' "rc=$rc $out"
+idx_reset "$sp"; rm -rf "$R/my dir"
+
+# Size: the staged blob is measured, not the working file
+head -c $((6 * 1024 * 1024)) /dev/zero > "$R/big file.bin"
+git -C "$R" add -- "big file.bin"
+printf 'small\n' > "$R/big file.bin"
+out=$(gate_staged --fast); rc=$?
+check "staged 6 MB file fails though the working copy is small" \
+  '[[ $rc -ne 0 && "$out" == *"oversized file(s) in changeset"* ]]' "rc=$rc $out"
+idx_reset "big file.bin"
+
+# Mapped suite: the staged copy of the suite runs, not the working copy
+printf '#!/usr/bin/env bash\necho "0 passed, 1 failed"\nexit 1\n' > "$R/_tools/test-budget.sh"
+git -C "$R" add _tools/test-budget.sh
+printf '#!/usr/bin/env bash\necho "1 passed, 0 failed"\n' > "$R/_tools/test-budget.sh"
+out=$(gate_staged); rc=$?
+check "staged failing suite fails though the working copy passes" \
+  '[[ $rc -ne 0 && "$out" == *"FAIL: _tools/test-budget.sh"* ]]' "rc=$rc $out"
+printf '#!/usr/bin/env bash\n# staged copy\necho "1 passed, 0 failed"\n' > "$R/_tools/test-budget.sh"
+git -C "$R" add _tools/test-budget.sh
+printf '#!/usr/bin/env bash\necho "0 passed, 1 failed"\nexit 1\n' > "$R/_tools/test-budget.sh"
+out=$(gate_staged); rc=$?
+check "staged passing suite passes though the working copy fails" \
+  '[[ $rc -eq 0 && "$out" == *"ok:   _tools/test-budget.sh"* ]]' "rc=$rc $out"
+idx_reset _tools/test-budget.sh
+
+check "every gate run removed its index snapshot" '[[ -z "$(ls -A "$GT")" ]]' "$(ls -A "$GT")"
+check "the harness repo is back to clean" '[[ -z "$(git -C "$R" status --porcelain)" ]]' "$(git -C "$R" status --porcelain)"
+
+echo "5. Failure paths, continued (secrets, blocked paths, failing suite)"
 printf 'KEY = "ghp_1234567890abcdefghij123456"\n' >> "$R/lib/afc/budget.py"
 git -C "$R" add lib/afc/budget.py
 sec_fail=$(git -C "$R" commit -m "leaked token" 2>&1); sec_rc=$?
@@ -112,7 +183,7 @@ git -C "$R" reset -q HEAD desktop/src-tauri/target/debug/bin.o && rm -rf "$R/des
 
 printf '#!/usr/bin/env bash\necho "0 passed, 1 failed"\nexit 1\n' > "$R/_tools/test-budget.sh"
 printf 'z = 3\n' >> "$R/lib/afc/budget.py"
-git -C "$R" add lib/afc/budget.py
+git -C "$R" add lib/afc/budget.py _tools/test-budget.sh     # --staged runs the staged copy of the suite
 suite_fail=$(git -C "$R" commit -m "failing test" 2>&1); suite_rc=$?
 check "failing mapped test suite blocks commit" \
   '[[ $suite_rc -ne 0 && "$suite_fail" == *"FAIL: _tools/test-budget.sh"* ]]' "rc=$suite_rc $suite_fail"
